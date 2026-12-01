@@ -17,13 +17,12 @@
 
 ## Why Ajia Harness?
 
-Instead of rebuilding another single-model agent loop, **Ajia Harness** is the **deterministic execution and governance layer** around your existing coding CLIs inside Antigravity:
+A **deterministic execution and governance layer** around your local coding CLIs inside Antigravity:
 
-- **Zero pollution of your working tree**: Every write task runs inside an isolated `git worktree`; nothing touches your active branch until checks pass and you approve the merge.
-- **Hard engineering guardrails**: Enforce `allowed_paths`, `forbidden_paths`, and host-trusted `verify_commands`. Out-of-bounds edits trigger automatic rework; sensitive or protected paths escalate to you.
-- **Protocol-level human approval gate**: All merge, reject, rework, and rollback actions in the MCP App run through `visibility: ["app"]` tools hidden from the LLM and authenticated with a local `0600` `approval.token`—**the model physically cannot self-approve merges**.
-- **Built for Antigravity, works in any browser**: Opens natively in Antigravity's side pane (`aux_pane`) and sidebar (`global`) with one-click jump-to-file and context attachment, while also serving as a standalone localhost dashboard (`http://127.0.0.1:18923`).
-- **Zero-config plugin lifecycle**: Auto-bootstraps its Python environment under `${PLUGIN_DATA}/.venv` and auto-starts the localhost daemon on first use.
+- **Isolated worktrees**: Every write task runs in its own `git worktree`—zero pollution to your active branch until approved.
+- **Contract guardrails**: Enforces `allowed_paths`, `forbidden_paths`, and trusted host `verify_commands`, with automatic rework on violations.
+- **Human-only approval gate**: Merge, reject, and rollback run through model-invisible `visibility: ["app"]` tools backed by a local `approval.token`—the model cannot self-approve.
+- **Native MCP App + zero-config**: Opens in Antigravity's side pane and sidebar (or localhost browser), auto-bootstrapping its Python venv and daemon on first use.
 
 ---
 
