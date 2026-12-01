@@ -1,5 +1,7 @@
 # Ajia Harness
 
+English | [简体中文](README.zh-CN.md)
+
 **Plan/Build contract-enforced local CLI agent harness for Google Antigravity**, with Git worktree isolation, incremental static prechecks, host verification, adversarial read-only review, round checkpoints & rollback, and a native **Antigravity MCP App Control Tower & Human Approval Gate**.
 
 ## Highlights
