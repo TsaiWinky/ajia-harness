@@ -36,7 +36,7 @@ from cli_orchestrator import (
 from task_engine import TaskEngine
 from wire_logger import LifecycleLogger, logged_stdio_streams
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 LOG_DIR = get_log_dir()
 
 
@@ -1027,7 +1027,9 @@ async def run_server(
                     pruned = await anyio.to_thread.run_sync(prune_terminal_tasks, engine, dispatcher)
                     payload_p = {"mode": mode_tag, "ok": True, "pruned_count": len(pruned)}
                     return _text_result(payload_p, structured=payload_p)
-                code_p, body_p = await anyio.to_thread.run_sync(_http_json, "POST", f"{daemon_url}/tasks/prune", {})
+                code_p, body_p = await anyio.to_thread.run_sync(partial(
+                    _http_json, "POST", f"{daemon_url}/tasks/prune", {}, headers=_approval_headers(),
+                ))
                 pruned_list = body_p.get("pruned") if isinstance(body_p.get("pruned"), list) else []
                 payload_p = {"mode": mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
                 return _text_result(payload_p, is_error=code_p >= 400, structured=payload_p)

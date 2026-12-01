@@ -749,9 +749,6 @@ class CliTaskDispatcher:
                     if not ok:
                         raise ValueError(resolved)
                     reviewer_spec = resolved
-                    # Claude's CLI has no equivalent read-only sandbox flag in our adapter.
-                    if reviewer_spec["agent"] != "codex":
-                        raise ValueError("只读审查需要支持 sandbox 的 codex 执行器")
                     cmd = build_cli_command(**{k: reviewer_spec[k] for k in ("agent", "prompt", "sandbox", "model", "effort")}, cwd=task["worktree_path"])
                     self._update_execution(
                         task_id, "record_cli_activity", phase="reviewing", role="reviewer",

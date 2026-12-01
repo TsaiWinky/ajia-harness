@@ -33,6 +33,7 @@ sys.path.insert(0, str(BASE_DIR))
 from cli_orchestrator import (  # noqa: E402
     CliTaskDispatcher, WorktreeManager, build_effective_prompt, load_roles, resolve_cli_spec,
 )
+from cli_spec import build_cli_command  # noqa: E402
 from daemon import DaemonLogger, DaemonState, make_handler  # noqa: E402
 from task_engine import TaskEngine, TaskStatus  # noqa: E402
 
@@ -102,6 +103,18 @@ def test_resolve_cli_spec_missing_roles_uses_defaults(tmp_path: Path) -> None:
     assert spec["timeout_sec"] == 120
     assert spec["agent"] == "codex"
     assert spec["sandbox"] == "read-only"
+
+
+def test_claude_read_only_is_rejected_before_dispatch(tmp_path: Path) -> None:
+    roles = tmp_path / "agents.json"
+    roles.write_text(json.dumps({"roles": {"reviewer": {"agent": "claude", "sandbox": "read-only"}}}))
+    for options in ({"agent": "claude"}, {"role": "reviewer"}, {"agent": "claude", "sandbox": "read-only"}):
+        ok, error = resolve_cli_spec("review", str(tmp_path), roles_file=roles, **options)
+        assert not ok and "read-only" in error
+    ok, spec = resolve_cli_spec("edit", str(tmp_path), agent="claude", sandbox="workspace-write", roles_file=roles)
+    assert ok and spec["sandbox"] == "workspace-write"
+    with pytest.raises(ValueError, match="read-only"):
+        build_cli_command("claude", "persisted task", str(tmp_path), "read-only")
 
 
 def test_effective_prompt_includes_squash_subject_for_write_tasks() -> None:
@@ -598,7 +611,8 @@ def daemon_state(tmp_path: Path) -> Iterator[DaemonState]:
 
 
 def _daemon_request(
-    state: DaemonState, method: str, path: str, payload: dict | None = None, *, form: bool = False
+    state: DaemonState, method: str, path: str, payload: dict | None = None, *, form: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], str]:
     body = urllib.parse.urlencode(payload or {}) if form else json.dumps(payload or {})
     content_type = "application/x-www-form-urlencoded" if form else "application/json"
@@ -606,7 +620,7 @@ def _daemon_request(
     try:
         conn.request(
             method, path, body=body if method == "POST" else None,
-            headers={"Content-Type": content_type},
+            headers={"Content-Type": content_type, **(headers or {})},
         )
         response = conn.getresponse()
         return response.status, dict(response.getheaders()), response.read().decode("utf-8")
@@ -823,11 +837,17 @@ def test_prune_keeps_active_tasks_and_cleans_worktrees(
     engine.fail_task(mock["task_id"])
     terminal.append(engine.get_task(mock["task_id"]))
 
+    assert _daemon_request(daemon_state, "POST", path, headers={})[0] == 403
+    for task in terminal:
+        assert engine.get_task(task["task_id"]) == task
+        if task["worktree_path"]:
+            assert Path(task["worktree_path"]).is_dir()
     code, headers, body = _daemon_request(
         daemon_state,
         "POST",
         path,
         form=path == "/prune-form",
+        headers={"X-Approval-Token": daemon_state.approval_token},
     )
     if path == "/prune-form":
         assert code == 303
@@ -958,6 +978,29 @@ def test_ctl_prune_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
         "POST", "http://localhost:1234/tasks/prune", {}, headers={"X-Approval-Token": "prune-token"}
     )
     assert json.loads(capsys.readouterr().out) == response
+
+
+def test_ctl_cleanup_preserves_state_when_shutdown_denied(tmp_path, monkeypatch):
+    import ctl
+
+    pid_file = tmp_path / "daemon.pid"
+    state_file = tmp_path / "state.json"
+    token_file = tmp_path / "approval.token"
+    pid_file.write_text("12345")
+    state_file.write_text("{}")
+    token_file.write_text("stale-token")
+    monkeypatch.setattr(ctl, "PID_FILE", pid_file)
+    monkeypatch.setattr(ctl, "STATE_FILE", state_file)
+    kill = Mock()
+    monkeypatch.setattr(ctl.os, "kill", kill)
+    request = Mock(side_effect=[(200, {"ok": True}), (403, {"error": "Invalid token"})])
+    monkeypatch.setattr(ctl, "http_req", request)
+
+    assert ctl.cmd_daemon_cleanup("http://localhost:1234", token_file) == 1
+    assert request.call_args == call("POST", "http://localhost:1234/shutdown", {},
+                                     headers={"X-Approval-Token": "stale-token"})
+    kill.assert_not_called()
+    assert pid_file.read_text() == "12345" and state_file.read_text() == "{}"
 
 
 def test_ctl_watch_completed(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

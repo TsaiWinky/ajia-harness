@@ -390,7 +390,7 @@ def test_approval_login_form_validates_token_and_sets_session(api):
 
 
 @pytest.mark.parametrize("route, status", [("/tasks/prune", 200), ("/prune-form", 303)])
-def test_prune_terminal_tasks_without_credentials(api, tmp_path, monkeypatch, route, status):
+def test_prune_requires_authentication(api, tmp_path, monkeypatch, route, status):
     state, _, request = api
     active = approval_task(state)
     tid = state.engine.start_cli_task(prompt="finished", repo_root=str(tmp_path))["task_id"]
@@ -401,7 +401,13 @@ def test_prune_terminal_tasks_without_credentials(api, tmp_path, monkeypatch, ro
     cleanup = Mock()
     monkeypatch.setattr(daemon.WorktreeManager, "cleanup", cleanup)
 
-    code, headers, raw = request("POST", route)
+    for credentials in ({}, {"X-Approval-Token": "wrong", "Cookie": "approval_session=expired"}):
+        assert request("POST", route, headers=credentials)[0] == 403
+        assert state.engine.get_task(tid) == finished
+        cleanup.assert_not_called()
+
+    cookie = {"Cookie": f"approval_session={state.create_session()}"}
+    code, headers, raw = request("POST", route, headers=cookie)
     assert code == status
     if route == "/prune-form":
         assert headers["Location"] == "/" and not raw
@@ -409,6 +415,15 @@ def test_prune_terminal_tasks_without_credentials(api, tmp_path, monkeypatch, ro
         assert json.loads(raw) == {"pruned": [finished]}
     assert state.engine.list_tasks() == [active]
     cleanup.assert_called_once_with(tmp_path, worktree, "test-branch")
+
+
+def test_shutdown_requires_authentication(api):
+    state, _, request = api
+    for credentials in ({}, {"X-Approval-Token": "wrong"}):
+        assert request("POST", "/shutdown", headers=credentials)[0] == 403
+    state.dlog.log.assert_not_called()
+    assert request("POST", "/shutdown", headers={"X-Approval-Token": state.approval_token})[0] == 200
+    assert state.stop_event.wait(timeout=2)
 
 
 def test_cancel_waiting_cli_task_without_credentials(api):

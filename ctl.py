@@ -7,7 +7,6 @@ import http.client
 import json
 import os
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -39,6 +38,7 @@ def http_req(
     payload: dict[str, Any] | None = None,
     *,
     headers: dict[str, str] | None = None,
+    raise_on_refused: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request_headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -55,6 +55,8 @@ def http_req(
         except Exception:
             return err.code, {"error": raw or str(err)}
     except urllib.error.URLError as err:
+        if raise_on_refused and isinstance(err.reason, ConnectionRefusedError):
+            raise err.reason from err
         return 503, {"error": str(err.reason)}
     except (http.client.HTTPException, OSError) as err:
         return 503, {"error": str(err)}
@@ -113,28 +115,47 @@ def cmd_daemon_status(url: str) -> int:
     return 0 if (code == 200) else 1
 
 
-def cmd_daemon_stop(url: str) -> int:
-    code, _ = http_req("POST", f"{url}/shutdown", {})
-    if code == 200:
-        for _ in range(20):
-            time.sleep(0.1)
-            c, _ = http_req("GET", f"{url}/health")
-            if c != 200:
-                print(json.dumps({"status": "stopped_gracefully"}))
-                return 0
-    if PID_FILE.exists():
-        pid = int(PID_FILE.read_text().strip())
-        if is_pid_alive(pid):
-            os.kill(pid, signal.SIGTERM)
-            time.sleep(0.3)
-            print(json.dumps({"status": "sent_sigterm", "pid": pid}))
+def cmd_daemon_stop(url: str, token_file: Path | None = None) -> int:
+    try:
+        code, health = http_req("GET", f"{url}/health", raise_on_refused=True)
+    except ConnectionRefusedError:
+        try:
+            pid = int(PID_FILE.read_text().strip())
+        except FileNotFoundError:
+            pid = None
+        except (OSError, ValueError) as err:
+            print(json.dumps({"error": f"Cannot verify daemon PID: {err}"}), file=sys.stderr)
+            return 1
+        if pid is None or not is_pid_alive(pid):
+            print(json.dumps({"status": "not_running"}))
             return 0
-    print(json.dumps({"status": "not_running"}))
-    return 0
+        print(json.dumps({"error": "Daemon PID is still alive", "pid": pid}), file=sys.stderr)
+        return 1
+    if code != 200:
+        print(json.dumps(health), file=sys.stderr)
+        return 1
+
+    token = read_approval_token(token_file or RUNTIME_DIR / "approval.token")
+    if not token:
+        return 1
+    code, body = http_req("POST", f"{url}/shutdown", {}, headers={"X-Approval-Token": token})
+    if code != 200:
+        print(json.dumps(body), file=sys.stderr)
+        return 1
+    for _ in range(20):
+        time.sleep(0.1)
+        try:
+            http_req("GET", f"{url}/health", raise_on_refused=True)
+        except ConnectionRefusedError:
+            print(json.dumps({"status": "stopped_gracefully"}))
+            return 0
+    print(json.dumps({"error": "Could not confirm daemon shutdown"}), file=sys.stderr)
+    return 1
 
 
-def cmd_daemon_cleanup(url: str) -> int:
-    cmd_daemon_stop(url)
+def cmd_daemon_cleanup(url: str, token_file: Path | None = None) -> int:
+    if cmd_daemon_stop(url, token_file) != 0:
+        return 1
     for p in (PID_FILE, STATE_FILE):
         if p.exists():
             p.unlink()
@@ -218,8 +239,8 @@ def main() -> int:
 
     sub.add_parser("daemon-start")
     sub.add_parser("daemon-status")
-    sub.add_parser("daemon-stop")
-    sub.add_parser("daemon-cleanup")
+    for command in ("daemon-stop", "daemon-cleanup"):
+        sub.add_parser(command).add_argument("--token-file", type=Path, default=default_token_file)
     sub.add_parser("list")
     p_prune = sub.add_parser("prune")
     p_prune.add_argument("--token-file", type=Path, default=default_token_file)
@@ -278,9 +299,9 @@ def main() -> int:
     if args.cmd == "daemon-status":
         return cmd_daemon_status(url)
     if args.cmd == "daemon-stop":
-        return cmd_daemon_stop(url)
+        return cmd_daemon_stop(url, args.token_file)
     if args.cmd == "daemon-cleanup":
-        return cmd_daemon_cleanup(url)
+        return cmd_daemon_cleanup(url, args.token_file)
     if args.cmd == "dashboard-url":
         return cmd_dashboard_url(url, args.task_id, args.token_file)
     if args.cmd == "roles":

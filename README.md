@@ -22,9 +22,9 @@
 ## Why Ajia Harness?
 
 - **Official-CLI Compliant**: Calls local `codex` / `claude` CLIs directly with your own login—no credential scraping, no relay proxy, no ToS bypass.
-- **Worktree Isolation**: Dedicated `git worktree` per write task—zero pollution to your active branch before approval.
+- **Worktree isolation.** Each write task runs in its own Git worktree until its changes are merged.
 - **Contract Guardrails**: Host-enforced `allowed_paths`, `forbidden_paths`, and trusted `verify_commands`—auto-rework on violations.
-- **Human-Only Merge Gate**: Model-invisible `visibility: ["app"]` tools + `0600` `approval.token` on loopback-only daemon—no self-approval, no prompt-injected commands.
+- **Merge policy.** The default `coder` role enables automatic review. Low-risk changes that pass the configured checks and AI review can merge without a click. Changes escalated for human approval wait for your decision in the control tower.
 - **Zero-Config Plugin**: Auto-bootstraps venv & daemon on first use, zero telemetry.
 
 ---
@@ -36,7 +36,7 @@
 - **Incremental Prechecks** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Changed-file-only static checks (`py_compile`, `ruff`, `tsc`) before full tests.
 - **Live Activity Stream** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Real-time timestamped reads, edits, commands, and review steps.
 - **Token & Cache Ledger** *(inspired by DeepSeek Harness)*: Per-round Coder/Reviewer token usage, cache hit rate, and stage duration.
-- **Shift-Left Pipeline**: Path check → Hooks → Prechecks → Git commit hook preflight → Host verify → Read-only AI Reviewer → Human Gate.
+- **Review pipeline.** Path checks, hooks, prechecks, Git commit hook preflight, host verification, and read-only AI review feed the merge decision.
 
 ---
 
@@ -44,8 +44,16 @@
 
 **Requirements**: Python 3.11+ (`uv` optional) · Git · Authenticated `codex` or `claude` CLI
 
+Read-only tasks and automatic AI review require Codex. Claude supports write tasks in an isolated worktree.
+
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
+```
+
+To review a write task yourself and require your approval before merge, pass `auto_review: false` to `start_cli_task`:
+
+```json
+{"role": "coder", "auto_review": false, "repo_root": "/path/to/repo", "prompt": "Add a test for empty input"}
 ```
 
 **Customization**: Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` for custom models, `repo_verify_commands`, `repo_prechecks`, or hooks. Override defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.

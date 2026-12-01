@@ -30,7 +30,7 @@ from task_engine import ROLLBACK_VERSION_CONFLICT, TaskEngine
 from diff_parser import parse_unified_diff
 from paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
 LOG_DIR = get_log_dir()
@@ -780,6 +780,15 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            if path in {"/tasks/prune", "/prune-form", "/shutdown"} and not self._is_authorized_approval():
+                if path == "/prune-form":
+                    self._send_html(HTTPStatus.FORBIDDEN, '<p><a href="/approval-login">Sign in to clear finished tasks</a></p>')
+                else:
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "ok": False, "error": "Valid approval token or session required. Open /approval-login to sign in.",
+                    }, no_store=True)
+                return
 
             if path == "/approval-login":
                 form = self._read_form()

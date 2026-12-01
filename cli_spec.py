@@ -15,6 +15,7 @@ from review_policy import authorize_verify_commands, load_review_policy, merge_r
 
 DEFAULT_ROLES_FILE = resolve_roles_file()
 DEFAULT_WORKTREE_ROOT = get_runtime_dir() / "worktrees"
+CLAUDE_READ_ONLY_ERROR = "The Claude adapter cannot enforce read-only execution. Use Codex for read-only tasks."
 
 
 def validate_commit_subject(subject: str) -> str:
@@ -83,6 +84,8 @@ def resolve_cli_spec(
     resolved_sandbox = str(sandbox or preset.get("sandbox") or "read-only")
     if resolved_sandbox not in {"read-only", "workspace-write"}:
         return False, f"Unsupported sandbox: {resolved_sandbox}"
+    if resolved_agent == "claude" and resolved_sandbox == "read-only":
+        return False, CLAUDE_READ_ONLY_ERROR
 
     prefix = str(preset.get("prompt_prefix") or "").strip()
     full_prompt = f"{prefix}\n\n{prompt}" if prefix else prompt
@@ -432,6 +435,9 @@ def build_cli_command(
         return cmd
 
     if agent == "claude":
+        # Persisted tasks can reach dispatch without going through resolve_cli_spec again.
+        if sandbox != "workspace-write":
+            raise ValueError(CLAUDE_READ_ONLY_ERROR)
         claude_bin = os.environ.get("CLAUDE_BIN", "claude")
         cmd = [
             claude_bin,
