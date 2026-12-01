@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ajia-harness"
+version = "0.3.0"
+description = "Plan/Build contract-enforced local CLI agent harness with git worktree isolation, host verification, adversarial read-only review, and native Antigravity MCP App Control Tower & Approval Gate."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "anyio>=4.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/TsaiWinky/ajia-harness"
+Repository = "https://github.com/TsaiWinky/ajia-harness"
+
+[tool.setuptools]
+py-modules = [
+    "cli_orchestrator",
+    "cli_spec",
+    "ctl",
+    "daemon",
+    "diff_parser",
+    "lifecycle_hooks",
+    "paths",
+    "review_policy",
+    "server",
+    "task_engine",
+    "wire_logger",
+    "worktree_manager",
+]

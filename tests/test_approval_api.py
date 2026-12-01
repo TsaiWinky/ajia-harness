@@ -1,0 +1,923 @@
+"""Socket-free coverage for the dashboard and localhost approval API."""
+
+import html
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from urllib.parse import urlencode
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import daemon
+from diff_parser import parse_unified_diff
+from task_engine import TaskEngine
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DIFF = """diff --git a/example.txt b/example.txt
+index 111..222 100644
+--- a/example.txt
++++ b/example.txt
+@@ -2,3 +2,3 @@ function
+ context
+-old
++new
+ tail
+\\ No newline at end of file
+@@ -10 +10,2 @@
+-last
++next
++extra
+"""
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    monkeypatch.setattr(daemon, "WEB_DIR", assets)
+    engine = TaskEngine(mode="test", state_file=tmp_path / "state.json")
+    dispatcher = Mock()
+    state = daemon.DaemonState(engine, dispatcher, Mock(), "127.0.0.1", 18923)
+    return state, assets, in_memory_requests(state)
+
+
+def in_memory_requests(state):
+    handler_cls = daemon.make_handler(state)
+
+    def request(method, path, body=b"", headers=None):
+        handler = object.__new__(handler_cls)
+        handler.path = path
+        handler.client_address = ("127.0.0.1", 0)
+        eff_headers = {"X-Approval-Token": state.approval_token} if headers is None else headers
+        handler.headers = {"Content-Length": str(len(body)), **eff_headers}
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        codes, response_headers = [], {}
+        handler.send_response = lambda code, *_: codes.append(int(code))
+        handler.send_header = lambda key, value: response_headers.update({key: value})
+        handler.end_headers = lambda: None
+        getattr(handler, f"do_{method}")()
+        result = handler.wfile.getvalue()
+        assert int(response_headers["Content-Length"]) == len(result)
+        return codes[0], response_headers, result
+
+    return request
+
+
+def approval_task(state):
+    task = state.engine.start_cli_task(prompt="edit", repo_root=".")
+    tid = task["task_id"]
+    state.engine.set_cli_waiting_approval(tid, "edit", ["example.txt", "missing.txt"], "stat", DIFF)
+    return state.engine.get_task(tid)
+
+
+def test_rollback_api_rejects_stale_version_and_invalid_request_fields(api):
+    state, _, request = api
+    task = approval_task(state)
+    state.dispatcher = daemon.CliTaskDispatcher(state.engine)
+    try:
+        path = f"/api/tasks/{task['task_id']}/rollback"
+        body = {"target_round": 1, "mode": "prepare_approval", "request_id": "tab-1",
+                "expected_event_seq": task["last_event_seq"] - 1}
+        code, _, raw = request("POST", path, json.dumps(body).encode())
+        assert code == 409 and json.loads(raw) == {"ok": False, "error": "任务状态已更新，请刷新后重试"}
+        for key, bad in (("request_id", "  "), ("request_id", "x" * 129), ("request_id", 1),
+                         ("expected_event_seq", True), ("expected_event_seq", -1), ("expected_event_seq", 0.5)):
+            code, _, raw = request("POST", path, json.dumps(body | {key: bad}).encode())
+            assert code == 400 and key in json.loads(raw)["error"]
+        assert state.engine.get_task(task["task_id"]) == task
+    finally:
+        state.dispatcher.shutdown()
+
+
+def test_diff_hunks_and_line_numbers():
+    result = parse_unified_diff(DIFF)
+    assert (result["total_additions"], result["total_deletions"], result["total_files"], result["truncated"]) == (3, 2, 1, False)
+    file = result["files"][0]
+    assert {k: v for k, v in file.items() if k != "hunks"} == dict(
+        path="example.txt", old_path=None, status="modified", additions=3, deletions=2, is_binary=False)
+    first, second = file["hunks"]
+    assert {k: v for k, v in first.items() if k != "lines"} == dict(
+        header="@@ -2,3 +2,3 @@ function", old_start=2, old_count=3, new_start=2, new_count=3)
+    assert first["lines"] == [
+        dict(type="context", old_line=2, new_line=2, content="context"),
+        dict(type="del", old_line=3, new_line=None, content="old"),
+        dict(type="add", old_line=None, new_line=3, content="new"),
+        dict(type="context", old_line=4, new_line=4, content="tail"),
+        dict(type="meta", old_line=None, new_line=None, content="\\ No newline at end of file"),
+    ]
+    assert (second["old_count"], second["new_count"]) == (1, 2)
+    assert second["lines"][-1] == dict(type="add", old_line=None, new_line=11, content="extra")
+
+
+def test_diff_statuses_binary_and_quoted_paths():
+    diff = r'''diff --git "a/\344\270\255\346\226\207.txt" "b/\344\270\255\346\226\207.txt"
+new file mode 100644
+--- /dev/null
++++ "b/\344\270\255\346\226\207.txt"
+@@ -0,0 +1 @@
++你好
+ diff ignored
+'''.replace(' diff ignored\n', '') + '''diff --git a/old.txt b/old.txt
+deleted file mode 100644
+--- a/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+diff --git a/old name.txt b/new name.txt
+similarity index 100%
+rename from old name.txt
+rename to new name.txt
+diff --git a/image.png b/image.png
+Binary files a/image.png and b/image.png differ
+diff --git a/patch.bin b/patch.bin
+GIT binary patch
+literal 0
+'''
+    files = parse_unified_diff(diff)["files"]
+    assert [f["path"] for f in files] == ["中文.txt", "old.txt", "new name.txt", "image.png", "patch.bin"]
+    assert [f["status"] for f in files] == ["added", "deleted", "renamed", "modified", "modified"]
+    assert files[2]["old_path"] == "old name.txt"
+    assert files[0]["additions"] == files[1]["deletions"] == 1
+    assert all(f["is_binary"] and not f["hunks"] for f in files[3:])
+
+
+def test_diff_quoted_rename_and_escaped_characters():
+    diff = r'''diff --git "a/old\tname.txt" "b/new\"name.txt"
+rename from "old\tname.txt"
+rename to "new\"name.txt"
+'''
+    file = parse_unified_diff(diff)["files"][0]
+    assert (file["path"], file["old_path"], file["status"]) == ('new"name.txt', 'old\tname.txt', 'renamed')
+
+
+def test_diff_truncation_placeholders_and_empty_input():
+    result = parse_unified_diff(DIFF + '... [truncated 123 chars]\ndiff --git a/no b/no\n',
+                                ["example.txt", "missing", "missing"])
+    assert result["truncated"] is True
+    assert result["total_files"] == 2
+    assert result["files"][-1] == dict(path="missing", old_path=None, status="modified",
+                                        additions=0, deletions=0, is_binary=False, hunks=[])
+    assert parse_unified_diff("") == dict(files=[], total_additions=0, total_deletions=0, total_files=0, truncated=False)
+    assert parse_unified_diff("", ["only"])["total_files"] == 1
+
+
+def test_diff_truncation_drops_cut_off_header_paths():
+    for cut_header in (
+        "diff --git a/",
+        "diff --git a/mcp_app/src/views/dashboard.ts b/mcp_app/src/vi",
+        "--- a/mcp_app/src/views/dash",
+    ):
+        result = parse_unified_diff(
+            f"{DIFF}{cut_header}\n... [truncated 999 chars]",
+            ["example.txt", "mcp_app/src/views/dashboard.ts"],
+        )
+        assert result["truncated"] is True
+        assert [f["path"] for f in result["files"]] == ["example.txt", "mcp_app/src/views/dashboard.ts"]
+
+    rename_cut = parse_unified_diff(
+        "diff --git a/old.ts b/new.ts\nrename from old.ts\nrename to ne\n... [truncated 10 chars]",
+        ["new.ts"],
+    )
+    assert [(f["path"], f["old_path"], f["status"]) for f in rename_cut["files"]] == [("new.ts", "old.ts", "renamed")]
+
+    plus_cut = parse_unified_diff(
+        "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/ap\n... [truncated 10 chars]",
+        ["app.ts"],
+    )
+    assert [(f["path"], f["old_path"]) for f in plus_cut["files"]] == [("app.ts", None)]
+
+
+def test_diff_plain_unified_and_header_like_content():
+    files = parse_unified_diff('--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new\n')['files']
+    assert len(files) == 1
+    assert [line['content'] for line in files[0]['hunks'][0]['lines']] == ['-- old', '++ new']
+
+
+def test_tasks_counts_and_filter(api):
+    state, _, request = api
+    for status in ("queued", "running", "waiting_for_approval", "completed", "failed", "cancelled"):
+        task = state.engine.start_cli_task(prompt=status, repo_root=".")
+        tid = task["task_id"]
+        if status == "running":
+            state.engine.mark_cli_running(tid)
+        elif status == "waiting_for_approval":
+            state.engine.set_cli_waiting_approval(tid, "edit", [], "", "")
+        elif status == "completed":
+            state.engine.complete_cli_task(tid)
+        elif status == "failed":
+            state.engine.fail_cli_task(tid, "oops")
+        elif status == "cancelled":
+            state.engine.cancel_task(tid)
+    for suffix, size in (("", 6), ("?status=failed", 1), ("?status=unknown", 0)):
+        code, _, raw = request("GET", "/api/tasks" + suffix)
+        payload = json.loads(raw)
+        assert code == 200
+        assert payload["counts"] == dict(total=6, queued=1, running=1, waiting_for_approval=1, completed=1, failed=1, cancelled=1)
+        assert len(payload["tasks"]) == size
+        assert payload["daemon"]["pid"] == os.getpid()
+        assert payload["daemon"]["base_url"] == state.base_url
+        assert isinstance(payload["daemon"]["uptime_sec"], float)
+        assert payload["daemon"]["uptime_sec"] >= 0
+
+
+def test_tasks_empty(api):
+    _, _, request = api
+    payload = json.loads(request("GET", "/api/tasks")[2])
+    assert payload["tasks"] == []
+    assert all(count == 0 for count in payload["counts"].values())
+
+
+@pytest.mark.parametrize("route", ["/api/approve?task_id={tid}", "/api/tasks/{tid}/approval"])
+def test_get_approval(api, monkeypatch, route):
+    state, _, request = api
+    task = approval_task(state)
+    apr = task["approval"]
+    monkeypatch.setattr(daemon.time, "time", lambda: apr["expires_at"] - 12.5)
+    url = route.format(tid=task["task_id"])
+    code, _, raw = request("GET", url + ("&" if "?" in url else "?") + "approval_id=" + apr["approval_id"])
+    payload = json.loads(raw)
+    assert code == 200
+    assert payload["task"] == task
+    assert payload["approval"] == {**apr, "remaining_sec": 12, "is_pending": True}
+    assert payload["parsed_diff"] == parse_unified_diff(DIFF, apr["changed_files"])
+    monkeypatch.setattr(daemon.time, "time", lambda: apr["expires_at"] + 1)
+    expired = json.loads(request("GET", url)[2])["approval"]
+    assert expired["remaining_sec"] == 0 and expired["is_pending"] is False
+
+
+def test_resolved_approval_is_not_pending(api, monkeypatch):
+    state, _, request = api
+    task = approval_task(state)
+    rec = {**task, "approval": {**task["approval"], "status": "approved"}}
+    monkeypatch.setattr(state.engine, "get_task", lambda _: rec)
+    assert json.loads(request("GET", "/api/approve?task_id=x")[2])["approval"]["is_pending"] is False
+
+
+def test_get_approval_errors(api):
+    state, _, request = api
+    task = approval_task(state)
+    bare = state.engine.start_cli_task(prompt="bare", repo_root=".")
+    cases = [("/api/approve", 400), ("/api/approve?task_id=", 400),
+             ("/api/approve?task_id=missing", 404), ("/api/tasks/missing/approval", 404),
+             (f'/api/approve?task_id={bare["task_id"]}', 400),
+             (f'/api/tasks/{bare["task_id"]}/approval', 400)]
+    for route in (f'/api/approve?task_id={task["task_id"]}&', f'/api/tasks/{task["task_id"]}/approval?'):
+        cases.extend([(route + "approval_id=bad", 400), (route + "approval_id=", 400)])
+    for url, expected in cases:
+        code, headers, raw = request("GET", url)
+        assert code == expected
+        assert "error" in json.loads(raw)
+        assert headers["Content-Type"].startswith("application/json")
+
+
+@pytest.mark.parametrize("note", [None, "", "adjust this"])
+@pytest.mark.parametrize("decision", ["approve", "reject", "rework"])
+def test_post_approval_dispatch(api, decision, note):
+    state, _, request = api
+    state.dispatcher.resolve_approval.return_value = (True, {"status": "queued"})
+    body = dict(task_id="t", approval_id="a", decision=decision, steer_note=note)
+    code, _, raw = request("POST", "/api/approve", json.dumps(body).encode())
+    assert code == 200 and json.loads(raw) == {"ok": True, "task": {"status": "queued"}}
+    state.dispatcher.resolve_approval.assert_called_once_with(**body, source="localhost_web_ui", trusted=True)
+    state.dispatcher.poll_and_dispatch.assert_called_once_with()
+
+
+@pytest.mark.parametrize("body", [b'{', b'\xff', b'[]', b'null', b'1', b'"text"', b'', b'{}'] + [
+    json.dumps({**dict(task_id="t", approval_id="a", decision="approve"), field: value}).encode()
+    for field in ("task_id", "approval_id", "decision") for value in (None, "", "  ", 1, [], {})
+] + [b'{"task_id":"t","approval_id":"a","decision":"approve","steer_note":false}'])
+def test_post_approval_validation(api, body):
+    state, _, request = api
+    code, _, raw = request("POST", "/api/approve", body)
+    assert code == 400 and json.loads(raw)["ok"] is False
+    assert json.loads(raw)["error"]
+    state.dispatcher.resolve_approval.assert_not_called()
+    state.dispatcher.poll_and_dispatch.assert_not_called()
+
+
+def test_post_approval_rejected_and_missing_note(api):
+    state, _, request = api
+    state.dispatcher.resolve_approval.return_value = (False, "approval expired")
+    body = dict(task_id="t", approval_id="a", decision="invalid")
+    code, _, raw = request("POST", "/api/approve", json.dumps(body).encode())
+    assert code == 400 and json.loads(raw) == {"ok": False, "error": "approval expired"}
+    state.dispatcher.resolve_approval.assert_called_once_with(**body, steer_note=None, source="localhost_web_ui", trusted=True)
+    state.dispatcher.poll_and_dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["/api/approve", "/approve-form"])
+def test_post_approval_rejects_missing_or_invalid_credentials(api, route):
+    state, _, request = api
+    task = approval_task(state)
+    state.dispatcher.resolve_approval.return_value = (True, {"status": "completed"})
+    body = dict(task_id=task["task_id"], approval_id=task["approval"]["approval_id"],
+                decision="approve", approval_token="wrong")
+    encode = json.dumps if route == "/api/approve" else urlencode
+    for headers in ({}, {"X-Approval-Token": "wrong", "Cookie": "approval_session=stale; approval_token=old"}):
+        assert request("POST", route, encode(body).encode(), headers=headers)[0] == 403
+    state.dispatcher.resolve_approval.assert_not_called()
+
+
+def test_task_approval_rejects_conflicting_task_id(api):
+    state, _, request = api
+    body = json.dumps(dict(task_id="different", approval_id="a", decision="approve")).encode()
+    code, _, raw = request("POST", "/api/tasks/t/approve", body)
+    assert code == 400 and "task_id" in json.loads(raw)["error"]
+    state.dispatcher.resolve_approval.assert_not_called()
+
+
+def test_dashboard_ticket_requires_token_and_exchanges_for_session_cookie(api):
+    state, _, request = api
+    task = approval_task(state)
+    tid, aid = task["task_id"], task["approval"]["approval_id"]
+    approval_query = urlencode({"task_id": tid, "approval_id": aid})
+
+    for bad_headers in ({}, {"X-Approval-Token": "wrong"}):
+        assert request("POST", "/api/approval-ticket", b"{}", headers=bad_headers)[0] == 403
+
+    code, response_headers, raw = request(
+        "POST", "/api/approval-ticket", b"{}", headers={"X-Approval-Token": state.approval_token}
+    )
+    assert code == 200 and response_headers["Cache-Control"] == "no-store"
+    ticket = json.loads(raw)["ticket"]
+    assert ticket and ticket != state.approval_token
+
+    # Redeeming the one-time ticket sets an HttpOnly session cookie and strips ticket from URL
+    code, response_headers, _ = request("GET", f"/approve?{approval_query}&ticket={ticket}", headers={})
+    assert code == 303 and response_headers["Location"] == f"/approve?{approval_query}"
+    cookie_header = response_headers["Set-Cookie"]
+    assert "approval_session=" in cookie_header and "HttpOnly" in cookie_header
+    session_cookie = cookie_header.split(";", 1)[0]
+
+    # Session cookie authorizes approval API; re-using the consumed ticket does not issue another cookie
+    state.dispatcher.resolve_approval.return_value = (True, {"status": "completed"})
+    body = json.dumps(dict(task_id=tid, approval_id=aid, decision="approve")).encode()
+    assert request("POST", "/api/approve", body, headers={"Cookie": session_cookie})[0] == 200
+    code, replay_headers, _ = request("GET", f"/approve?{approval_query}&ticket={ticket}", headers={})
+    assert code == 200 and "Set-Cookie" not in replay_headers
+
+    redacted = daemon.redact_sensitive_text(
+        f"GET /approve?{approval_query}&ticket={ticket}&approval_token={state.approval_token} HTTP/1.1",
+        state.approval_token,
+    )
+    assert ticket not in redacted and state.approval_token not in redacted
+    assert "ticket=[REDACTED]" in redacted and "approval_token=[REDACTED]" in redacted
+
+
+def test_approval_login_form_validates_token_and_sets_session(api):
+    state, _, request = api
+    code, _, raw = request("GET", "/approval-login?task_id=task+1&approval_id=a%262", headers={})
+    assert code == 200 and b'name="approval_token"' in raw
+
+    bad = urlencode({"task_id": "task 1", "approval_id": "a&2", "approval_token": "wrong"}).encode()
+    code, headers, _ = request("POST", "/approval-login", bad, headers={})
+    assert code == 403 and "Set-Cookie" not in headers
+
+    good = urlencode({"task_id": "task 1", "approval_id": "a&2", "approval_token": state.approval_token}).encode()
+    code, headers, _ = request("POST", "/approval-login", good, headers={})
+    assert code == 303 and headers["Location"] == "/approve?task_id=task+1&approval_id=a%262"
+    assert "approval_session=" in headers["Set-Cookie"]
+
+
+@pytest.mark.parametrize("route, status", [("/tasks/prune", 200), ("/prune-form", 303)])
+def test_prune_terminal_tasks_without_credentials(api, tmp_path, monkeypatch, route, status):
+    state, _, request = api
+    active = approval_task(state)
+    tid = state.engine.start_cli_task(prompt="finished", repo_root=str(tmp_path))["task_id"]
+    worktree = tmp_path / "worktree"
+    assert state.engine.mark_cli_running(tid, worktree_path=str(worktree), worktree_branch="test-branch")[0]
+    assert state.engine.fail_cli_task(tid, "test failure")[0]
+    finished = state.engine.get_task(tid)
+    cleanup = Mock()
+    monkeypatch.setattr(daemon.WorktreeManager, "cleanup", cleanup)
+
+    code, headers, raw = request("POST", route)
+    assert code == status
+    if route == "/prune-form":
+        assert headers["Location"] == "/" and not raw
+    else:
+        assert json.loads(raw) == {"pruned": [finished]}
+    assert state.engine.list_tasks() == [active]
+    cleanup.assert_called_once_with(tmp_path, worktree, "test-branch")
+
+
+def test_cancel_waiting_cli_task_without_credentials(api):
+    state, _, request = api
+    tid = approval_task(state)["task_id"]
+    state.dispatcher.cancel_and_cleanup.side_effect = state.engine.cancel_task
+
+    code, _, raw = request("POST", f"/tasks/{tid}/cancel", b'{"reason":"stop"}')
+    assert code == 200 and json.loads(raw)["task"]["status"] == "cancelled"
+    assert state.engine.get_task(tid)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("decision,status", [
+    ("approve", "completed"), ("reject", "cancelled"), ("rework", "queued"),
+])
+@pytest.mark.parametrize("route", ["/api/approve", "/api/tasks/{tid}/approve", "/approve-form"])
+def test_reworked_pending_task_can_be_decided_after_daemon_restart(api, tmp_path, monkeypatch, decision, status, route):
+    state, _, _ = api
+    task = approval_task(state)
+    tid, old_id = task["task_id"], task["approval"]["approval_id"]
+    old_url = f"/approve?task_id={tid}&approval_id={old_id}"
+    ok, reworked = state.engine.rework_cli_task(tid, "adjust", old_id)
+    assert ok
+    assert reworked["rounds"] == task["rounds"]
+    assert state.engine.mark_cli_running(tid)[0]
+    set_waiting = state.engine.set_cli_waiting_approval
+    ok, pending = set_waiting(tid, "second edit", ["example.txt"], "stat", DIFF, final_message="adjusted")
+    assert ok
+    ok, repeated = set_waiting(tid, "second edit", ["example.txt"], "stat", DIFF, final_message="adjusted")
+    assert ok and repeated == pending
+    pending["rounds"][-1]["changed_files"].clear()
+
+    engine = TaskEngine(mode="test", state_file=tmp_path / "state.json")
+    assert engine.recover_orphaned_cli_tasks() == []
+    reloaded = engine.get_task(tid)
+    assert reloaded["status"] == "waiting_for_approval" and reloaded["rework_count"] == 1
+    new_id = reloaded["approval"]["approval_id"]
+    assert new_id == pending["approval"]["approval_id"] != old_id
+    assert reloaded["approval_history"] == reworked["approval_history"]
+    dispatcher = daemon.CliTaskDispatcher(engine, worktree_root=tmp_path / "worktrees")
+    try:
+        monkeypatch.setattr(dispatcher, "poll_and_dispatch", Mock())
+        state = daemon.DaemonState(engine, dispatcher, Mock(), "127.0.0.1", 18923, approval_token="new-token")
+        request = in_memory_requests(state)
+        new_url = f"/approve?task_id={tid}&approval_id={new_id}"
+        assert html.escape(new_url).encode() in request("GET", "/")[2]
+        assert request("GET", new_url)[0] == 200
+        code, _, raw = request("GET", old_url)
+        assert code == 400 and html.escape(new_url).encode() in raw
+        payload = json.loads(request("GET", f"/api/tasks/{tid}/approval")[2])
+        assert payload["approval"]["approval_id"] == new_id
+        first, second = payload["task"]["rounds"]
+        assert first == task["rounds"][0]
+        assert second["round"] == 2 and second["outcome"] == "waiting_for_approval"
+        assert second["coder_summary"] == "adjusted" and second["steering_instruction"] == "adjust"
+        assert second["changed_files"] == ["example.txt"]
+
+        def submit(approval_id):
+            data = dict(approval_id=approval_id, decision=decision, steer_note="adjust again")
+            if route in {"/api/approve", "/approve-form"}:
+                data["task_id"] = tid
+            encode = urlencode if route == "/approve-form" else json.dumps
+            return request("POST", route.format(tid=tid), encode(data).encode())[0]
+
+        # Another tab can still hold the old diff. Its decision must never apply to the new one.
+        assert submit(old_id) == 400
+        assert engine.get_task(tid)["status"] == "waiting_for_approval"
+        assert submit(new_id) == 200
+        resolved = engine.get_task(tid)
+        assert resolved["status"] == status
+        assert resolved["rounds"] == payload["task"]["rounds"]
+        old_entry, new_entry = resolved["approval_history"]
+        assert [old_entry] == payload["task"]["approval_history"] == reworked["approval_history"]
+        assert (old_entry["approval_id"], old_entry["round"], old_entry["status"]) == (old_id, 1, "rework")
+        assert (new_entry["approval_id"], new_entry["round"], new_entry["status"]) == (
+            new_id, 2, {"approve": "approved", "reject": "rejected", "rework": "rework"}[decision],
+        )
+        assert first["finished_at"] <= old_entry["resolved_at"] <= second["finished_at"] <= new_entry["resolved_at"]
+        if resolved["approval"]:
+            assert new_entry["resolved_at"] == resolved["approval"]["resolved_at"]
+        assert submit(new_id) == 400
+        assert engine.get_task(tid)["approval_history"] == resolved["approval_history"]
+    finally:
+        dispatcher.shutdown()
+
+
+def test_cli_rework_api_never_promotes_caller_trust(api):
+    state, _, request = api
+    task = approval_task(state)
+    tid, aid = task["task_id"], task["approval"]["approval_id"]
+    approval = {"approval_id": aid, "trusted": True, "source": "localhost_web_ui"}
+    for decision in ("approve", "reject"):
+        code, _, _ = request("POST", f"/tasks/{tid}/approve", json.dumps(approval | {"decision": decision}).encode())
+        assert code == 403
+    state.dispatcher.resolve_approval.assert_not_called()
+
+    state.dispatcher.resolve_approval.return_value = (True, {"status": "queued"})
+    code, _, raw = request("POST", f"/tasks/{tid}/rework", b'{"feedback":"adjust","trusted":true}')
+    assert code == 200 and json.loads(raw)["task"]["status"] == "queued"
+    state.dispatcher.resolve_approval.assert_called_once_with(
+        task_id=tid, approval_id=None, decision="rework", source="local_api", trusted=False, steer_note="adjust",
+    )
+
+
+@pytest.mark.parametrize("extension,mime", [("css", "text/css; charset=utf-8"), ("js", "application/javascript; charset=utf-8"),
+    ("html", "text/html; charset=utf-8"), ("svg", "image/svg+xml"), ("json", "application/json; charset=utf-8"),
+    ("bin", "application/octet-stream")])
+def test_static_files(api, extension, mime):
+    _, assets, request = api
+    nested = assets / "nested"
+    nested.mkdir()
+    (nested / f"file.{extension}").write_bytes(b"\x00asset\xff")
+    code, headers, raw = request("GET", f"/web/nested/file.{extension}?v=1")
+    assert (code, headers["Content-Type"], raw) == (200, mime, b"\x00asset\xff")
+
+
+def test_static_containment(api, tmp_path):
+    _, assets, request = api
+    outside = tmp_path / "secret"
+    outside.write_text("secret")
+    (assets / "escape").symlink_to(outside)
+    (assets / "escape-dir").symlink_to(tmp_path, target_is_directory=True)
+    (assets / "loop").symlink_to(assets / "loop")
+    (assets / "safe.txt").write_text("safe")
+    (assets / "inside").symlink_to(assets / "safe.txt")
+    for rel in ("", ".", "missing", "../secret", "%2e%2e/secret", "%2Fetc/passwd", "escape",
+                "escape-dir/secret", "loop", "a/../../secret", "../assets/safe.txt", "..%5csecret", "%00",
+                str(assets / "safe.txt")):
+        code, headers, raw = request("GET", "/web/" + rel)
+        assert code == 404, rel
+        assert "error" in json.loads(raw)
+        assert headers["Content-Type"].startswith("application/json")
+    assert request("GET", "/web/inside")[2] == b"safe"
+
+
+def test_approval_template_injection_and_fallback(api, monkeypatch):
+    state, assets, request = api
+    task = approval_task(state)
+    task["label"] = '</script><script>alert("x")</script>中文'
+    monkeypatch.setattr(state.engine, "get_task", lambda _: task)
+    url = f'/approve?task_id={task["task_id"]}&approval_id={task["approval"]["approval_id"]}'
+    bundle = assets / "mcp_app.html"
+    shutil.copyfile(ROOT / "web" / "mcp_app.html", bundle)
+    code, _, raw = request("GET", url)
+    page = raw.decode()
+    assert code == 200
+    assert '<meta name="ajia-harness-runtime" content="web" />' in page
+    assert '<script id="ajia-web-bootstrap" type="application/json">' in page
+    assert task["label"] not in page and '<\\/script>' in page and "中文" in page
+    payload = json.loads(
+        page.split('<script id="ajia-web-bootstrap" type="application/json">', 1)[1].split('</script>', 1)[0]
+    )
+    assert payload["view"] == "brief" and payload["task"]["task_id"] == task["task_id"]
+    assert payload["task"]["label"] == task["label"]
+    assert payload["approval"]["is_pending"] is True and payload["has_diff"] is True
+    assert "diff_preview" not in payload["approval"]
+    assert request("GET", url.replace(task["approval"]["approval_id"], "bad"))[0] == 400
+    bundle.unlink()
+    code, _, raw = request("GET", url)
+    page = raw.decode()
+    assert code == 200 and 'action="/approve-form"' in page
+    assert 'Request Rework (Keep Worktree)' in page and html.escape(task["label"]) in page
+    assert 'Diff Preview:' in page
+
+
+def test_api_brief_returns_compact_task_and_validates_inputs(api):
+    state, _, request = api
+    task = approval_task(state)
+    bare = state.engine.start_cli_task(prompt="running task", repo_root=".")
+    assert request("GET", "/api/brief")[0] == 400
+    assert request("GET", "/api/brief?task_id=missing")[0] == 404
+
+    code, _, raw = request("GET", f'/api/brief?task_id={task["task_id"]}&approval_id=stale_id')
+    payload = json.loads(raw)
+    assert code == 200 and payload["view"] == "brief"
+    assert payload["task"]["task_id"] == task["task_id"]
+    assert payload["approval"]["approval_id"] == task["approval"]["approval_id"]
+    assert payload["approval"]["is_pending"] is True and payload["has_diff"] is True
+    assert "diff_preview" not in payload["approval"]
+
+    code, _, raw = request("GET", f'/api/brief?task_id={bare["task_id"]}')
+    payload = json.loads(raw)
+    assert code == 200 and payload["view"] == "brief"
+    assert payload["task"]["task_id"] == bare["task_id"] and payload["approval"] is None
+
+
+def test_frontend_briefs_and_mcp_app_in_memory():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to exercise the frontend DOM and MCP host messages")
+    result = subprocess.run(
+        [node, "web/tests/goals_inline.cjs"], cwd=ROOT, text=True,
+        capture_output=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_approval_html_missing_task_and_id(api):
+    state, _, request = api
+    task = approval_task(state)
+    assert request("GET", "/approve?task_id=missing&approval_id=a")[0] == 404
+    assert request("GET", f'/approve?task_id={task["task_id"]}')[0] == 400
+
+
+@pytest.mark.parametrize("with_bundle", [True, False])
+def test_dashboard_compatibility(api, with_bundle):
+    state, assets, request = api
+    if with_bundle:
+        shutil.copyfile(ROOT / "web" / "mcp_app.html", assets / "mcp_app.html")
+    failed = state.engine.start_cli_task(prompt="fail", repo_root=".")
+    state.engine.mark_cli_running(failed["task_id"], worktree_path="/tmp/worktree", worktree_branch="task/x")
+    reason = 'dependency_failed:<script>alert("x")</script>&details'
+    state.engine.fail_cli_task(failed["task_id"], reason)
+    cancelled = state.engine.start_cli_task(prompt="cancel", repo_root=".")
+    state.engine.set_cli_waiting_approval(cancelled["task_id"], "edit", [], "", "")
+    apr = state.engine.get_task(cancelled["task_id"])["approval"]
+    state.engine.submit_approval(cancelled["task_id"], apr["approval_id"], "reject", "test", True)
+    expired = state.engine.start_task()
+    state.engine.fail_task(expired["task_id"], "approval_expired")
+    pending = approval_task(state)
+    code, _, raw = request("GET", "/")
+    page = raw.decode()
+    assert code == 200
+    if with_bundle:
+        assert '<meta name="ajia-harness-runtime" content="web" />' in page
+        assert '<script id="ajia-web-bootstrap" type="application/json">' in page
+        assert reason not in page and '<\\/script>' in page
+        payload = json.loads(
+            page.split('<script id="ajia-web-bootstrap" type="application/json">', 1)[1].split('</script>', 1)[0]
+        )
+        assert payload["view"] == "dashboard" and payload["counts"]["total"] == 4
+        assert payload["counts"]["waiting_for_approval"] == 1
+        code_q, _, raw_q = request("GET", f'/?task_id={pending["task_id"]}')
+        page_q = raw_q.decode()
+        brief_payload = json.loads(
+            page_q.split('<script id="ajia-web-bootstrap" type="application/json">', 1)[1].split('</script>', 1)[0]
+        )
+        assert code_q == 200 and brief_payload["view"] == "brief"
+        assert brief_payload["task"]["task_id"] == pending["task_id"]
+        return
+    assert '<script>' not in page
+    assert '<div class="error">' + html.escape(reason) + '</div>' in page
+    assert '<b>cancelled</b><div class="error">approval_rejected</div>' in page
+    assert '<b>failed</b><div class="error">approval_expired</div>' in page
+    assert page.count('action="/retry-form"') == 2
+    assert 'action="/resume-form"' in page and "Resume in Worktree" in page
+    assert 'action="/prune-form"' in page and "Clear Finished Tasks" in page
+    assert f'name="task_id" value="{failed["task_id"]}"' in page
+    assert f'name="task_id" value="{cancelled["task_id"]}"' in page
+    for markup in ('<main class="dash-shell">', '<header class="dash-header"><div>',
+                   '<div class="table-card"><table class="task-table"><thead><tr>',
+                   '</thead><tbody>', '<tr data-status="failed">', '<td class="status-badge">'):
+        assert markup in page
+    assert 'dash-summary-grid' not in page
+
+
+def test_wait_for_task_immediate_and_missing():
+    engine = TaskEngine("test")
+    task = engine.start_cli_task("wait", ".")
+    tid = task["task_id"]
+    engine.fail_cli_task(tid, "failure")
+    ok, result = engine.wait_for_task(tid, after_seq=task["last_event_seq"], timeout_sec=0)
+    assert ok and result["timed_out"] is False
+    assert result["task"] == engine.get_task(tid, after_seq=task["last_event_seq"])
+    assert engine.wait_for_task("missing") == (False, "Task not found: missing")
+    ok, result = engine.wait_for_task(tid, target_statuses=set(), timeout_sec=0)
+    assert ok and result["timed_out"] is True
+
+
+def test_wait_for_task_wakes_on_background_transition(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine = TaskEngine("test")
+    tid = engine.start_cli_task("wait", ".")["task_id"]
+    waiting = threading.Event()
+    original_wait = engine._cond.wait
+    wait_count = 0
+
+    def observe_wait(timeout):
+        nonlocal wait_count
+        wait_count += 1
+        if wait_count == 2:
+            waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(engine._cond, "wait", observe_wait)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(engine.wait_for_task, tid, target_statuses={"completed"}, timeout_sec=2)
+                   for _ in range(2)]
+        try:
+            assert waiting.wait(1)
+            engine.record_cli_event(tid, "output", "still running")
+            assert all(not future.done() for future in futures)
+            engine.complete_cli_task(tid)
+            for future in futures:
+                ok, result = future.result(timeout=1)
+                assert ok and result["timed_out"] is False
+                assert result["task"]["status"] == "completed"
+        finally:
+            engine.cancel_task(tid)
+
+
+def test_wait_for_task_timeout():
+    import time
+
+    engine = TaskEngine("test")
+    task = engine.start_cli_task("wait", ".")
+    started = time.monotonic()
+    ok, result = engine.wait_for_task(task["task_id"], timeout_sec=0.02)
+    assert time.monotonic() - started >= 0.02
+    assert ok and result == {"task": task, "timed_out": True}
+
+
+def test_task_long_poll_memory_handler(api):
+    state, _, request = api
+    task = approval_task(state)
+    tid = task["task_id"]
+    code, _, raw = request("GET", f"/tasks/{tid}?wait_sec=1&after_seq={task['last_event_seq']}")
+    result = json.loads(raw)
+    assert code == 200 and result["timed_out"] is False
+    assert result["task"]["events"] == []
+    code, _, raw = request("GET", f"/tasks/{tid}?wait_sec=0.01&statuses=completed,failed")
+    assert code == 200 and json.loads(raw) == {"task": task, "timed_out": True}
+    code, _, raw = request("GET", "/tasks/missing?wait_sec=1")
+    assert code == 404 and json.loads(raw) == {"error": "Task not found: missing"}
+    for query in ("", "?wait_sec=0"):
+        code, _, raw = request("GET", f"/tasks/{tid}{query}")
+        assert code == 200 and json.loads(raw) == {"task": task}
+
+
+@pytest.mark.parametrize("wait_sec", ["-1", "301", "nan", "inf", "invalid"])
+def test_task_long_poll_invalid_timeout(api, wait_sec):
+    _, _, request = api
+    code, _, raw = request("GET", f"/tasks/missing?wait_sec={wait_sec}")
+    assert code == 400 and "wait_sec" in json.loads(raw)["error"]
+
+
+@pytest.mark.parametrize("mode", ["a", "b"])
+def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
+    import anyio
+    import server
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlparse
+    from mcp import types
+
+    state, _, request = api
+    engine = state.engine
+    tid = engine.start_cli_task("wait", ".")["task_id"]
+    calls = []
+    monkeypatch.setattr(server, "TaskEngine", lambda **kwargs: engine)
+    monkeypatch.setattr(server, "CliTaskDispatcher", Mock())
+    monkeypatch.setattr(server.signal, "signal", Mock())
+
+    def http(method, url, payload=None, timeout=15):
+        calls.append((method, url, timeout))
+        parsed = urlparse(url)
+        code, _, raw = request(method, f"{parsed.path}?{parsed.query}")
+        return code, json.loads(raw)
+
+    monkeypatch.setattr(server, "_http_json", http)
+    worker_calls = []
+
+    async def run_sync(function, *args):
+        # Match the existing socket-free MCP tests: dispatch in memory while
+        # the engine's real threading/notification behavior is tested above.
+        worker_calls.append(function)
+        return function(*args)
+
+    monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
+
+    @asynccontextmanager
+    async def streams(*args):
+        yield None, None
+
+    monkeypatch.setattr(server, "stdio_server", streams)
+    monkeypatch.setattr(server, "logged_stdio_streams", streams)
+
+    class MemoryServer:
+        def __init__(self, **kwargs):
+            self.call = kwargs["on_call_tool"]
+            self.list = kwargs["on_list_tools"]
+
+        def create_initialization_options(self, **kwargs):
+            return None
+
+        async def run(self, *args):
+            ctx = SimpleNamespace(request_id="wait-test", meta=None)
+            tools = {t.name: t for t in (await self.list(ctx, None)).tools}
+            tool = tools["wait_cli_task"]
+            assert "resourceUri" not in (tool.meta or {}).get("ui", {})
+            pane_meta = tools["open_harness_ui"].meta
+            assert pane_meta["ui"]["resourceUri"] == "ui://ajia-harness/app.html"
+            assert {e["type"] for e in pane_meta["com.google.antigravity/ui"]["entrypoints"]} == {"aux_pane", "global"}
+            schema = tool.input_schema
+            assert schema["required"] == ["task_id"]
+            props = schema["properties"]
+            assert props["timeout_sec"] == {"type": "number", "default": 120, "minimum": 1, "maximum": 300}
+            assert props["after_seq"]["default"] == 0
+            assert props["statuses"]["default"] == ["waiting_for_approval", "completed", "failed", "cancelled"]
+            assert "get_cli_task" in tool.description
+
+            async def call(**options):
+                return await self.call(ctx, types.CallToolRequestParams(
+                    name="wait_cli_task", arguments={"task_id": tid, **options}))
+
+            engine.set_cli_waiting_approval(tid, "edit", ["file"], "stat", DIFF)
+            task = engine.get_task(tid)
+            aid = task["approval"]["approval_id"]
+            if mode == "b":
+                task["worktree_exists"] = False
+            response = await call()
+            assert not response.is_error
+            assert response.structured_content is None
+            body = json.loads(response.content[0].text)
+            approval_entry = (
+                {"approval_ui": {"tool": "open_harness_ui", "arguments": {"task_id": tid}}}
+                if mode == "a"
+                else {"approval_url": f"http://memory/approve?task_id={tid}&approval_id={aid}"}
+            )
+            assert body == {
+                "mode": "a_inproc" if mode == "a" else "b_adapter",
+                "timed_out": False,
+                "task": task,
+                **approval_entry,
+            }
+            response = await call(after_seq=body["task"]["last_event_seq"])
+            assert response.structured_content is None
+            assert json.loads(response.content[0].text)["task"]["events"] == []
+            response = await call(statuses=["completed", "failed"], timeout_sec=1)
+            assert response.structured_content is None
+            assert json.loads(response.content[0].text)["timed_out"] is True
+            response = await call(task_id="missing")
+            assert response.is_error and json.loads(response.content[0].text)["error"] == "Task not found: missing"
+            response = await call(timeout_sec=301)
+            assert response.is_error
+
+            opened = await self.call(ctx, types.CallToolRequestParams(
+                name="open_harness_ui", arguments={"task_id": tid}))
+            assert not opened.is_error
+            brief = opened.structured_content
+            assert brief["view"] == "brief"
+            assert brief["task"]["status"] == "waiting_for_approval"
+            assert brief["approval"]["approval_id"] == aid
+            assert brief["has_diff"] is True
+            assert "diff_preview" not in brief["approval"]
+
+    monkeypatch.setattr(server, "Server", MemoryServer)
+    assert anyio.run(server.run_server, mode, "http://memory", tmp_path / "logs") == 0
+    if mode == "a":
+        assert len(worker_calls) == 4
+        assert worker_calls[0].func == engine.wait_for_task
+        assert worker_calls[0].keywords["timeout_sec"] == 120
+    if mode == "b":
+        assert len(worker_calls) == 5
+        assert calls[0][0] == "GET" and calls[0][2] == 135
+        query = parse_qs(urlparse(calls[0][1]).query)
+        assert float(query["wait_sec"][0]) == 120
+        assert query["statuses"] == ["waiting_for_approval,completed,failed,cancelled"]
+        assert calls[2][2] == 16
+
+
+def test_http_json_timeout_in_memory(monkeypatch):
+    import server
+
+    response = Mock()
+    response.status = 200
+    response.read.return_value = b'{}'
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    urlopen = Mock(return_value=response)
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    assert server._http_json("GET", "http://memory") == (200, {})
+    assert urlopen.call_args.kwargs["timeout"] == 15.0
+    server._http_json("GET", "http://memory", timeout=315)
+    assert urlopen.call_args.kwargs["timeout"] == 315
+
+
+def test_approval_api_include_diff_zero_and_source_allowlist(api):
+    state, _, request = api
+    task = approval_task(state)
+    tid = task["task_id"]
+    aid = task["approval"]["approval_id"]
+
+    code, _, raw = request("GET", f"/api/approve?task_id={tid}&approval_id={aid}&include_diff=0")
+    assert code == 200
+    payload = json.loads(raw)
+    assert payload["parsed_diff"] is None
+    assert payload["has_diff"] is True
+    assert "diff_preview" not in payload["approval"]
+    assert "diff_preview" not in payload["task"]["approval"]
+
+    # Inspect with parsed=1 falls back to saved approval preview when worktree is absent
+    code_i, _, raw_i = request("GET", f"/tasks/{tid}/inspect?mode=diff&parsed=1&file_path=example.txt")
+    assert code_i == 200
+    inspected = json.loads(raw_i)
+    assert inspected["source"] == "approval_preview_fallback"
+    assert [f["path"] for f in inspected["parsed_diff"]["files"]] == ["example.txt"]
+
+    # Reject unknown approval source
+    bad_body = json.dumps({"task_id": tid, "approval_id": aid, "decision": "approve", "source": "evil_model"}).encode()
+    code_bad, _, _ = request("POST", "/api/approve", bad_body)
+    assert code_bad == 400
+
+    # Allow mcp_app_ui source and forward to dispatcher
+    state.dispatcher.resolve_approval.return_value = (True, task)
+    good_body = json.dumps({"task_id": tid, "approval_id": aid, "decision": "approve", "source": "mcp_app_ui"}).encode()
+    code_ok, _, _ = request("POST", "/api/approve", good_body)
+    assert code_ok == 200
+    assert state.dispatcher.resolve_approval.call_args.kwargs["source"] == "mcp_app_ui"
+    assert state.dispatcher.resolve_approval.call_args.kwargs["trusted"] is True

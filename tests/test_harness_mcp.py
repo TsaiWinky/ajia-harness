@@ -1,0 +1,573 @@
+"""Automated tests for TaskEngine, Mode A MCP stdio, and Mode B daemon + MCP adapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import anyio
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+VENV_PYTHON = str(BASE_DIR / ".venv" / "bin" / "python") if (BASE_DIR / ".venv" / "bin" / "python").exists() else sys.executable
+SERVER_SCRIPT = str(BASE_DIR / "server.py")
+DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
+
+sys.path.insert(0, str(BASE_DIR))
+from task_engine import TaskEngine, TaskStatus  # noqa: E402
+
+
+def test_engine_readonly_and_timer_progression() -> None:
+    eng = TaskEngine(mode="test")
+    t = eng.start_task(label="timer-job", duration_sec=4, total_steps=4)
+    tid = t["task_id"]
+    assert t["status"] == TaskStatus.QUEUED.value
+
+    # Read-only get_task must NOT advance state even after calling multiple times
+    for _ in range(5):
+        snap = eng.get_task(tid)
+        assert snap is not None
+        assert snap["status"] == TaskStatus.QUEUED.value
+        assert snap["current_step"] == 0
+
+    # Manual advance moves queued -> running -> steps -> completed
+    ok, res = eng.advance_task(tid)
+    assert ok and res["status"] == TaskStatus.RUNNING.value
+    for expected_step in range(1, 5):
+        ok, res = eng.advance_task(tid)
+        assert ok
+        assert res["current_step"] == expected_step
+    assert res["status"] == TaskStatus.COMPLETED.value
+
+
+def test_engine_approval_cases() -> None:
+    eng = TaskEngine(mode="test", approval_ttl_sec=60)
+    t = eng.start_task(label="apr-job", duration_sec=10, total_steps=4, require_approval=True, approval_step=2)
+    tid = t["task_id"]
+
+    eng.advance_task(tid)  # running
+    eng.advance_task(tid)  # step 1
+    eng.advance_task(tid)  # step 2 -> waiting_for_approval
+    snap = eng.get_task(tid)
+    assert snap is not None
+    assert snap["status"] == TaskStatus.WAITING_FOR_APPROVAL.value
+    aid = snap["approval"]["approval_id"]
+
+    # Unapproved: tick() must not advance
+    assert eng.tick() == 0
+    assert eng.get_task(tid)["status"] == TaskStatus.WAITING_FOR_APPROVAL.value
+
+    # Wrong task_id / wrong approval_id rejected
+    ok, _ = eng.submit_approval("task_wrong", aid, "approve", "test", True)
+    assert not ok
+    ok, _ = eng.submit_approval(tid, "apr_wrong", "approve", "test", True)
+    assert not ok
+
+    # Valid approval resumes task
+    ok, res = eng.submit_approval(tid, aid, "approve", "localhost_web_ui", True)
+    assert ok
+    assert res["status"] == TaskStatus.RUNNING.value
+
+    # Duplicate approval rejected
+    ok, msg = eng.submit_approval(tid, aid, "approve", "localhost_web_ui", True)
+    assert not ok
+    assert "Duplicate" in str(msg)
+
+
+def test_engine_approval_reject_and_expiry() -> None:
+    # Rejection stops task permanently
+    eng = TaskEngine(mode="test", approval_ttl_sec=60)
+    t = eng.start_task(label="rej-job", duration_sec=10, total_steps=4, require_approval=True, approval_step=2)
+    tid = t["task_id"]
+    for _ in range(3):
+        eng.advance_task(tid)
+    aid = eng.get_task(tid)["approval"]["approval_id"]
+
+    ok, res = eng.submit_approval(tid, aid, "reject", "localhost_web_ui", True)
+    assert ok
+    assert res["status"] == TaskStatus.CANCELLED.value
+    assert eng.tick() == 0
+
+    # Expiry fails task
+    eng_exp = TaskEngine(mode="test", approval_ttl_sec=0)
+    t2 = eng_exp.start_task(label="exp-job", duration_sec=10, total_steps=4, require_approval=True, approval_step=2)
+    tid2 = t2["task_id"]
+    for _ in range(3):
+        eng_exp.advance_task(tid2)
+    aid2 = eng_exp.get_task(tid2)["approval"]["approval_id"]
+    time.sleep(0.05)
+    ok, err = eng_exp.submit_approval(tid2, aid2, "approve", "localhost_web_ui", True)
+    assert not ok
+    assert "expired" in str(err).lower()
+    assert eng_exp.get_task(tid2)["status"] == TaskStatus.FAILED.value
+
+
+def test_engine_steer_verbatim() -> None:
+    eng = TaskEngine(mode="test")
+    t = eng.start_task(label="steer-job", duration_sec=20, total_steps=4)
+    tid = t["task_id"]
+    verbatim = "DO NOT PARAPHRASE: keep exact token `XYZ-987` & line\nbreak"
+    ok, res = eng.steer_task(tid, verbatim)
+    assert ok
+    assert res["steering_messages"][0]["instruction"] == verbatim
+
+
+def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs_a"
+    fake_cli = tmp_path / "fake_codex.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, time\n"
+        "print(json.dumps({'thread_id': 'mode-a-thread'}), flush=True)\n"
+        "time.sleep(5)\n"
+        "print(json.dumps({'type': 'result', 'result': 'ok'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+
+    async def _run() -> None:
+        params = StdioServerParameters(
+            command=VENV_PYTHON,
+            args=[SERVER_SCRIPT, "--mode", "a", "--log-dir", str(log_dir)],
+            env={**os.environ, "CODEX_BIN": str(fake_cli)},
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                init_res = await session.initialize()
+                assert init_res.server_info.name == "ajia-harness-a"
+
+                tools_res = await session.list_tools()
+                tools_by_name = {t.name: t for t in tools_res.tools}
+                tool_names = set(tools_by_name)
+                expected_app_only = {
+                    "app_list_tasks",
+                    "app_get_task_brief",
+                    "app_get_task_diff",
+                    "app_resolve_approval",
+                    "app_rollback_round",
+                    "app_prune_tasks",
+                    "app_retry_task",
+                    "app_resume_task",
+                }
+                assert {
+                    "start_cli_task",
+                    "wait_cli_task",
+                    "inspect_cli_task",
+                    "get_cli_task",
+                    "list_cli_tasks",
+                    "cancel_cli_task",
+                    "steer_cli_task",
+                    "rework_cli_task",
+                    "resume_cli_task",
+                    "list_cli_roles",
+                    "open_harness_ui",
+                    *expected_app_only,
+                } == tool_names
+                assert not (
+                    {"start_mock_task", "long_running_mock_tool", "simulate_mock_approval", "run_codex_exec"}
+                    & tool_names
+                )
+
+                # Verify MCP App tool metadata & visibility isolation
+                for app_tool in expected_app_only:
+                    assert tools_by_name[app_tool].meta == {"ui": {"visibility": ["app"]}}
+                open_ui_meta = tools_by_name["open_harness_ui"].meta or {}
+                assert open_ui_meta["ui"]["resourceUri"] == "ui://ajia-harness/app.html"
+                entry_types = {e["type"] for e in open_ui_meta["com.google.antigravity/ui"]["entrypoints"]}
+                assert entry_types == {"aux_pane", "global"}
+                wait_ui_meta = (tools_by_name["wait_cli_task"].meta or {}).get("ui", {})
+                assert "resourceUri" not in wait_ui_meta
+
+                # Verify MCP App resource registration & HTML bundle
+                res_list = await session.list_resources()
+                ui_res = next(r for r in res_list.resources if str(r.uri) == "ui://ajia-harness/app.html")
+                assert ui_res.mime_type == "text/html;profile=mcp-app"
+                read_res = await session.read_resource("ui://ajia-harness/app.html")
+                html_body = read_res.contents[0].text
+                assert "<!doctype html>" in html_body.lower()
+                assert len(html_body.encode("utf-8")) < 10 * 1024 * 1024
+
+                # Start CLI task, steer, get (read-only), cancel
+                start_res = await session.call_tool(
+                    "start_cli_task",
+                    {"prompt": "inspect only", "repo_root": str(tmp_path), "sandbox": "read-only"},
+                )
+                tid = json.loads(start_res.content[0].text)["task"]["task_id"]
+
+                steer_res = await session.call_tool("steer_cli_task", {"task_id": tid, "instruction": "keep-exact-a"})
+                assert json.loads(steer_res.content[0].text)["ok"] is True
+
+                get_res = await session.call_tool("get_cli_task", {"task_id": tid})
+                assert json.loads(get_res.content[0].text)["task"]["steering_messages"][0]["instruction"] == "keep-exact-a"
+
+                cancel_res = await session.call_tool("cancel_cli_task", {"task_id": tid, "reason": "pytest_cancel"})
+                assert json.loads(cancel_res.content[0].text)["result"]["status"] == "cancelled"
+
+    anyio.run(_run)
+
+    # Verify wire log and lifecycle log recorded initialize + tool_call_dispatch + stdin_eof
+    proto_lines = (log_dir / "protocol_mode_a.jsonl").read_text(encoding="utf-8").splitlines()
+    methods = [json.loads(line)["message"].get("method") for line in proto_lines]
+    assert "initialize" in methods
+    assert "tools/call" in methods
+    life_text = (log_dir / "lifecycle_mode_a.log").read_text(encoding="utf-8")
+    assert "mcp_initialize_request" in life_text
+    assert "stdin_eof" in life_text or "server_stopped" in life_text
+
+
+def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: Path) -> None:
+    port = 18766
+    url = f"http://127.0.0.1:{port}"
+    state_file = tmp_path / "daemon_state.json"
+    pid_file = tmp_path / "daemon.pid"
+    dlog_dir = tmp_path / "daemon_logs"
+    mlog_dir = tmp_path / "mcp_b_logs"
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    (repo / "app.txt").write_text("v0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+    fake_cli = tmp_path / "fake_codex_b.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv\n"
+        "cwd = Path(args[args.index('-C') + 1])\n"
+        "print(json.dumps({'thread_id': 'mode-b-thread'}), flush=True)\n"
+        "if 'resume' not in args:\n"
+        "    (cwd / 'app.txt').write_text('v1\\n', encoding='utf-8')\n"
+        "else:\n"
+        "    assert 'apply v2-reworked' in args[-1]\n"
+        "    (cwd / 'app.txt').write_text('v2-reworked\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'result', 'result': 'done'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    env = {**os.environ, "CODEX_BIN": str(fake_cli), "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
+
+    proc = subprocess.Popen(
+        [
+            VENV_PYTHON,
+            DAEMON_SCRIPT,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--state-file",
+            str(state_file),
+            "--pid-file",
+            str(pid_file),
+            "--log-dir",
+            str(dlog_dir),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for daemon health
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen(f"{url}/health", timeout=1.0) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        task_id_holder: list[str] = []
+
+        async def _session_1() -> None:
+            params = StdioServerParameters(
+                command=VENV_PYTHON,
+                args=[SERVER_SCRIPT, "--mode", "b", "--daemon-url", url, "--log-dir", str(mlog_dir)],
+                env=env,
+            )
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    res = await session.call_tool(
+                        "start_cli_task",
+                        {
+                            "prompt": "initial edit",
+                            "repo_root": str(repo),
+                            "sandbox": "workspace-write",
+                            "auto_review": False,
+                        },
+                    )
+                    payload = json.loads(res.content[0].text)
+                    assert not res.is_error
+                    task_id_holder.append(payload["task"]["task_id"])
+
+        # Run session 1 and disconnect completely (MCP stdio process exits)
+        anyio.run(_session_1)
+        tid = task_id_holder[0]
+
+        # Wait for daemon background worker to finish round 1 and enter waiting_for_approval
+        approval_id = None
+        for _ in range(40):
+            with urllib.request.urlopen(f"{url}/tasks/{tid}", timeout=1.0) as r:
+                t = json.loads(r.read().decode("utf-8"))["task"]
+                if t["status"] == "waiting_for_approval":
+                    approval_id = t["approval"]["approval_id"]
+                    break
+            time.sleep(0.1)
+        assert approval_id is not None
+
+        # Reconnect in session 2, inspect waiting task, and trigger rework_cli_task via Mode B MCP
+        async def _session_2_check_and_rework() -> None:
+            params = StdioServerParameters(
+                command=VENV_PYTHON,
+                args=[SERVER_SCRIPT, "--mode", "b", "--daemon-url", url, "--log-dir", str(mlog_dir)],
+                env=env,
+            )
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    res = await session.call_tool("get_cli_task", {"task_id": tid})
+                    data = json.loads(res.content[0].text)
+                    assert data["task"]["status"] == "waiting_for_approval"
+                    assert "approval_url" in data
+
+                    # Inspect diff and file content over MCP (zero cross-workspace file reads)
+                    diff_res = await session.call_tool("inspect_cli_task", {"task_id": tid, "mode": "diff"})
+                    diff_data = json.loads(diff_res.content[0].text)
+                    assert not diff_res.is_error and "v1" in diff_data["diff"]
+                    assert diff_data["changed_files"] == ["app.txt"]
+
+                    file_res = await session.call_tool(
+                        "inspect_cli_task",
+                        {"task_id": tid, "mode": "file", "file_path": "app.txt", "start_line": 1, "end_line": 1},
+                    )
+                    file_data = json.loads(file_res.content[0].text)
+                    assert not file_res.is_error and file_data["content"] == "v1\n"
+
+                    rw_res = await session.call_tool(
+                        "rework_cli_task",
+                        {"task_id": tid, "feedback": "apply v2-reworked"},
+                    )
+                    rw_data = json.loads(rw_res.content[0].text)
+                    assert not rw_res.is_error
+                    assert rw_data["task"]["rework_count"] == 1
+
+        anyio.run(_session_2_check_and_rework)
+
+        # Wait for round 2 (rework) to reach waiting_for_approval
+        second_approval_id = None
+        for _ in range(40):
+            with urllib.request.urlopen(f"{url}/tasks/{tid}", timeout=1.0) as r:
+                t = json.loads(r.read().decode("utf-8"))["task"]
+                if t["status"] == "waiting_for_approval" and t["rework_count"] == 1:
+                    second_approval_id = t["approval"]["approval_id"]
+                    break
+            time.sleep(0.1)
+        assert second_approval_id is not None and second_approval_id != approval_id
+
+        # Web approval requires the daemon's local approval.token; unauthenticated POST is rejected.
+        token = (tmp_path / "approval.token").read_text(encoding="utf-8").strip()
+        assert token
+        form = urllib.parse.urlencode(
+            {
+                "task_id": tid,
+                "approval_id": second_approval_id,
+                "decision": "approve",
+            }
+        ).encode("utf-8")
+        unauth_req = urllib.request.Request(f"{url}/approve-form", data=form, method="POST")
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unauth_req, timeout=2.0)
+        assert exc_info.value.code == 403
+
+        req = urllib.request.Request(
+            f"{url}/approve-form", data=form, headers={"X-Approval-Token": token}, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            assert r.status == 200
+
+        with urllib.request.urlopen(f"{url}/tasks/{tid}", timeout=1.0) as r:
+            final_t = json.loads(r.read().decode("utf-8"))["task"]
+            assert final_t["status"] == "completed"
+        assert (repo / "app.txt").read_text(encoding="utf-8") == "v2-reworked\n"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
+    port = 18767
+    url = f"http://127.0.0.1:{port}"
+    state_file = tmp_path / "daemon_state.json"
+    pid_file = tmp_path / "daemon.pid"
+    dlog_dir = tmp_path / "daemon_logs"
+    mlog_dir = tmp_path / "mcp_app_logs"
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    (repo / "app.txt").write_text("v0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
+    fake_cli = tmp_path / "fake_codex_app.py"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv\n"
+        "cwd = Path(args[args.index('-C') + 1])\n"
+        "print(json.dumps({'thread_id': 'mcp-app-thread'}), flush=True)\n"
+        "(cwd / 'app.txt').write_text('v1-mcp-app\\n', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'result', 'result': 'updated app.txt'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    env = {**os.environ, "CODEX_BIN": str(fake_cli), "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
+
+    proc = subprocess.Popen(
+        [
+            VENV_PYTHON,
+            DAEMON_SCRIPT,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--state-file",
+            str(state_file),
+            "--pid-file",
+            str(pid_file),
+            "--log-dir",
+            str(dlog_dir),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen(f"{url}/health", timeout=1.0) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+
+        async def _run() -> None:
+            params = StdioServerParameters(
+                command=VENV_PYTHON,
+                args=[SERVER_SCRIPT, "--mode", "b", "--cli-only", "--daemon-url", url, "--log-dir", str(mlog_dir)],
+                env=env,
+            )
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    # Open dashboard with empty args {} (entrypoint contract)
+                    dash = await session.call_tool("open_harness_ui", {})
+                    assert not dash.is_error
+                    assert dash.structured_content["view"] == "dashboard"
+                    assert dash.structured_content["counts"]["total"] == 0
+
+                    # Dispatch write task and wait for its JSON status
+                    started = await session.call_tool(
+                        "start_cli_task",
+                        {
+                            "prompt": "edit app.txt",
+                            "repo_root": str(repo),
+                            "sandbox": "workspace-write",
+                            "auto_review": False,
+                        },
+                    )
+                    tid = json.loads(started.content[0].text)["task"]["task_id"]
+
+                    waited = await session.call_tool("wait_cli_task", {"task_id": tid, "timeout_sec": 30})
+                    assert not waited.is_error
+                    assert waited.structured_content is None
+                    wait_body = json.loads(waited.content[0].text)
+                    assert wait_body["mode"] == "b_adapter"
+                    assert wait_body["timed_out"] is False
+                    assert wait_body["task"]["status"] == "waiting_for_approval"
+                    approval = wait_body["task"]["approval"]
+                    aid = approval["approval_id"]
+                    assert approval["diff_preview"]
+                    assert wait_body["approval_url"] == f"{url}/approve?task_id={tid}&approval_id={aid}"
+
+                    opened = await session.call_tool("open_harness_ui", {"task_id": tid})
+                    assert not opened.is_error
+                    pane_brief = opened.structured_content
+                    assert pane_brief["view"] == "brief"
+                    assert pane_brief["task"]["task_id"] == tid
+                    assert pane_brief["approval"]["approval_id"] == aid
+                    assert pane_brief["approval"]["has_diff"] is True
+                    assert "diff_preview" not in pane_brief["approval"]
+
+                    # App-only list & brief
+                    listed = await session.call_tool("app_list_tasks", {})
+                    assert listed.structured_content["counts"]["waiting_for_approval"] == 1
+                    brief = await session.call_tool("app_get_task_brief", {"task_id": tid, "approval_id": aid})
+                    assert brief.structured_content["view"] == "brief"
+                    assert brief.structured_content["has_diff"] is True
+                    assert "diff_preview" not in brief.structured_content["approval"]
+
+                    # Lazy per-file diff loading
+                    diff_res = await session.call_tool("app_get_task_diff", {"task_id": tid, "file_path": "app.txt"})
+                    assert not diff_res.is_error
+                    parsed = diff_res.structured_content["parsed_diff"]
+                    assert parsed["total_files"] == 1
+                    assert parsed["files"][0]["path"] == "app.txt"
+                    assert parsed["files"][0]["additions"] == 1
+
+                    # App-only approve merges worktree and records mcp_app_ui source
+                    rollback = {"task_id": tid, "target_round": 1, "mode": "prepare_approval",
+                                "request_id": "restore-from-brief", "expected_event_seq": brief.structured_content["task"]["last_event_seq"]}
+                    restored = await session.call_tool("app_rollback_round", rollback)
+                    assert not restored.is_error
+                    restored_task = restored.structured_content["task"]
+                    assert restored_task["approval"]["approval_id"] != aid
+                    aid = restored_task["approval"]["approval_id"]
+                    replay = await session.call_tool("app_rollback_round", rollback)
+                    assert not replay.is_error and replay.structured_content["task"]["approval"]["approval_id"] == aid
+                    stale = await session.call_tool("app_rollback_round", rollback | {"request_id": "other-tab"})
+                    assert stale.is_error and "刷新" in stale.structured_content["error"]
+                    approved = await session.call_tool(
+                        "app_resolve_approval",
+                        {"task_id": tid, "approval_id": aid, "decision": "approve"},
+                    )
+                    assert not approved.is_error
+                    assert approved.structured_content["ok"] is True
+                    assert approved.structured_content["task"]["status"] == "completed"
+                    assert approved.structured_content["task"]["approval"]["resolution_source"] == "mcp_app_ui"
+
+                    # Historical diff still works via saved preview fallback after worktree cleanup
+                    hist_diff = await session.call_tool("app_get_task_diff", {"task_id": tid})
+                    assert not hist_diff.is_error
+                    assert hist_diff.structured_content["parsed_diff"]["files"][0]["path"] == "app.txt"
+
+                    # Prune terminal tasks
+                    pruned = await session.call_tool("app_prune_tasks", {})
+                    assert not pruned.is_error
+                    assert pruned.structured_content["pruned_count"] == 1
+
+        anyio.run(_run)
+        assert (repo / "app.txt").read_text(encoding="utf-8") == "v1-mcp-app\n"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)

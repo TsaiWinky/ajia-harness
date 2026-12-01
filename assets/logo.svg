@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="shieldBg" x1="20" y1="14" x2="108" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+  </defs>
+  <!-- Shield frame with ~10% outer margin -->
+  <path
+    d="M64 14L106 28V62C106 89 87.5 106.5 64 114C40.5 106.5 22 89 22 62V28L64 14Z"
+    fill="url(#shieldBg)"
+    stroke="#E2E8F0"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+  <!-- Git worktree branch & approval gate motif -->
+  <path
+    d="M46 42V82"
+    stroke="#FFFFFF"
+    stroke-width="6"
+    stroke-linecap="round"
+  />
+  <path
+    d="M46 66C46 56 54 52 64 52H74C79.5 52 82 48.5 82 44"
+    stroke="#99F6E4"
+    stroke-width="5.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="46" cy="40" r="7" fill="#FFFFFF"/>
+  <circle cx="46" cy="84" r="7" fill="#FFFFFF"/>
+  <circle cx="82" cy="40" r="7" fill="#99F6E4"/>
+  <!-- Approval checkmark -->
+  <path
+    d="M66 78L74 86L90 68"
+    stroke="#FFFFFF"
+    stroke-width="6.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

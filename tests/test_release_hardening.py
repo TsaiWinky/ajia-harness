@@ -1,0 +1,123 @@
+"""Release-hardening tests for daemon identity checks, safe retries, and port config."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import server
+
+
+def _start_stub_server(handler_cls: type[BaseHTTPRequestHandler]):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, f"http://127.0.0.1:{port}"
+
+
+def test_probe_and_ensure_daemon_rejects_mismatched_data_dir_and_version(tmp_path, monkeypatch):
+    dir_a = tmp_path / "profile_a"
+    dir_b = tmp_path / "profile_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    class HealthHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            payload = json.dumps({
+                "ok": True,
+                "mode": "b_daemon",
+                "data_dir": str(dir_a),
+                "version": server.APP_VERSION,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd, url = _start_stub_server(HealthHandler)
+    try:
+        # Matching data_dir & version succeeds
+        monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(dir_a))
+        ok, conflict = server._ensure_local_daemon(url, dir_a / "logs")
+        assert ok is True and conflict is None
+
+        # Different data_dir fails explicitly instead of silently reusing daemon A
+        monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(dir_b))
+        ok, conflict = server._ensure_local_daemon(url, dir_b / "logs")
+        assert ok is False and conflict is not None
+        assert "data_dir" in conflict and str(dir_a) in conflict and str(dir_b) in conflict
+
+        # Version mismatch also fails explicitly
+        status, err = server._probe_daemon_health(url, expected_data_dir=dir_a, expected_version="9.9.9")
+        assert status == "mismatch" and err and "version" in err.lower()
+    finally:
+        server._DAEMON_CONFLICT_ERROR = None
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_http_json_does_not_retry_post_on_timeout_after_connect(tmp_path, monkeypatch):
+    post_count = 0
+
+    class SlowPostHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            payload = json.dumps({
+                "ok": True,
+                "data_dir": str(tmp_path),
+                "version": server.APP_VERSION,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            nonlocal post_count
+            post_count += 1
+            time.sleep(0.4)
+            payload = b'{"ok": true}'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
+
+    httpd, url = _start_stub_server(SlowPostHandler)
+    try:
+        monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(server, "_AUTO_START_CONFIG", (url, tmp_path / "logs"))
+        monkeypatch.setattr(server, "_DAEMON_CONFLICT_ERROR", None)
+        code, body = server._http_json("POST", f"{url}/cli-tasks", {"prompt": "once"}, timeout=0.1)
+        assert code == 503
+        assert "error" in body
+        assert post_count == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_default_daemon_url_honors_ajia_harness_port(monkeypatch):
+    monkeypatch.delenv("AJIA_HARNESS_URL", raising=False)
+    monkeypatch.delenv("MOCK_DAEMON_URL", raising=False)
+    monkeypatch.setenv("AJIA_HARNESS_PORT", "19999")
+    assert server._default_daemon_url() == "http://127.0.0.1:19999"

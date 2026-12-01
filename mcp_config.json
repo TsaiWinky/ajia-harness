@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "ajia-harness": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/start-mcp.sh",
+        "--mode",
+        "b",
+        "--cli-only",
+        "--auto-start-daemon",
+        "--log-dir",
+        "${PLUGIN_DATA}/logs"
+      ],
+      "env": {
+        "AJIA_HARNESS_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

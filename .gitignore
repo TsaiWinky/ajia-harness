@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+runtime/
+logs/
+mcp_app/node_modules/

@@ -1,0 +1,2591 @@
+// Socket-free DOM and MCP host message checks: node web/tests/goals_inline.cjs
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const { descendants, harness } = require('./dom_harness.cjs');
+
+function mcpHarness(bundle, task, {
+  hostContext = {}, hostCapabilities = {}, dashboardTasks = [task],
+  getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
+  getBrief = () => ({ view: 'brief', task }),
+  resolveApproval = () => ({ ok: true }),
+  recoverTask = () => ({ ok: true }),
+} = {}) {
+  const app = harness();
+  const { window, document, context, timers, intervals } = app;
+  const root = document.getElementById('app-root');
+  root.id = 'app-root';
+  root.querySelectorAll = () => descendants(root).filter(node => node.dataset.phaseStartedAt);
+  root.querySelector = () => root.querySelectorAll()[0] || null;
+  document.getElementById = id => id === root.id ? root : descendants(root).find(node => node.id === id) || null;
+  document.addEventListener = window.addEventListener;
+  const createElement = document.createElement;
+  document.createElement = tag => {
+    const element = Object.defineProperty(createElement(tag), 'childElementCount', {
+      get() { return this.children.filter(child => child.nodeType === 1).length; },
+    });
+    element.closest = selector => {
+      const selectors = selector.split(',').map(part => part.trim());
+      for (let node = element; node; node = node.parent) {
+        if (selectors.includes(node.tag) || selectors.includes(`[role='${node.getAttribute('role')}']`) ||
+          selectors.some(part => part.startsWith('.') && node.classList.contains(part.slice(1)))) return node;
+      }
+      return null;
+    };
+    return element;
+  };
+  Object.assign(window, {
+    setTimeout: context.setTimeout, clearTimeout: context.clearTimeout,
+    setInterval: context.setInterval, clearInterval: context.clearInterval,
+    removeEventListener(name) { delete this[name]; },
+  });
+  Object.assign(context, {
+    URL, AbortController, requestAnimationFrame() {},
+    ResizeObserver: class { observe() {} },
+    console: { ...console, debug() {} },
+  });
+  const outgoing = [];
+  const attachments = [];
+  const messages = [];
+  const toolHandlers = {
+    app_list_tasks: () => getDashboard(),
+    app_resolve_approval: resolveApproval,
+    app_retry_task: args => recoverTask('app_retry_task', args),
+    app_resume_task: args => recoverTask('app_resume_task', args),
+  };
+  const receive = message => window.message({ source: window.parent, data: { jsonrpc: '2.0', ...message } });
+  const notify = (method, params) => receive({ method: `ui/notifications/${method}`, params });
+  window.parent = {
+    postMessage({ id, method, params }) {
+      if (method === 'ui/initialize') {
+        receive({ id, result: {
+          protocolVersion: params.protocolVersion, hostInfo: { name: 'Test host', version: '1' },
+          hostCapabilities, hostContext,
+        } });
+      } else if (method === 'tools/call') {
+        outgoing.push(params.name);
+        const structuredContent = (toolHandlers[params.name] ?? getBrief)(params.arguments);
+        Promise.resolve(structuredContent).then(payload =>
+          receive({ id, result: { content: [], structuredContent: payload } }));
+      } else if (method === 'ui/update-model-context') {
+        attachments.push(params.content[0]?.text);
+        receive({ id, result: {} });
+      } else if (method === 'ui/message') {
+        messages.push(params.content[0]?.text);
+        receive({ id, result: {} });
+      }
+    },
+  };
+  bundle.runInContext(context, { displayErrors: false });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    root, document, window, outgoing, attachments, messages, intervals, flush,
+    input: (args, params) => notify('tool-input', { arguments: args, ...params }),
+    partialInput: (args, params) => notify('tool-input-partial', { arguments: args, ...params }),
+    result: (structuredContent, params) => notify('tool-result', { content: [], structuredContent, ...params }),
+    cancel: params => notify('tool-cancelled', { reason: 'test cancellation', ...params }),
+    changeHostContext: context => notify('host-context-changed', context),
+    button: text => descendants(root).find(node => node.tag === 'button' && node.textContent === text),
+    setHidden(hidden) {
+      document.hidden = hidden;
+      document.visibilitychange?.();
+    },
+    async afterFallbackDelay() {
+      for (const [id, timer] of timers) {
+        if (timer.ms > 150) continue;
+        timers.delete(id);
+        timer.fn();
+      }
+      await flush();
+    },
+  };
+}
+
+const html = fs.readFileSync(path.join(__dirname, '../mcp_app.html'), 'utf8');
+const bundle = new vm.Script(html.match(/<script>([\s\S]+)<\/script>/)[1], { filename: 'mcp_app.html' });
+const { roles } = JSON.parse(fs.readFileSync(path.join(__dirname, '../../agents.json'), 'utf8'));
+
+const byClass = (root, name) => descendants(root).filter(node => node.classList.contains(name));
+
+function pipelineSteps(root) {
+  return Object.fromEntries(byClass(root, 'pipeline-step').map(step => [
+    byClass(step, 'pipeline-text')[0].firstChild.textContent,
+    {
+      detail: byClass(step, 'pipeline-detail')[0].textContent,
+      title: step.title,
+      current: step.getAttribute('aria-current'),
+    },
+  ]));
+}
+
+function timedStep(label, detail, timestamp) {
+  const exact = new Date(timestamp * 1000).toLocaleTimeString([], {
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  const short = new Date(timestamp * 1000).toTimeString().slice(0, 5);
+  return { detail: `${detail} · ${short}`, title: `${label} · ${detail}（完成于 ${exact}）`, current: undefined };
+}
+
+function toggleCheck(row, open) {
+  // The in-memory DOM does not perform the browser's native disclosure action.
+  row.open = open;
+  row.fire('toggle');
+}
+
+test('Brief header shows coder and reviewer pills in order and keeps usage in the round summary', async () => {
+  const usage = {
+    coder: { input_tokens: 100, output_tokens: 20 },
+    reviewer: { input_tokens: 50, output_tokens: 10 },
+  };
+  const active = { round: 3, usage, ai_review: { reviewer_model: 'example-reviewer', reviewer_effort: 'xhigh' } };
+  const priorRounds = [
+    { round: 1, ai_review: { reviewer_model: 'older-review-model' } },
+    { round: 2, ai_review: { model: 'prior-review-model', effort: 'medium' } },
+  ];
+  const task = {
+    task_id: 'header-pills', kind: 'cli_exec', status: 'completed', rework_count: 2, usage,
+    cli_spec: { role: 'coder', model: 'example-coder', effort: 'high' },
+    ai_review: { reviewer_model: 'task-review-model', reviewer_effort: 'high' },
+    rounds: [...priorRounds, active],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  const header = () => byClass(app.root, 'top-bar')[0];
+  const pills = () => byClass(byClass(header(), 'title-wrap')[0], 'pill').map(pill => pill.textContent);
+
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.deepEqual(pills(), [
+    '已完成', 'header-pills', 'coder · example-coder · high', 'reviewer · example-reviewer · xhigh', '返工 #2',
+  ]);
+  assert.equal(byClass(header(), 'usage-ledger').length, 0);
+  const summary = byClass(app.root, 'card').find(card => card.textContent.includes('Round 3 执行摘要'));
+  const [roundLedger] = byClass(summary, 'usage-ledger');
+  assert.deepEqual(byClass(roundLedger, 'usage-entry').map(entry => entry.textContent), [
+    'Coder 100 in · 20 out', 'Reviewer 50 in · 10 out',
+  ]);
+
+  const rounds = [...priorRounds, { ...active, ai_review: { decision: 'pending' } }];
+  app.result({ view: 'brief', task: { ...task, rounds } });
+  await app.flush();
+  assert.equal(pills()[3], 'reviewer · task-review-model · high');
+
+  app.result({ view: 'brief', task: { ...task, rounds, ai_review: null } });
+  await app.flush();
+  assert.equal(pills()[3], 'reviewer · prior-review-model · medium');
+
+  app.button('R1').fire('click');
+  assert.equal(pills()[3], 'reviewer · older-review-model');
+});
+
+test('Brief header adds a reviewer pill only when review metadata supports it', async () => {
+  const task = { task_id: 'header-review', kind: 'cli_exec', status: 'completed' };
+  const coder = { role: 'coder', model: 'coder-model' };
+  const standalone = { role: 'reviewer', model: 'review-model', effort: 'high', sandbox: 'read-only' };
+  const review = { reviewer_model: 'review-model', reviewer_effort: 'high', verdict: 'approve' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  const cases = [
+    [{ cli_spec: standalone, ai_review: review }, ['reviewer · review-model · high']],
+    [{ cli_spec: { ...coder, auto_review: false } }, ['coder · coder-model']],
+    [{ cli_spec: { ...coder, auto_review: true }, ai_review: { decision: 'escalated', escalation_reason: '需人工放行' } },
+      ['coder · coder-model']],
+    [{ cli_spec: { ...coder, auto_review: false, review_policy: { reviewer_role: '  audit  ' } }, ai_review: { summary: '审查已完成' } },
+      ['coder · coder-model', 'audit']],
+    [{ cli_spec: coder, ai_review: { decision: 'auto_approved' }, active_round_stage_finished_at: { reviewer: 10 } },
+      ['coder · coder-model', 'reviewer']],
+  ];
+  for (const [details, expected] of cases) {
+    app.result({ view: 'brief', task: { ...task, ...details } });
+    await app.flush();
+    const [header] = byClass(app.root, 'top-bar');
+    assert.deepEqual(byClass(header, 'pill').map(pill => pill.textContent), ['已完成', task.task_id, ...expected]);
+  }
+});
+
+test('Brief live activity renders one SVG rail node and a trailing 24-hour time per row', async () => {
+  const cases = [
+    ['message', '消息', 'coder', 'Coder', '正在查看任务'],
+    ['command', '命令', 'coder', 'Coder', 'git status --short'],
+    ['edit', '编辑', 'coder', 'Coder', '更新说明'],
+    ['read', '读取', 'coder', 'Coder', '查看说明'],
+    ['search', '搜索', 'coder', 'Coder', '查找活动记录'],
+    ['review', '审查', 'reviewer', 'Reviewer', '检查变更'],
+    ['tool', '工具', 'system', '系统', '刷新状态'],
+    ['unknown', '活动', 'external', 'external', '同步进度'],
+  ];
+  const target = 'docs/README.md';
+  const ts = new Date(2026, 10, 27, 16, 4, 5).getTime() / 1000;
+  const recent = cases.map(([kind, , source, , summary], seq) => ({
+    kind, source, summary, seq, ts, target: kind === 'read' ? target : null,
+  }));
+  const task = { task_id: 'live-activity', status: 'running', live_activity: { phase: 'coding', recent } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const [list] = byClass(app.root, 'live-event-list');
+  assert.equal(list.children.length, cases.length);
+
+  const paths = new Map();
+  for (const [index, [kind, label, source, sourceLabel, summaryText]] of [...cases].reverse().entries()) {
+    const row = list.children[index];
+    assert.equal(row.children.length, 3);
+    assert.equal(byClass(row, 'pill').length, 0);
+    const [rail, detail, time] = row.children;
+    assert.equal(rail.className, 'live-event-rail');
+    assert.equal(rail.children.length, 1);
+    const [icon] = rail.children;
+    assert.equal(icon.className, `live-event-icon kind-${kind}`);
+    assert.equal(icon.title, `${label} · ${sourceLabel}`);
+    assert.equal(icon.getAttribute('aria-label'), label);
+    const [svg] = icon.children;
+    assert.equal(svg.tag, 'svg');
+    for (const [name, value] of Object.entries({
+      width: '14.5', height: '14.5', viewBox: '0 0 16 16', stroke: 'currentColor',
+      'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      fill: 'none', 'aria-hidden': 'true',
+    })) {
+      assert.equal(svg.getAttribute(name), value);
+    }
+    const iconPath = svg.firstChild.getAttribute('d');
+    assert.ok(iconPath);
+    paths.set(kind, iconPath);
+
+    assert.equal(detail.className, 'live-event-detail');
+    const [sourceNode, summary] = detail.children;
+    assert.equal(sourceNode.textContent, sourceLabel);
+    assert.equal(sourceNode.className, source === 'reviewer' ? 'live-event-source is-reviewer' : 'live-event-source');
+    assert.equal(summary.textContent, summaryText);
+    assert.equal(summary.className, kind === 'command' ? 'live-event-summary mono is-command' : 'live-event-summary');
+    if (kind === 'read') assert.equal(summary.title, target);
+
+    assert.equal(time.tag, 'time');
+    assert.equal(time.className, 'live-event-time muted mono');
+    assert.equal(time.textContent, '16:04:05');
+    assert.equal(time.title, '2026-11-27 16:04:05');
+  }
+  assert.equal(paths.get('unknown'), paths.get('tool'));
+  assert.equal(new Set(paths.values()).size, 7);
+});
+
+test('Brief live activity formats local midnight and Unix epoch, with a dash for unavailable times', async () => {
+  const midnight = new Date(2026, 10, 27, 0, 1, 2).getTime() / 1000;
+  const cases = [midnight, 0, null, undefined, NaN, Infinity, 1e13];
+  const recent = cases.map((ts, index) => ({ ts, seq: -index, kind: 'message', source: 'coder', summary: '消息正文' }));
+  const task = { task_id: 'live-activity-times', status: 'running', live_activity: { phase: 'coding', recent } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const [first, epoch, ...unavailable] = byClass(app.root, 'live-event-time');
+  assert.equal(first.textContent, '00:01:02');
+  assert.equal(epoch.textContent, new Date(0).toTimeString().slice(0, 8));
+  assert.equal(unavailable.length, 5);
+  for (const time of unavailable) {
+    assert.equal(time.textContent, '-');
+    assert.ok(!time.title);
+  }
+});
+
+test('Brief pipeline uses semantic glyphs and labeled steps on one rail', async () => {
+  const task = {
+    task_id: 'pipeline-task', kind: 'cli_exec', status: 'running',
+    events: [{ event_type: 'host_verify_started' }],
+    active_round_prechecks: { all_passed: false, action: 'warn', passed_count: 1, failed_count: 1, results: [] },
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const [rail] = byClass(app.root, 'pipeline');
+  assert.equal(rail.tag, 'ol');
+  assert.equal(rail.getAttribute('aria-label'), '执行阶段');
+  assert.deepEqual(rail.children.map(step => {
+    assert.equal(step.tag, 'li');
+    const [icon] = byClass(step, 'pipeline-icon');
+    assert.equal(icon.getAttribute('aria-hidden'), 'true');
+    const [text] = byClass(step, 'pipeline-text');
+    const [label, detail] = text.children;
+    assert.equal(label.tag, 'strong');
+    assert.ok(detail.classList.contains('pipeline-detail'));
+    assert.ok(detail.classList.contains('mono'));
+    return [icon.textContent, label.textContent, detail.textContent, step.getAttribute('aria-current')];
+  }), [
+    ['✓', '派单', '已派单', undefined],
+    ['✓', 'Coder', '已结束', undefined],
+    ['!', '增量静态预检', '1 通过 · 1 失败', undefined],
+    ['●', '验证', '验证中', 'step'],
+    ['○', '人工定夺', '待处理', undefined],
+  ]);
+  assert.equal(byClass(app.root, 'check-row')[0].open, true);
+
+  app.result({ view: 'brief', task: { ...task, status: 'cancelled', events: [], active_round_prechecks: null } });
+  await app.flush();
+  assert.equal(byClass(app.root, 'step-stopped')[0].firstChild.textContent, '✕');
+  assert.equal(byClass(app.root, 'checks-card').length, 0);
+});
+
+test('Brief pipeline finishes Coder as soon as its timestamp arrives during a running round', async () => {
+  const coderAt = new Date(2026, 10, 27, 16, 41, 19).getTime() / 1000;
+  const task = { task_id: 'coder-stage-time', kind: 'cli_exec', status: 'running' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  for (const coder of [undefined, Infinity, String(coderAt)]) {
+    app.result({ view: 'brief', task: { ...task, active_round_stage_finished_at: { coder } } });
+    await app.flush();
+    assert.deepEqual(pipelineSteps(app.root).Coder, { detail: '执行中', title: undefined, current: 'step' });
+  }
+
+  for (const coder of [coderAt, 0]) {
+    const stages = { coder };
+    app.result({ view: 'brief', task: { ...task, active_round_stage_finished_at: stages } });
+    await app.flush();
+    assert.deepEqual(pipelineSteps(app.root).Coder, timedStep('Coder', '已结束', coder));
+
+    for (const status of ['failed', 'cancelled']) {
+      app.result({ view: 'brief', task: {
+        ...task, status, rounds: [{ round: 1, outcome: status, stage_finished_at: stages }],
+      } });
+      await app.flush();
+      assert.deepEqual(pipelineSteps(app.root).Coder, timedStep('Coder', '已中断', coder));
+    }
+  }
+});
+
+test('Brief pipeline uses saved stage times and hides times on current and idle steps', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const times = {
+    dispatch: start, coder: start + 60, precheck: start + 120, commit_preflight: start + 180,
+    verify: start + 240, reviewer: start + 300, decision: start + 420,
+  };
+  const prechecks = { all_passed: true, passed_count: 1, failed_count: 0, results: [] };
+  const preflight = { all_passed: true, results: [] };
+  const task = {
+    task_id: 'pipeline-times', kind: 'cli_exec', status: 'running', created_at: start - 900,
+    cli_spec: { sandbox: 'workspace-write', auto_review: true },
+    active_round_prechecks: prechecks, active_round_commit_preflight: preflight,
+    active_round_stage_finished_at: times,
+    events: [{ event_type: 'host_verify_started', timestamp: start + 200 }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root), {
+    '派单': timedStep('派单', '已派单', times.dispatch),
+    Coder: timedStep('Coder', '已结束', times.coder),
+    '增量静态预检': timedStep('增量静态预检', '1 通过 · 0 失败', times.precheck),
+    '提交预检': timedStep('提交预检', '已通过', times.commit_preflight),
+    '验证': { detail: '验证中', title: undefined, current: 'step' },
+    Reviewer: { detail: '待审查', title: undefined, current: undefined },
+    '人工定夺': { detail: '待处理', title: undefined, current: undefined },
+  });
+
+  const round = {
+    round: 1, outcome: 'waiting_for_approval', prechecks, commit_preflight: preflight,
+    host_verification: { all_passed: true, results: [] },
+    ai_review: { verdict: 'approve' }, stage_finished_at: times,
+  };
+  const approval = { approval_id: 'stage-approval', status: 'pending', is_pending: true };
+  const waiting = { ...task, status: 'waiting_for_approval', rounds: [round], approval };
+  app.result({ view: 'brief', task: waiting });
+  await app.flush();
+  const steps = pipelineSteps(app.root);
+  assert.deepEqual(steps['验证'], timedStep('验证', '已通过', times.verify));
+  assert.equal(steps['验证'].detail, '已通过 · 16:44');
+  assert.deepEqual(steps.Reviewer, timedStep('Reviewer', '建议批准', times.reviewer));
+  assert.deepEqual(steps['人工定夺'], { detail: '待你定夺', title: undefined, current: 'step' });
+
+  const approved = {
+    ...waiting, status: 'completed',
+    approval: { ...approval, status: 'approved', is_pending: false, resolved_at: times.decision + 60 },
+  };
+  app.result({ view: 'brief', task: approved });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', times.decision));
+
+  app.result({ view: 'brief', task: { ...approved, rounds: [{ ...round, stage_finished_at: undefined }] } });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approved.approval.resolved_at));
+});
+
+test('Brief pipeline shows the decision for the current approval and the historical round', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const reworkAt = start + 120;
+  const supersededAt = start + 240;
+  const approvedAt = start + 360;
+  const rounds = [
+    { round: 1, outcome: 'waiting_for_approval', finished_at: start + 60, stage_finished_at: { decision: start + 90 } },
+    { round: 2, outcome: 'waiting_for_approval', finished_at: start + 180 },
+  ];
+  const rework = {
+    approval_id: 'a1', round: 1, status: 'rework', resolved_at: reworkAt,
+    created_at: rounds[0].finished_at, resolution_source: 'mcp_app_ui', trusted: true,
+  };
+  const task = {
+    task_id: 'restored-approval-times', kind: 'cli_exec', status: 'waiting_for_approval', rework_count: 1,
+    rounds, approval_history: [rework], approval: { approval_id: 'a2', status: 'pending', is_pending: true },
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
+  app.button('最新').fire('click');
+
+  app.result({ view: 'brief', task: {
+    ...task, status: 'completed',
+    approval: { approval_id: 'a3', status: 'approved', checkpoint_round: 1, resolved_at: approvedAt + 60 },
+    approval_history: [
+      rework,
+      { ...rework, approval_id: 'a2', round: 2, status: 'superseded', resolved_at: supersededAt,
+        created_at: rounds[1].finished_at, trusted: false },
+      { ...rework, approval_id: 'a3', status: 'approved', resolved_at: approvedAt, created_at: supersededAt },
+    ],
+  } });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
+  app.button('R2').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['人工定夺'], timedStep('人工定夺', '曾进入审批', supersededAt));
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
+});
+
+test('Brief pipeline attributes restored-round rework to the approval even when the rework count matches another round', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const supersededAt = start + 240;
+  const restoredReworkAt = start + 360;
+  const task = {
+    task_id: 'restored-rework', kind: 'cli_exec', status: 'queued', rework_count: 2,
+    rounds: [
+      { round: 1, outcome: 'waiting_for_approval', finished_at: start + 60 },
+      { round: 2, outcome: 'waiting_for_approval', finished_at: start + 180 },
+    ],
+    events: [
+      { event_type: 'rework_requested', timestamp: start + 120, data: { approval_id: 'a1', rework_count: 1 } },
+      { event_type: 'rework_requested', timestamp: restoredReworkAt, data: { approval_id: 'a3', rework_count: 2 } },
+    ],
+    approval_history: [
+      { approval_id: 'a1', round: 1, status: 'rework', resolved_at: start + 120,
+        created_at: start + 60, resolution_source: 'mcp_app_ui', trusted: true },
+      { approval_id: 'a2', round: 2, status: 'superseded', resolved_at: supersededAt,
+        created_at: start + 180, resolution_source: 'mcp_app_ui', trusted: false },
+      { approval_id: 'a3', round: 1, status: 'rework', resolved_at: restoredReworkAt,
+        created_at: supersededAt, resolution_source: 'mcp_app_ui', trusted: true },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', restoredReworkAt));
+  app.button('R2').fire('click');
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps['返工'], undefined);
+  assert.deepEqual(steps['人工定夺'], timedStep('人工定夺', '曾进入审批', supersededAt));
+
+  app.result({ view: 'brief', task: {
+    ...task, approval_history: task.approval_history.filter(entry => entry.round === 1),
+  } });
+  await app.flush();
+  app.button('R2').fire('click');
+  assert.equal(pipelineSteps(app.root)['返工'], undefined);
+  assert.equal(pipelineSteps(app.root)['人工定夺'].detail, '曾进入审批');
+});
+
+test('Brief pipeline uses the rework event time for legacy approvals and leaves missing times blank', async () => {
+  const waitingAt = new Date(2026, 10, 27, 10).getTime() / 1000;
+  const reworkAt = new Date(2026, 10, 27, 15).getTime() / 1000;
+  const first = { round: 1, outcome: 'waiting_for_approval', finished_at: waitingAt };
+  const task = {
+    task_id: 'legacy-rework-time', kind: 'cli_exec', status: 'queued', rework_count: 1, rounds: [first],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  const reworkEvents = [
+    { event_type: 'rework_requested', data: { approval_id: 'a1', rework_count: 1 } },
+    { event_type: 'round_rolled_back', data: { mode: 'rework', previous_approval_id: 'a1', target_round: 1 } },
+  ];
+  for (const event of reworkEvents) {
+    app.result({ view: 'brief', task: { ...task, events: [{ ...event, timestamp: reworkAt }] } });
+    await app.flush();
+    app.button('R1').fire('click');
+    assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
+  }
+
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['人工定夺'], { detail: '曾进入审批', title: undefined, current: undefined });
+
+  app.result({ view: 'brief', task: { ...task, rounds: [{ ...first, outcome: 'rework_requested' }] } });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], { detail: '已转入返工', title: undefined, current: undefined });
+});
+
+test('Brief pipeline dates cancellation after the round entered approval, even after approval expires', async () => {
+  const waitingAt = new Date(2026, 10, 27, 10).getTime() / 1000;
+  const cancelledAt = new Date(2026, 10, 27, 15).getTime() / 1000;
+  const olderCancel = { event_type: 'cancelled', timestamp: waitingAt - 60 };
+  const task = {
+    task_id: 'cancelled-after-approval', kind: 'cli_exec', status: 'cancelled', rework_count: 1,
+    rounds: [
+      { round: 1, outcome: 'cancelled', finished_at: olderCancel.timestamp },
+      { round: 2, outcome: 'waiting_for_approval', finished_at: waitingAt },
+    ],
+    approval: { approval_id: 'a2', status: 'pending', is_pending: true, created_at: waitingAt },
+    events: [olderCancel, { event_type: 'cancelled', timestamp: cancelledAt }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  for (const is_pending of [true, false]) {
+    app.result({ view: 'brief', task: { ...task, approval: { ...task.approval, is_pending } } });
+    await app.flush();
+    const steps = pipelineSteps(app.root);
+    assert.equal(steps['人工定夺'], undefined);
+    assert.deepEqual(steps['执行结束'], timedStep('执行结束', '已取消', cancelledAt));
+  }
+
+  app.result({ view: 'brief', task: {
+    ...task, approval: { ...task.approval, is_pending: false }, events: [olderCancel],
+  } });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['执行结束'], { detail: '已取消', title: undefined, current: undefined });
+});
+
+test('Brief pipeline requires a matching approval event to date a legacy round cancellation', async () => {
+  const at = (hour, minute = 0) => new Date(2026, 10, 27, hour, minute).getTime() / 1000;
+  const priorApproval = { event_type: 'waiting_for_approval', timestamp: at(10), data: { approval_id: 'a1' } };
+  const priorCancel = { event_type: 'cancelled', timestamp: at(11) };
+  const beforeApproval = { event_type: 'cancelled', timestamp: at(14, 15) };
+  const approvalEvent = { event_type: 'waiting_for_approval', timestamp: at(14, 30), data: { approval_id: 'a2' } };
+  const cancelEvent = { event_type: 'cancelled', timestamp: at(15) };
+  const task = {
+    task_id: 'legacy-cancelled-after-approval', kind: 'cli_exec', status: 'cancelled', rework_count: 1,
+    rounds: [
+      { round: 1, outcome: 'cancelled' },
+      { round: 2, outcome: 'waiting_for_approval', started_at: at(14) },
+    ],
+    approval: { approval_id: 'a2', status: 'pending', is_pending: false },
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  const undated = { detail: '已取消', title: undefined, current: undefined };
+  const cases = [
+    [[priorApproval, priorCancel, approvalEvent], undated],
+    [[priorApproval, priorCancel, beforeApproval, approvalEvent], undated],
+    [[priorApproval, priorCancel, cancelEvent], undated],
+    [[priorApproval, priorCancel, beforeApproval, approvalEvent, cancelEvent], timedStep('执行结束', '已取消', at(15))],
+  ];
+  for (const [events, expected] of cases) {
+    app.result({ view: 'brief', task: { ...task, events } });
+    await app.flush();
+    assert.deepEqual(pipelineSteps(app.root)['执行结束'], expected);
+  }
+});
+
+test('Brief pipeline dates cancellation after restoring a failed checkpoint', async () => {
+  const failureAt = new Date(2026, 10, 27, 10).getTime() / 1000;
+  const restoredAt = new Date(2026, 10, 27, 14).getTime() / 1000;
+  const cancelledAt = new Date(2026, 10, 27, 15).getTime() / 1000;
+  const task = {
+    task_id: 'cancelled-restored-failure', kind: 'cli_exec', status: 'cancelled', rework_count: 0,
+    rounds: [{ round: 1, outcome: 'failed', finished_at: failureAt, stage_finished_at: { decision: failureAt } }],
+    approval: { approval_id: 'restored-a1', status: 'pending', is_pending: false, checkpoint_round: 1, created_at: restoredAt },
+    events: [
+      { event_type: 'cancelled', timestamp: restoredAt - 60 },
+      { event_type: 'round_rolled_back', timestamp: restoredAt,
+        data: { mode: 'prepare_approval', approval_id: 'restored-a1', target_round: 1 } },
+      { event_type: 'cancelled', timestamp: cancelledAt },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['执行结束'], timedStep('执行结束', '已取消', cancelledAt));
+
+  app.result({ view: 'brief', task: { ...task, approval: { ...task.approval, created_at: undefined } } });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['执行结束'], timedStep('执行结束', '已取消', cancelledAt));
+
+  app.result({ view: 'brief', task: { ...task, events: task.events.slice(0, -1) } });
+  await app.flush();
+  assert.deepEqual(pipelineSteps(app.root)['执行结束'], { detail: '已取消', title: undefined, current: undefined });
+
+  app.result({ view: 'brief', task: { ...task, approval: undefined, status: 'queued', rework_count: 1 } });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['执行结束'], timedStep('执行结束', '失败', failureAt));
+});
+
+test('Brief pipeline keeps the original failure time when a restored approval requests rework', async () => {
+  const failureAt = new Date(2026, 10, 27, 10).getTime() / 1000;
+  const decisionAt = failureAt - 60;
+  const reworkAt = new Date(2026, 10, 27, 15).getTime() / 1000;
+  const task = {
+    task_id: 'restored-failure', kind: 'cli_exec', status: 'queued', rework_count: 1,
+    approval_history: [{ approval_id: 'restored-a1', round: 1, status: 'rework', resolved_at: reworkAt }],
+    events: [{ event_type: 'rework_requested', timestamp: reworkAt, data: { approval_id: 'restored-a1', rework_count: 1 } }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  for (const stage_finished_at of [{ decision: decisionAt }, undefined]) {
+    app.result({ view: 'brief', task: {
+      ...task, rounds: [{ round: 1, outcome: 'failed', finished_at: failureAt, stage_finished_at }],
+    } });
+    await app.flush();
+    app.button('R1').fire('click');
+    const steps = pipelineSteps(app.root);
+    assert.equal(steps['返工'], undefined);
+    assert.deepEqual(steps['执行结束'], timedStep('执行结束', '失败', stage_finished_at?.decision ?? failureAt));
+  }
+
+  app.result({ view: 'brief', task: {
+    ...task, status: 'failed', rework_count: 0,
+    approval: { approval_id: 'pending-a1', status: 'pending', is_pending: false },
+    rounds: [{ round: 1, outcome: 'failed', finished_at: failureAt }],
+  } });
+  await app.flush();
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps['人工定夺'], undefined);
+  assert.deepEqual(steps['执行结束'], timedStep('执行结束', '失败', failureAt));
+});
+
+test('Brief pipeline links legacy restored rework to the rollback approval instead of the rework count', async () => {
+  const start = new Date(2026, 10, 27, 10).getTime() / 1000;
+  const reworkAt = start + 240;
+  const task = {
+    task_id: 'legacy-restored-round', kind: 'cli_exec', status: 'queued', rework_count: 2,
+    rounds: [
+      { round: 1, outcome: 'waiting_for_approval', finished_at: start },
+      { round: 2, outcome: 'waiting_for_approval', finished_at: start + 120 },
+    ],
+    events: [
+      { event_type: 'rework_requested', timestamp: start + 60, data: { approval_id: 'a1', rework_count: 1 } },
+      { event_type: 'round_rolled_back', timestamp: start + 180,
+        data: { mode: 'prepare_approval', approval_id: 'a3', previous_approval_id: 'a2', target_round: 1 } },
+      { event_type: 'rework_requested', timestamp: reworkAt, data: { approval_id: 'a3', rework_count: 2 } },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
+  app.button('R2').fire('click');
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps['返工'], undefined);
+  assert.deepEqual(steps['人工定夺'], { detail: '曾进入审批', title: undefined, current: undefined });
+});
+
+test('Brief pipeline keeps the automatic rework time after its restored approval is superseded', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const autoReworkAt = start + 60;
+  const restoredAt = start + 180;
+  const supersededAt = start + 240;
+  const task = {
+    task_id: 'restored-auto-rework', kind: 'cli_exec', status: 'waiting_for_approval', rework_count: 1,
+    approval: { approval_id: 'a3', status: 'pending', is_pending: true, checkpoint_round: 2 },
+    rounds: [
+      { round: 1, outcome: 'auto_rework', finished_at: autoReworkAt, stage_finished_at: { decision: autoReworkAt } },
+      { round: 2, outcome: 'waiting_for_approval', finished_at: start + 120 },
+    ],
+    approval_history: [
+      { approval_id: 'a1', round: 2, status: 'superseded', resolved_at: restoredAt,
+        created_at: start + 120, resolution_source: 'mcp_app_ui', trusted: false },
+      { approval_id: 'a2', round: 1, status: 'superseded', resolved_at: supersededAt,
+        created_at: restoredAt, resolution_source: 'mcp_app_ui', trusted: false },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', autoReworkAt));
+});
+
+test('Brief pipeline preserves legacy rework when history only records a different approval in the same round', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const originalReworkAt = start + 120;
+  const task = {
+    task_id: 'legacy-restored-rework', kind: 'cli_exec', status: 'waiting_for_approval', rework_count: 1,
+    approval: { approval_id: 'a3', status: 'pending', is_pending: true, checkpoint_round: 2 },
+    rounds: [
+      { round: 1, outcome: 'waiting_for_approval', finished_at: start + 60, stage_finished_at: { decision: originalReworkAt } },
+      { round: 2, outcome: 'waiting_for_approval', finished_at: start + 180 },
+    ],
+    events: [
+      { event_type: 'rework_requested', timestamp: originalReworkAt + 1, data: { approval_id: 'a1', rework_count: 1 } },
+    ],
+    approval_history: [
+      { approval_id: 'a2', round: 1, status: 'superseded', resolved_at: start + 300,
+        created_at: start + 240, resolution_source: 'mcp_app_ui', trusted: false },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', originalReworkAt));
+
+  app.result({ view: 'brief', task: {
+    ...task, approval_history: [{ ...task.approval_history[0], approval_id: 'a1' }],
+  } });
+  await app.flush();
+  app.button('R1').fire('click');
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps['返工'], undefined);
+  assert.deepEqual(steps['人工定夺'], timedStep('人工定夺', '曾进入审批', start + 300));
+});
+
+test('Brief pipeline keeps a resolved rollback approval on the round that owned it', async () => {
+  const start = new Date(2026, 10, 27, 16, 40, 19).getTime() / 1000;
+  const reworkAt = start + 120;
+  const completionAt = start + 240;
+  const task = {
+    task_id: 'previous-round-approval', kind: 'cli_exec', status: 'completed', rework_count: 1,
+    approval: { approval_id: 'a1', status: 'rework', resolved_at: reworkAt },
+    approval_history: [
+      { approval_id: 'a1', round: 1, status: 'rework', resolved_at: reworkAt,
+        created_at: start + 60, resolution_source: 'mcp_app_ui', trusted: false },
+    ],
+    rounds: [
+      { round: 1, outcome: 'waiting_for_approval', finished_at: start + 60 },
+      { round: 2, outcome: 'completed', finished_at: completionAt },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps['人工定夺'], undefined);
+  assert.deepEqual(steps['完成'], timedStep('完成', '执行结束', completionAt));
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
+
+  app.result({ view: 'brief', task: { ...task, approval_history: undefined } });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['人工定夺'], undefined);
+  assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '执行结束', completionAt));
+});
+
+test('Brief pipeline falls back to old round events and leaves missing times blank', async () => {
+  const start = new Date(2026, 10, 27, 0, 1, 23).getTime() / 1000;
+  const events = [
+    { event_type: 'cli_event', timestamp: start + 20 },
+    { event_type: 'precheck_started', timestamp: start + 60 },
+    { event_type: 'precheck_completed', timestamp: start + 120 },
+    { event_type: 'commit_preflight_completed', timestamp: start + 150 },
+    { event_type: 'host_verify_completed', timestamp: start + 180, data: { all_passed: true } },
+    { event_type: 'reviewer_event', timestamp: start + 240 },
+    { event_type: 'reviewer_event', timestamp: start + 300 },
+    { event_type: 'reviewer_event', timestamp: start + 400 },
+  ];
+  const first = {
+    round: 1, outcome: 'auto_rework', finished_at: start + 360, ai_review: { verdict: 'rework' },
+    prechecks: { all_passed: true, passed_count: 1, failed_count: 0, results: [] },
+    commit_preflight: { all_passed: false, action: 'escalate', results: [] },
+  };
+  const task = {
+    task_id: 'legacy-pipeline-times', kind: 'cli_exec', status: 'completed', rework_count: 1, created_at: start,
+    events, rounds: [first, { round: 2, started_at: start + 380, outcome: 'completed' }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  let steps = pipelineSteps(app.root);
+  assert.deepEqual(steps['派单'], timedStep('派单', '已派单', start + 380));
+  assert.deepEqual(steps['完成'], { detail: '执行结束', title: undefined, current: undefined });
+  app.button('R1').fire('click');
+  steps = pipelineSteps(app.root);
+  assert.deepEqual(steps, {
+    '派单': timedStep('派单', '已派单', start),
+    Coder: timedStep('Coder', '已结束', start + 60),
+    '增量静态预检': timedStep('增量静态预检', '1 通过 · 0 失败', start + 120),
+    '提交预检': timedStep('提交预检', '需人工处理', start + 150),
+    '验证': timedStep('验证', '已通过', start + 180),
+    Reviewer: timedStep('Reviewer', '建议返工', start + 300),
+    '返工': timedStep('返工', '已转入返工', first.finished_at),
+  });
+  assert.equal(steps['派单'].detail, '已派单 · 00:01');
+
+  app.result({ view: 'brief', task: {
+    ...task, approval_history: [{
+      approval_id: 'review-gate', round: 1, status: 'continued', resolved_at: start + 150,
+      created_at: start + 120, resolution_source: 'mcp_app_ui', trusted: true,
+    }],
+  } });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', first.finished_at));
+});
+
+test('Brief groups all check evidence below the standalone Coder summary', async () => {
+  const approval = { approval_id: 'decision-card', status: 'pending', is_pending: true };
+  const review = {
+    verdict: 'escalate', decision: 'escalated', risk_level: 'medium',
+    reviewer_model: 'review-model', reviewer_effort: 'high',
+    summary: '**请复核变更**', escalation_reason: '需要人工判断验证结果', rework_instruction: '修复检查失败',
+  };
+  const task = {
+    task_id: 'checks-task', kind: 'cli_exec', status: 'waiting_for_approval', approval,
+    ai_review: review,
+    rounds: [{
+      round: 1, coder_summary: 'Coder 原始交付说明', ai_review: review,
+      prechecks: {
+        all_passed: true, passed_count: 2, failed_count: 0,
+        results: [
+          { name: 'lint', command: ['lint', 'src/main.ts'], matched_files: ['src/main.ts'], passed: true, duration_sec: 1.2, output_tail: 'lint output' },
+          { name: 'format', command: ['format'], matched_files: ['src/main.ts'], passed: true, duration_sec: 2.6, output_tail: 'format output' },
+        ],
+      },
+      commit_preflight: {
+        all_passed: true, commit_subject: 'fix: check brief',
+        results: [{ name: 'commit-msg', passed: true, output_tail: 'hook output' }],
+      },
+      host_verification: {
+        all_passed: false, passed_count: 1, total: 2,
+        results: [
+          { command: ['node', 'pass.cjs'], passed: true, returncode: 0, duration_sec: 0.2, output_tail: 'passed command output' },
+          { command: 'node fail.cjs', passed: false, returncode: 1, duration_sec: 0.5, output_tail: 'failed command output' },
+        ],
+      },
+      usage: { reviewer: { input_tokens: 120, output_tokens: 40, cached_input_tokens: 0, duration_sec: 4.2 } },
+    }],
+  };
+  const app = mcpHarness(bundle, task, { hostCapabilities: { updateModelContext: {} } });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const [card] = byClass(app.root, 'checks-card');
+  const [coder] = byClass(app.root, 'coder-summary-panel');
+  assert.equal(card.parent, coder.parent);
+  assert.equal(card.parent.children.at(-2), coder);
+  assert.match(coder.textContent, /Coder 总结.*Coder 原始交付说明/);
+  assert.match(byClass(card, 'checks-head')[0].textContent, /验证与审查清单（4 项）.*点击展开命令输出或附带到主对话/);
+  const rows = () => byClass(app.root, 'check-row');
+  const [precheck, preflight, host, reviewer] = rows();
+  assert.deepEqual(rows().map(row => [row.tag, row.open, byClass(row, 'check-icon')[0].textContent]), [
+    ['details', false, '✓'], ['details', false, '✓'], ['details', true, '✕'], ['details', true, '⚠'],
+  ]);
+  assert.match(precheck.firstChild.textContent, /增量静态预检.*2 通过 · 0 失败.*3\.8s/);
+  assert.match(precheck.children[1].textContent, /\$ lint src\/main\.ts.*命中文件：src\/main\.ts.*lint output/);
+  assert.match(preflight.children[1].textContent, /fix: check brief.*commit-msg.*通过.*hook output/);
+  assert.match(host.firstChild.textContent, /宿主机验证 \(Host Verification\).*1\/2 未通过.*0\.7s/);
+  assert.match(host.children[1].textContent, /\$ node fail\.cjs.*失败.*退出码 1 · 0\.5s.*failed command output/);
+  assert.match(reviewer.firstChild.textContent, /中风险 · 建议升级人工.*4\.2s/);
+  assert.match(reviewer.children[1].textContent, /\$ review-model · effort=high · 120 in · 40 out tokens.*请复核变更.*修复检查失败/);
+  const callouts = byClass(app.root, 'escalation-callout');
+  assert.equal(callouts.length, 2);
+  for (const callout of callouts) {
+    assert.match(callout.textContent, /⚠.*升级人工原因：.*需要人工判断验证结果/);
+  }
+
+  const hostAttachments = descendants(host).filter(node => node.tag === 'button');
+  assert.equal(hostAttachments.length, 3);
+  toggleCheck(host, false);
+  const event = hostAttachments[0].fire('click');
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(event.propagationStopped, true);
+  await app.flush();
+  assert.equal(rows()[2].open, false);
+  assert.match(app.root.textContent, /已附带到输入框上下文/);
+  assert.match(app.attachments[0], /failed command output/);
+  assert.doesNotMatch(app.attachments[0], /passed command output/);
+
+  toggleCheck(rows()[2], true);
+  const commandAttach = descendants(rows()[2].children[1]).find(node => node.tag === 'button');
+  commandAttach.fire('click');
+  await app.flush();
+  assert.match(app.attachments[1], /passed command output/);
+  assert.doesNotMatch(app.attachments[1], /failed command output/);
+  assert.equal(rows()[2].open, true);
+
+  const [round] = task.rounds;
+  const verification = round.host_verification;
+  const approved = { verdict: 'approve', summary: '审查已通过' };
+  app.result({ view: 'brief', task: { ...task, ai_review: approved, rounds: [{
+    ...round, ai_review: approved,
+    host_verification: {
+      ...verification, all_passed: true, passed_count: 2,
+      results: verification.results.map((result, index) => ({
+        ...result, passed: true, returncode: 0, output_tail: `passing output ${index + 1}`,
+      })),
+    },
+  }] } });
+  await app.flush();
+  assert.deepEqual(rows().map(row => row.open), [false, false, false, false]);
+  assert.match(rows()[2].firstChild.textContent, /2\/2 通过/);
+  descendants(rows()[2].firstChild).find(node => node.tag === 'button').fire('click');
+  await app.flush();
+  assert.match(app.attachments[2], /passing output 1[\s\S]*passing output 2/);
+  assert.equal(rows()[2].open, false);
+});
+
+test('Brief review badge distinguishes the reviewer verdict from the policy decision', async () => {
+  const task = { task_id: 'review-policy-split', kind: 'cli_exec', status: 'waiting_for_approval' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  const cases = [
+    [{ verdict: 'approve', decision: 'escalated', risk_level: 'high', escalation_reason: '高风险需人工复核' },
+      '高风险 · Reviewer 建议批准 · 策略已转人工'],
+    [{ decision: 'escalated', escalation_reason: '命中受保护路径' }, '策略已转人工'],
+    [{ verdict: 'approve', decision: 'auto_rework', rework_instruction: '修复预检失败' }, 'Reviewer 建议批准 · 自动返工'],
+  ];
+  for (const [ai_review, expectedBadge] of cases) {
+    app.result({ view: 'brief', task: { ...task, ai_review } });
+    await app.flush();
+    const [row] = byClass(app.root, 'check-row');
+    assert.match(row.firstChild.textContent, /AI Reviewer 审查结论/);
+    assert.equal(byClass(row, 'check-badge')[0].textContent, expectedBadge);
+  }
+});
+
+test('Brief check disclosure choices persist through polling and reset for another round or task', async () => {
+  const oldRound = {
+    round: 1, outcome: 'auto_rework',
+    ai_review: { verdict: 'rework', rework_instruction: '调整上轮代码' },
+  };
+  const task = {
+    task_id: 'poll-checks', kind: 'cli_exec', status: 'running', rework_count: 1, rounds: [oldRound],
+    active_round_prechecks: { all_passed: true, passed_count: 1, failed_count: 0, results: [] },
+    active_round_commit_preflight: { all_passed: false, commit_subject: 'fix: summary', reason: 'hook needs work', results: [] },
+  };
+  let polledTask = task;
+  const app = mcpHarness(bundle, task, { getBrief: () => ({ view: 'brief', task: polledTask }) });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const rows = () => byClass(app.root, 'check-row');
+  const open = () => rows().map(row => row.open);
+  assert.deepEqual(open(), [false, true]);
+  assert.match(rows()[1].children[1].textContent, /hook needs work/);
+  assert.equal(app.button('附带'), undefined);
+  rows()[1].fire('toggle'); // The browser may dispatch an event for the initial open state.
+  toggleCheck(rows()[0], true);
+  const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
+  assert.ok(poll);
+  polledTask = {
+    ...task, active_round_commit_preflight: { ...task.active_round_commit_preflight, all_passed: true },
+  };
+  poll.fn();
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+  assert.deepEqual(open(), [true, false]);
+
+  app.button('R1').fire('click');
+  assert.match(rows()[0].textContent, /调整上轮代码/);
+  assert.deepEqual(open(), [true]);
+  toggleCheck(rows()[0], false);
+  app.button('最新').fire('click');
+  assert.deepEqual(open(), [false, false]);
+  assert.match(byClass(app.root, 'checks-head')[0].textContent, /验证与审查清单（2 项）/);
+
+  toggleCheck(rows()[0], true);
+  app.result({ view: 'brief', task: { ...task, task_id: 'another-task' } });
+  await app.flush();
+  assert.deepEqual(open(), [false, true]);
+});
+
+test('MCP goal strips current and historical Reviewer prefixes', async () => {
+  const legacyReviewerPrefix = '请以对抗式挑刺视角进行全面的纯只读审查，不得修改文件。'
+    + '切勿轻信 coder 的自述总结，须以原始需求、工作区 diff 与客观验证证据为准。'
+    + '接近时限前及时收束审查，预留时间在超时前输出结构化的最终审阅结论。';
+  const paragraphs = ['请进行全面的只读审查，重点检查退款是否会重复入账。', '请输出结构化的最终审阅结论。'];
+  const task = { task_id: 'review-task', kind: 'cli_exec', status: 'completed' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  for (const prefix of [roles.reviewer.prompt_prefix, legacyReviewerPrefix]) {
+    const cli_spec = { role: 'reviewer', sandbox: 'read-only', prompt: [prefix, ...paragraphs].join('\r\n\r\n') };
+    app.result({ view: 'brief', task: { ...task, cli_spec } });
+    await app.flush();
+    const goal = byClass(app.root, 'card').find(card => card.firstChild?.textContent === '任务目标');
+    assert.ok(goal);
+    assert.deepEqual(goal.children[1].children.map(node => node.textContent), paragraphs);
+  }
+});
+
+async function testMcpApp() {
+  const shortGoal = '修'.repeat(359) + '🚀';
+  const longGoal = shortGoal + '\n\n**完整目标结尾**';
+  const task = {
+    task_id: 'wait-task', label: '工作区任务', kind: 'cli_exec', status: 'running',
+    cli_spec: { prompt: roles.coder.prompt_prefix + '\r\n\r\n' + longGoal },
+    live_activity: {
+      phase: 'coding', phase_started_at: Date.now() / 1000 - 10,
+      current_action: '检查任务状态', recent: [{ kind: 'read', summary: '详细活动记录' }],
+    },
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.input({ task_id: task.task_id });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.deepEqual(app.outgoing, []);
+  assert.equal(app.intervals.size, 0);
+  assert.equal(app.root.children.length, 1);
+  assert.match(app.root.textContent, /正在等待任务 wait-task 状态更新/);
+
+  app.result({ view: 'inline', timed_out: true, task });
+  await app.flush();
+  assert.equal(app.root.children.length, 1);
+  assert.match(app.root.textContent, /工作区任务.*Coder 编码中.*耗时 00:\d\d.*检查任务状态/);
+  assert.doesNotMatch(app.root.textContent, /实时活动流|详细活动记录|执行摘要|控制塔/);
+  assert.equal(app.intervals.size, 0);
+  assert.deepEqual(app.outgoing, []);
+
+  app.result({ view: 'inline', timed_out: true, task: { ...task, status: 'queued', live_activity: { phase: 'queued' } } });
+  await app.flush();
+  assert.match(app.root.textContent, /排队中/);
+  assert.equal(app.intervals.size, 0);
+  app.result({ view: 'inline', timed_out: true, task });
+  await app.flush();
+
+  app.button('展开简报').fire('click');
+  assert.match(app.root.textContent, /实时活动流/);
+  assert.match(app.root.textContent, /任务目标/);
+  assert.match(app.root.textContent, new RegExp(shortGoal + '…', 'u'));
+  assert.doesNotMatch(app.root.textContent, /完整目标结尾|请在隔离工作区中清晰地实现需求/);
+  const toggle = app.button('展开完整目标');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  toggle.fire('click');
+  assert.equal(toggle.textContent, '收起目标');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.match(app.root.textContent, /完整目标结尾/);
+  const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
+  assert.ok(poll);
+  poll.fn();
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+  assert.match(app.root.textContent, /完整目标结尾/);
+  app.button('收起目标').fire('click');
+  assert.doesNotMatch(app.root.textContent, /完整目标结尾/);
+  assert.equal(app.button('展开完整目标').getAttribute('aria-expanded'), 'false');
+  app.button('展开完整目标').fire('click');
+
+  app.result({ view: 'brief', task: { ...task, task_id: 'next-task' } });
+  await app.flush();
+  assert.equal(app.button('展开完整目标').getAttribute('aria-expanded'), 'false');
+  app.result({ view: 'brief', task: { ...task, cli_spec: { prompt: shortGoal } } });
+  await app.flush();
+  assert.ok(app.root.textContent.includes(shortGoal));
+  assert.equal(app.button('展开完整目标'), undefined);
+
+  const approval = { approval_id: 'approval', status: 'pending', is_pending: true, remaining_sec: 60 };
+  app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'waiting_for_approval', approval } });
+  await app.flush();
+  assert.ok(app.button('批准并合并'));
+  assert.ok(app.button('展开完整简报'));
+  assert.ok(![...app.intervals.values()].some(timer => timer.ms === 3000));
+  app.button('展开完整简报').fire('click');
+  assert.ok(app.button('展开完整目标'));
+
+  app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'completed' } });
+  await app.flush();
+  assert.match(app.root.textContent, /已完成.*执行摘要/);
+  assert.equal(app.intervals.size, 0);
+
+  app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'waiting_for_approval', approval } });
+  await app.flush();
+  app.cancel();
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+  assert.match(app.root.textContent, /已取消/);
+  assert.equal(app.intervals.size, 0);
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+
+  const cancelled = mcpHarness(bundle, task);
+  await cancelled.flush();
+  cancelled.input({ task_id: task.task_id });
+  cancelled.cancel();
+  await cancelled.flush();
+  await cancelled.afterFallbackDelay();
+  assert.match(cancelled.root.textContent, /wait-task.*已取消/);
+  assert.deepEqual(cancelled.outgoing, []);
+
+  const standalone = mcpHarness(bundle, task);
+  await standalone.flush();
+  await standalone.afterFallbackDelay();
+  assert.deepEqual(standalone.outgoing, ['app_list_tasks']);
+  assert.match(standalone.root.textContent, /Ajia Harness 控制塔/);
+  assert.ok([...standalone.intervals.values()].some(timer => timer.ms === 3000));
+}
+
+for (const initialTasks of [[], [{ task_id: 'finished-task', status: 'completed' }]]) {
+  test(`Dashboard with ${initialTasks.length ? 'only finished tasks' : 'no tasks'} polls for new approvals`, async () => {
+    const task = { task_id: 'new-approval', label: '新待审任务', status: 'waiting_for_approval' };
+    let tasks = initialTasks;
+    const app = mcpHarness(bundle, task, { getDashboard: () => ({ view: 'dashboard', tasks }) });
+    await app.flush();
+    await app.afterFallbackDelay();
+
+    assert.ok(app.button('自动刷新: 开'));
+    assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [5000]);
+    assert.equal(byClass(app.root, 'task-card').length, initialTasks.length);
+
+    tasks = [...initialTasks, task];
+    const [poll] = app.intervals.values();
+    poll.fn();
+    await app.flush();
+
+    assert.deepEqual(app.outgoing, ['app_list_tasks', 'app_list_tasks']);
+    const approval = byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id);
+    assert.match(approval?.textContent ?? '', /新待审任务.*待定夺/);
+    assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
+  });
+}
+
+for (const [failure, message] of [
+  [{ daemon_unreachable: true }, 'Mode B 守护进程未运行'],
+  [{ error: '暂时无法获取任务' }, '暂时无法获取任务'],
+]) {
+  test(`Dashboard keeps polling after ${Object.keys(failure)[0]} and recovers`, async () => {
+    const task = { task_id: 'running-task', label: '恢复显示的任务', status: 'running' };
+    const healthy = { view: 'dashboard', tasks: [task] };
+    let payload = healthy;
+    const app = mcpHarness(bundle, task, { getDashboard: () => payload });
+    await app.flush();
+    app.result(healthy);
+    await app.flush();
+
+    const [activePoll] = app.intervals.values();
+    assert.equal(activePoll?.ms, 3000);
+    payload = { view: 'dashboard', ...failure };
+    activePoll.fn();
+    await app.flush();
+
+    assert.ok(app.root.textContent.includes(message));
+    assert.equal(byClass(app.root, 'task-card').length, 0);
+    assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [5000]);
+
+    payload = healthy;
+    const [idlePoll] = app.intervals.values();
+    idlePoll.fn();
+    await app.flush();
+
+    assert.deepEqual(app.outgoing, ['app_list_tasks', 'app_list_tasks']);
+    assert.ok(!app.root.textContent.includes(message));
+    assert.match(byClass(app.root, 'task-card')[0].textContent, /恢复显示的任务/);
+    assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
+  });
+}
+
+test('Turning dashboard auto-refresh back on refreshes immediately and resumes polling', async () => {
+  const task = { task_id: 'running-task', status: 'running' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+
+  assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
+  app.button('自动刷新: 开').fire('click');
+  assert.equal(app.intervals.size, 0);
+  assert.deepEqual(app.outgoing, []);
+
+  app.button('自动刷新: 关').fire('click');
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_list_tasks']);
+  assert.ok(app.button('自动刷新: 开'));
+  assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
+});
+
+test('Dashboard refreshes on visibility restore when loaded with auto-refresh enabled', async () => {
+  const task = { task_id: 'running-task', status: 'running' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.setHidden(true);
+  app.setHidden(false);
+  await app.flush();
+  assert.equal(app.intervals.size, 0);
+  assert.deepEqual(app.outgoing, []);
+
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+  app.setHidden(true);
+  const [poll] = app.intervals.values();
+  poll.fn();
+  await app.flush();
+  assert.deepEqual(app.outgoing, []);
+
+  app.setHidden(false);
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_list_tasks']);
+
+  app.button('自动刷新: 开').fire('click');
+  app.setHidden(true);
+  app.setHidden(false);
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_list_tasks']);
+});
+
+test('Active briefs refresh on visibility restore', async () => {
+  for (const status of ['running', 'queued', 'completed']) {
+    const task = { task_id: 'visibility-brief', status };
+    const app = mcpHarness(bundle, task);
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+    app.setHidden(true);
+    await app.flush();
+    assert.deepEqual(app.outgoing, []);
+
+    app.setHidden(false);
+    await app.flush();
+    assert.deepEqual(app.outgoing, status === 'completed' ? [] : ['app_get_task_brief']);
+  }
+});
+
+function fireTaskCardEvent(target, name, props) {
+  // The shared DOM stub dispatches to one element at a time.
+  let event = { target, ...props };
+  for (let node = target; node && !event.propagationStopped; node = node.parent) {
+    event = node.fire(name, event);
+  }
+  return event;
+}
+
+test('Approval escalation reason is prominent in Brief and Dashboard and stays in the approval record', async () => {
+  const reason = '策略需人工复核：\n请确认变更是否符合发布要求。';
+  const approval = { approval_id: 'approval-reason', status: 'pending', is_pending: true, escalation_reason: `  ${reason}  ` };
+  const task = {
+    task_id: 'pending-escalation', status: 'waiting_for_approval', approval, ai_review: null,
+    final_message: '已准备好变更',
+  };
+  const completed = { ...task, task_id: 'completed-escalation', status: 'completed',
+    approval: { ...approval, status: 'approved', is_pending: false } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+
+  for (const [record, heading, role] of [[task, '待定夺焦点', 'alert'], [completed, '审批记录', undefined]]) {
+    app.result({ view: 'brief', task: record });
+    await app.flush();
+    const [spotlight] = byClass(app.root, 'spotlight');
+    assert.equal(byClass(spotlight, 'card-title')[0].textContent, heading);
+    const [callout] = byClass(spotlight, 'escalation-callout');
+    assert.equal(callout.textContent, `⚠ 升级人工原因： ${reason}`);
+    assert.equal(callout.getAttribute('role'), role);
+    assert.equal(callout.classList.contains('is-manual'), false);
+  }
+
+  app.result({ view: 'dashboard', tasks: [task, completed] });
+  await app.flush();
+  const [pendingCard, completedCard] = byClass(app.root, 'task-card');
+  const [bar] = byClass(pendingCard, 'task-escalation-reason');
+  assert.equal(pendingCard.children[2], bar);
+  assert.equal(bar.textContent, `⚠ 升级人工原因： ${reason}`);
+  assert.equal(bar.title, `升级人工原因：${reason}`);
+  assert.equal(byClass(pendingCard, 'task-excerpt')[0].textContent, task.final_message);
+  assert.equal(byClass(completedCard, 'task-escalation-reason').length, 0);
+  assert.equal(byClass(completedCard, 'task-excerpt')[0].textContent, reason);
+});
+
+test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard summaries', async () => {
+  const reason = '未启用自动审查，需人工审阅变更并决定是否合并';
+  const approval = { approval_id: 'approval-manual', status: 'pending', is_pending: true };
+  const task = {
+    task_id: 'pending-manual', status: 'waiting_for_approval', approval, final_message: ` ${reason} `,
+    cli_spec: { auto_review: false, prompt: '执行摘要' },
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  for (const [record, text, excerpt] of [
+    [task, reason, task.cli_spec.prompt],
+    [{ ...task, cli_spec: { auto_review: false, prompt: reason } }, reason, undefined],
+    [{ ...task, approval: { ...approval, checkpoint_round: 2 } },
+      '已回退至第 2 轮检查点，等待人工审阅并决定是否合并', task.final_message],
+  ]) {
+    app.result({ view: 'brief', task: record });
+    await app.flush();
+    const [spotlight] = byClass(app.root, 'spotlight');
+    const [callout] = byClass(spotlight, 'escalation-callout');
+    assert.ok(callout.classList.contains('is-manual'));
+    assert.equal(callout.textContent, `ℹ 待定夺原因： ${text}`);
+    assert.equal(callout.getAttribute('role'), undefined);
+
+    app.result({ view: 'dashboard', tasks: [record] });
+    await app.flush();
+    const [card] = byClass(app.root, 'task-card');
+    const [bar] = byClass(card, 'task-escalation-reason');
+    assert.ok(bar.classList.contains('is-manual'));
+    assert.equal(bar.textContent, `ℹ 待定夺原因： ${text}`);
+    assert.equal(byClass(card, 'task-excerpt')[0]?.textContent, excerpt);
+  }
+});
+
+test('Brief preserves explicit escalation alongside existing gate and merge warnings', async () => {
+  const approval = { approval_id: 'approval-warning', status: 'pending', is_pending: true };
+  const task = { task_id: 'pending-warning', status: 'waiting_for_approval', approval };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  for (const [fields, warning, reason] of [
+    [{ approval: { ...approval, review_bypassed: true, missing_gates: ['host_verification', 'ai_review'] } },
+      'review-gate-warning', '前置策略拦截，尚未经过：宿主机验证、AI Reviewer 审查'],
+    [{ merge_error: '  合并冲突  ' }, 'merge-failure', '合入失败：合并冲突'],
+  ]) {
+    const record = { ...task, ...fields };
+    app.result({ view: 'brief', task: record });
+    await app.flush();
+    const [spotlight] = byClass(app.root, 'spotlight');
+    assert.equal(byClass(spotlight, warning).length, 1);
+    assert.equal(byClass(spotlight, 'escalation-callout').length, 0);
+
+    app.result({ view: 'dashboard', tasks: [record] });
+    await app.flush();
+    assert.equal(byClass(app.root, 'task-escalation-reason')[0].textContent, `⚠ 升级人工原因： ${reason}`);
+
+    app.result({ view: 'brief', task: {
+      ...record, approval: { ...record.approval, escalation_reason: '  ' },
+      rounds: [{ round: 1, ai_review: { escalation_reason: '本轮需人工判断' } }],
+      ai_review: { escalation_reason: '任务级原因' },
+    } });
+    await app.flush();
+    const [explicitSpotlight] = byClass(app.root, 'spotlight');
+    assert.equal(byClass(explicitSpotlight, warning).length, 1);
+    assert.equal(byClass(explicitSpotlight, 'escalation-callout')[0].textContent, '⚠ 升级人工原因： 本轮需人工判断');
+  }
+});
+
+test('Standalone dashboard opens briefs from the whole card with mouse or keyboard', async () => {
+  const year = new Date().getFullYear();
+  const createdAt = new Date(year, 0, 2, 0, 4, 5).getTime() / 1000;
+  const updatedAt = createdAt + 60;
+  const tasks = ['waiting_for_approval', 'running', 'queued', 'completed', 'failed', 'cancelled'].map(status => ({
+    task_id: status, label: `任务 ${status}`, kind: 'cli_exec', status, created_at: createdAt,
+    cli_spec: { role: 'coder', model: 'example-coder', effort: 'high', prompt: '执行摘要' },
+  }));
+  const [waiting, running] = tasks;
+  Object.assign(waiting, {
+    title: '这是一段可能超过两行的任务标题，用来确认悬停时仍能看到完整的标题。'.repeat(3),
+    created_at: new Date(year - 1, 11, 31, 23, 59, 58).getTime() / 1000,
+    updated_at: updatedAt, worktree_branch: 'task/card-metadata', rework_count: 3,
+    approval: { approval_id: 'approval', status: 'pending', is_pending: true, changed_files: ['a.txt', 'b.txt'] },
+    usage: { total: { input_tokens: 1_100_000, output_tokens: 100_000, cache_hit_rate: 0.95, duration_sec: 60 } },
+  });
+  running.live_activity = { phase: 'coding', phase_started_at: updatedAt };
+  tasks.find(task => task.status === 'failed').worktree_path = '/worktree';
+  tasks.find(task => task.status === 'cancelled').thread_id = 'thread';
+  const briefRequests = [];
+  const app = mcpHarness(bundle, waiting, {
+    dashboardTasks: tasks,
+    getBrief(args) {
+      briefRequests.push({ ...args });
+      return { view: 'brief', task: tasks.find(task => task.task_id === args.task_id) };
+    },
+  });
+  await app.flush();
+  await app.afterFallbackDelay();
+  const findCards = () => byClass(app.root, 'task-card');
+  const cards = findCards();
+  assert.equal(cards.length, tasks.length);
+  for (const [index, card] of cards.entries()) {
+    const task = tasks[index];
+    assert.equal(card.tag, 'article');
+    assert.ok(card.classList.contains('card-clickable'));
+    assert.equal(card.getAttribute('role'), 'link');
+    assert.equal(card.getAttribute('tabindex'), '0');
+    assert.equal(card.title, task === waiting ? '点击进入决策简报' : '点击查看任务详情');
+    assert.equal(byClass(card, 'task-title-btn').length, 0);
+    const [head, subrow] = card.children;
+    assert.ok(head.classList.contains('task-card-head'));
+    assert.ok(subrow.classList.contains('task-card-subrow'));
+    const [titleBox] = head.children;
+    assert.ok(titleBox.classList.contains('task-card-title'));
+    assert.equal(head.children.length, 1);
+    const [titleRow] = titleBox.children;
+    assert.equal(titleBox.children.length, 1);
+    assert.equal(titleRow.tag, 'span');
+    assert.ok(titleRow.classList.contains('task-title-row'));
+    const [heading, chevron] = titleRow.children;
+    assert.equal(heading.tag, 'h3');
+    assert.ok(heading.classList.contains('card-title'));
+    assert.equal(heading.textContent, task.title || task.label);
+    assert.equal(heading.title, heading.textContent);
+    assert.ok(chevron.classList.contains('task-title-chevron'));
+    assert.equal(chevron.textContent, '›');
+    assert.equal(chevron.getAttribute('aria-hidden'), 'true');
+
+    const [status, ...details] = subrow.children;
+    assert.ok(status.classList.contains('pill') && status.classList.contains('status-pill'));
+    assert.equal(status.classList.contains('is-live'), task === running || task.status === 'queued');
+    if (task === running) {
+      const clock = details.shift();
+      assert.equal(status.textContent, 'Coder 编码中');
+      assert.ok(clock.classList.contains('phase-clock'));
+      assert.equal(clock.dataset.phaseStartedAt, String(updatedAt));
+    }
+    assert.equal(details.length, 2);
+    const [taskId, time] = details;
+    assert.ok(taskId.classList.contains('task-id'));
+    assert.equal(taskId.textContent, task.task_id);
+    assert.ok(time.classList.contains('task-meta-time'));
+    assert.equal(time.textContent, task === waiting ? `${year - 1}-12-31 23:59` : '01-02 00:04');
+    assert.equal(time.title, task === waiting ? `${year - 1}-12-31 23:59:58` : `${year}-01-02 00:04:05`);
+    assert.equal(byClass(card, 'task-meta').length, 0);
+    assert.equal(byClass(card, 'usage-badge').length, 0);
+    assert.doesNotMatch(card.textContent, /gpt-6\.2-sol|task\/card-metadata|返工 #3|2 个文件|1\.2m tok/);
+    assert.equal(byClass(card, 'task-progress').length, 0);
+    const buttons = descendants(card).filter(node => node.tag === 'button');
+    const actions = card.children.find(node => node.classList.contains('task-card-actions'));
+    const canRecover = task.status === 'failed' || task.status === 'cancelled';
+    assert.deepEqual(buttons.map(button => button.textContent), canRecover ? ['Retry', 'Resume'] : []);
+    assert.ok(buttons.every(button => button.type === 'button'));
+    assert.deepEqual(actions?.children, canRecover ? buttons : undefined);
+  }
+
+  const modifiers = [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }];
+  for (const props of [...modifiers, { button: 1 }, { button: 2 }]) {
+    fireTaskCardEvent(cards[0], 'click', { button: 0, ...props });
+  }
+  for (const props of [...modifiers, { repeat: true }]) {
+    assert.equal(fireTaskCardEvent(cards[0], 'keydown', { key: 'Enter', ...props }).defaultPrevented, undefined);
+  }
+  assert.equal(cards[0].fire('keydown', { key: 'Tab' }).defaultPrevented, undefined);
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_list_tasks']);
+
+  const activations = [
+    ...['task-card', 'task-card-head', 'card-title', 'task-card-subrow', 'task-id', 'task-meta-time', 'task-escalation-reason', 'task-excerpt']
+      .map(part => ({ part })),
+    { key: 'Enter' },
+    { key: ' ' },
+  ];
+  for (const { part, key } of activations) {
+    const before = briefRequests.length;
+    const [card] = findCards();
+    if (part) {
+      const [target] = byClass(card, part);
+      assert.ok(target, part);
+      fireTaskCardEvent(target, 'click', { button: 0 });
+    } else {
+      card.focus();
+      const event = fireTaskCardEvent(app.document.activeElement, 'keydown', { key });
+      assert.equal(event.defaultPrevented, true);
+    }
+    await app.flush();
+    assert.deepEqual(briefRequests.slice(before), [{ task_id: waiting.task_id, approval_id: 'approval' }]);
+    assert.ok(app.button('批准并合并'));
+    app.button('← 控制塔').fire('click');
+    await app.flush();
+  }
+
+  findCards()[1].fire('click', { button: 0 });
+  await app.flush();
+  assert.equal(briefRequests.length, activations.length + 1);
+  assert.deepEqual(briefRequests.at(-1), { task_id: 'running' });
+  assert.ok(app.button('← 控制塔'));
+});
+
+test('Dashboard omits redundant IDs, shows a dash for unavailable creation dates, and keeps non-CLI progress', async () => {
+  const tasks = [
+    { task_id: 'mock-task', kind: 'mock', status: 'running', progress: 0.35, updated_at: 1_700_000_000 },
+    { task_id: 'same-label', label: 'same-label', status: 'completed', created_at: null },
+    { task_id: 'invalid-date', status: 'completed', created_at: Number.MAX_VALUE },
+  ];
+  const app = mcpHarness(bundle, tasks[0]);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  const cards = byClass(app.root, 'task-card');
+  assert.deepEqual(cards.map(card => byClass(card, 'card-title')[0].textContent), tasks.map(task => task.task_id));
+  for (const card of cards) {
+    assert.equal(byClass(card, 'card-title')[0].title, card.dataset.taskId);
+    const [subrow] = byClass(card, 'task-card-subrow');
+    const [time] = byClass(card, 'task-meta-time');
+    assert.deepEqual(subrow.children, [...byClass(card, 'status-pill'), time]);
+    assert.equal(time.textContent, '-');
+    assert.equal(time.title, '');
+  }
+  const [progress] = byClass(cards[0], 'task-progress');
+  assert.equal(byClass(progress, 'progress-wrap')[0].getAttribute('aria-valuenow'), '35');
+});
+
+test('Dashboard Retry and Resume handle clicks and keyboard activation without opening a brief', async () => {
+  const tasks = [
+    { task_id: 'failed', kind: 'cli_exec', status: 'failed', worktree_path: '/worktree' },
+    { task_id: 'cancelled', kind: 'cli_exec', status: 'cancelled', thread_id: 'thread' },
+  ];
+  const requests = [];
+  const app = mcpHarness(bundle, tasks[0], {
+    dashboardTasks: tasks,
+    recoverTask(name, args) {
+      requests.push({ name, args: { ...args } });
+      return { ok: true };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  for (const task of tasks) {
+    for (const [label, name, args] of [
+      ['Retry', 'app_retry_task', { task_id: task.task_id }],
+      ['Resume', 'app_resume_task', { task_id: task.task_id, instruction: null }],
+    ]) {
+      for (const trigger of ['click', 'Enter', ' ']) {
+        const card = byClass(app.root, 'task-card').find(node => node.dataset.taskId === task.task_id);
+        const button = descendants(card).find(node => node.tag === 'button' && node.textContent === label);
+        const before = app.outgoing.length;
+        // Check the card's own guard even if an inner click reaches it.
+        card.fire('click', { target: button, button: 0 });
+        if (trigger !== 'click') {
+          const event = fireTaskCardEvent(button, 'keydown', { key: trigger });
+          assert.equal(event.defaultPrevented, undefined);
+        }
+        assert.deepEqual(app.outgoing.slice(before), []);
+        // The stub needs an explicit click for the browser's native button activation.
+        const click = fireTaskCardEvent(button, 'click', { button: 0 });
+        assert.equal(click.propagationStopped, true);
+        await app.flush();
+        assert.deepEqual(app.outgoing.slice(before), [name, 'app_list_tasks']);
+        assert.deepEqual(requests.at(-1), { name, args });
+        assert.equal(app.button('← 控制塔'), undefined);
+      }
+    }
+  }
+});
+
+function mockDashboardSelection({ root, document, window }) {
+  const query = root.querySelectorAll;
+  root.querySelectorAll = selector => selector === '.task-card' ? byClass(root, 'task-card') : query(selector);
+  root.contains = node => descendants(root).includes(node);
+  const createElement = document.createElement;
+  document.createElement = tag => {
+    const element = createElement(tag);
+    if (tag === 'article') {
+      element.querySelector = selector => byClass(element, selector.slice(1))[0] ?? null;
+    }
+    if (tag === 'h3' || tag === 'span') {
+      const { get, set } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'textContent');
+      Object.defineProperty(element, 'textContent', {
+        get,
+        set(value) {
+          set.call(this, value);
+          if (!['card-title', 'task-title-chevron', 'task-id'].some(name => this.classList.contains(name))) return;
+          const text = document.createTextNode(value);
+          set.call(this, '');
+          this.appendChild(text);
+          text.parentElement = this;
+        },
+      });
+    }
+    return element;
+  };
+  const selection = {
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      assert.ok(root.contains(anchorNode) && root.contains(focusNode));
+      Object.assign(this, { anchorNode, anchorOffset, focusNode, focusOffset });
+    },
+    toString() {
+      if (!root.contains(this.anchorNode) || !root.contains(this.focusNode)) return '';
+      const nodes = descendants(root);
+      const text = node => node.nodeType === 3 ? node.textContent : '';
+      const offsetInRoot = (node, offset) => {
+        const preceding = nodes.slice(0, nodes.indexOf(node)).map(text).join('').length;
+        const within = node.nodeType === 3 ? offset : node.childNodes.slice(0, offset).flatMap(descendants).map(text).join('').length;
+        return preceding + within;
+      };
+      const anchor = offsetInRoot(this.anchorNode, this.anchorOffset);
+      const focus = offsetInRoot(this.focusNode, this.focusOffset);
+      return nodes.map(text).join('').slice(Math.min(anchor, focus), Math.max(anchor, focus));
+    },
+  };
+  window.getSelection = () => selection;
+  return selection;
+}
+
+test('Dashboard polling preserves title, title-to-chevron, and task ID selections while updating the cards', async () => {
+  const task = { task_id: 'selection-task', label: '选中这段标题', kind: 'cli_exec', status: 'running' };
+  const other = { ...task, task_id: 'other-task' };
+  const app = mcpHarness(bundle, task, { dashboardTasks: [other, task] });
+  const selection = mockDashboardSelection(app);
+  await app.flush();
+  await app.afterFallbackDelay();
+
+  const taskCard = () => byClass(app.root, 'task-card').find(card => byClass(card, 'task-id')[0].textContent === task.task_id);
+  const pointNode = (field) => {
+    const [element] = byClass(taskCard(), field);
+    return field === 'task-title-row' ? element : element.firstChild;
+  };
+  const cases = [
+    { field: 'card-title', anchor: 1, focus: 4, selected: '中这段', status: 'waiting_for_approval' },
+    { field: 'task-id', anchor: 9, focus: 1, selected: 'election', status: 'completed' },
+    { field: 'card-title', endField: 'task-title-chevron', anchor: 4, focus: 1, selected: '标题›', status: 'running' },
+    { field: 'card-title', endField: 'task-title-row', anchor: 4, focus: 2, selected: '标题›', status: 'failed' },
+  ];
+  for (const [index, { field, endField = field, anchor, focus, selected, status }] of cases.entries()) {
+    const beforeAnchor = pointNode(field);
+    const beforeFocus = pointNode(endField);
+    selection.setBaseAndExtent(beforeAnchor, anchor, beforeFocus, focus);
+    assert.equal(selection.toString(), selected);
+
+    const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
+    assert.ok(poll);
+    task.status = status;
+    task.final_message = `轮询更新 ${index + 1}`;
+    poll.fn();
+    await app.flush();
+
+    const afterAnchor = pointNode(field);
+    const afterFocus = pointNode(endField);
+    assert.notEqual(afterAnchor, beforeAnchor);
+    assert.notEqual(afterFocus, beforeFocus);
+    assert.equal(byClass(taskCard(), 'task-excerpt')[0].textContent, task.final_message);
+    assert.equal(selection.toString(), selected);
+    assert.equal(selection.anchorNode, afterAnchor);
+    assert.equal(selection.focusNode, afterFocus);
+    assert.equal(selection.anchorOffset, anchor);
+    assert.equal(selection.focusOffset, focus);
+    const target = afterFocus.nodeType === 3 ? afterFocus.parentElement : afterFocus;
+    fireTaskCardEvent(target, 'click', { button: 0 });
+    for (const key of ['Enter', ' ']) {
+      const event = fireTaskCardEvent(taskCard(), 'keydown', { key });
+      assert.equal(event.defaultPrevented, undefined);
+    }
+    assert.equal(selection.toString(), selected);
+    await app.flush();
+    assert.equal(app.button('← 控制塔'), undefined);
+    assert.deepEqual(app.outgoing, Array(index + 2).fill('app_list_tasks'));
+  }
+});
+
+test('A wait identified by the host or partial arguments bypasses the dashboard fallback', async () => {
+  const task = { task_id: 'slow-task', label: '任务', status: 'running' };
+  const hostContext = { toolInfo: { tool: { name: 'wait_cli_task', inputSchema: { type: 'object' } } } };
+  for (const options of [{ hostContext }, {}]) {
+    const app = mcpHarness(bundle, task, options);
+    await app.flush();
+    if (options.hostContext) {
+      await app.afterFallbackDelay();
+      assert.match(app.root.textContent, /等待任务状态更新/);
+    }
+    app.partialInput({ task_id: task.task_id });
+    await app.flush();
+    await app.afterFallbackDelay();
+    assert.deepEqual(app.outgoing, []);
+    assert.equal(app.intervals.size, 0);
+    assert.match(app.root.textContent, /正在等待任务 slow-task 状态更新/);
+    app.input({ task_id: task.task_id });
+    await app.flush();
+    app.result({ view: 'inline', timed_out: true, task });
+    await app.flush();
+    assert.ok(app.button('展开简报'));
+    assert.deepEqual(app.outgoing, []);
+  }
+
+  const standalone = mcpHarness(bundle, task, {
+    hostContext: { toolInfo: { tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } },
+  });
+  await standalone.flush();
+  standalone.partialInput({});
+  await standalone.flush();
+  await standalone.afterFallbackDelay();
+  assert.deepEqual(standalone.outgoing, []);
+  standalone.input({});
+  await standalone.flush();
+  await standalone.afterFallbackDelay();
+  assert.deepEqual(standalone.outgoing, ['app_list_tasks']);
+  assert.match(standalone.root.textContent, /Ajia Harness 控制塔/);
+
+  standalone.partialInput({});
+  await standalone.flush();
+  assert.equal(standalone.intervals.size, 0);
+  standalone.input({});
+  await standalone.flush();
+  assert.match(standalone.root.textContent, /Ajia Harness 控制塔/);
+  assert.ok([...standalone.intervals.values()].some(timer => timer.ms === 3000));
+  assert.deepEqual(standalone.outgoing, ['app_list_tasks']);
+});
+
+test('A host-identified open_harness_ui waits for late complete input with no partial chunks', async () => {
+  const task = { task_id: 'late-open', label: '延迟打开的任务', status: 'running' };
+  const hostContext = { toolInfo: { tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } };
+  const app = mcpHarness(bundle, task, { hostContext });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.doesNotMatch(app.root.textContent, /Ajia Harness 控制塔/);
+  assert.deepEqual(app.outgoing, []);
+  assert.equal(app.intervals.size, 0);
+
+  app.input({ task_id: task.task_id });
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务 late-open 状态更新/);
+  assert.deepEqual(app.outgoing, []);
+  assert.equal(app.intervals.size, 0);
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.match(app.root.textContent, /延迟打开的任务/);
+  assert.ok(app.button('← 控制塔'));
+  assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
+  assert.deepEqual(app.outgoing, []);
+});
+
+test('An explicit brief view without a task ID waits for the host result', async () => {
+  const task = { task_id: 'result-task', label: '结果中的任务', status: 'running' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.input({ view: 'brief' });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.doesNotMatch(app.root.textContent, /Ajia Harness 控制塔/);
+  assert.deepEqual(app.outgoing, []);
+  assert.equal(app.intervals.size, 0);
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.match(app.root.textContent, /结果中的任务/);
+  assert.ok(app.button('← 控制塔'));
+});
+
+test('A partial brief request suppresses fallback before its task ID arrives', async () => {
+  const task = { task_id: 'slow-brief', label: '任务简报', status: 'running' };
+  const app = mcpHarness(bundle, task, {
+    hostContext: { toolInfo: { tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } },
+  });
+  await app.flush();
+  app.partialInput({ view: 'brief' });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.deepEqual(app.outgoing, []);
+  assert.equal(app.intervals.size, 0);
+  assert.match(app.root.textContent, /正在等待任务状态更新/);
+
+  app.input({ view: 'brief', task_id: task.task_id });
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务 slow-brief 状态更新/);
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.ok(app.button('← 控制塔'));
+  assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
+  assert.deepEqual(app.outgoing, []);
+});
+
+test('Cancellation survives late complete input and a running brief result', async () => {
+  const task = { task_id: 'cancelled-brief', label: '取消前的任务', status: 'running' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.partialInput({ task_id: task.task_id });
+  await app.flush();
+  app.cancel();
+  await app.flush();
+  const cancelledText = app.root.textContent;
+  assert.match(cancelledText, /cancelled-brief.*已取消/);
+
+  app.partialInput({ task_id: 'late-partial' });
+  app.input({ task_id: task.task_id });
+  await app.flush();
+  assert.equal(app.root.textContent, cancelledText);
+  app.result({ view: 'brief', task });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.equal(app.root.textContent, cancelledText);
+  assert.equal(app.intervals.size, 0);
+  assert.deepEqual(app.outgoing, []);
+});
+
+test('A reused panel opens a new call and can retry a previously cancelled task', async () => {
+  const taskA = { task_id: 'task-a', label: '任务 A 的简报', status: 'running' };
+  const taskB = { task_id: 'task-b', label: '任务 B 的简报', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+  await app.flush();
+
+  app.input({ task_id: taskA.task_id });
+  app.cancel();
+  await app.flush();
+  assert.match(app.root.textContent, /task-a.*已取消/);
+  const cancelledText = app.root.textContent;
+  app.partialInput({ task_id: taskB.task_id }, { id: 'call-a' });
+  app.input({ task_id: taskB.task_id });
+  app.result({ view: 'brief', task: taskA });
+  await app.flush();
+  assert.equal(app.root.textContent, cancelledText);
+
+  app.changeHostContext(hostContext('call-b'));
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务状态更新/);
+  const waitingText = app.root.textContent;
+  app.partialInput({ task_id: taskA.task_id }, { _meta: { toolCallId: 'call-a' } });
+  app.input({ task_id: taskA.task_id }, { id: 'call-a' });
+  app.cancel({ _meta: { callId: 'call-a' } });
+  app.result({ view: 'brief', task: taskA });
+  await app.flush();
+  assert.equal(app.root.textContent, waitingText);
+
+  app.input({ task_id: taskB.task_id }, { _meta: { toolCallId: 'call-b' } });
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务 task-b 状态更新/);
+  app.result({ view: 'brief', task: taskB });
+  await app.flush();
+  assert.match(app.root.textContent, /任务 B 的简报/);
+  const briefB = app.root.textContent;
+  app.partialInput({ task_id: taskA.task_id });
+  await app.flush();
+  assert.equal(app.root.textContent, briefB);
+  app.input({ task_id: taskA.task_id });
+  app.result({ view: 'brief', task: taskA }, { _meta: { callId: 'call-a' } });
+  app.result({ view: 'brief', task: taskA });
+  await app.flush();
+  assert.equal(app.root.textContent, briefB);
+
+  app.changeHostContext(hostContext('call-c'));
+  app.input({ task_id: taskA.task_id });
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务 task-a 状态更新/);
+  const retryText = app.root.textContent;
+  app.result({ view: 'brief', task: taskA }, { id: 'call-a' });
+  app.result({ view: 'brief', task: taskA }, { _meta: { callId: 'call-a' } });
+  await app.flush();
+  assert.equal(app.root.textContent, retryText);
+  app.result({ view: 'brief', task: taskA });
+  await app.flush();
+  assert.match(app.root.textContent, /任务 A 的简报/);
+  assert.deepEqual(app.outgoing, []);
+});
+
+test('With IDs only in host context, an untagged new task replaces a tentative cancelled task', async () => {
+  const taskA = { task_id: 'context-a', label: '取消的任务 A', status: 'running' };
+  const taskB = { task_id: 'context-b', label: '新任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  for (const inputFirst of [true, false]) {
+    const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+    await app.flush();
+    app.input({ task_id: taskA.task_id });
+    app.cancel();
+    app.changeHostContext(hostContext('call-b'));
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+
+    if (inputFirst) {
+      app.input({ task_id: taskB.task_id });
+      await app.flush();
+      assert.match(app.root.textContent, /正在等待任务 context-b 状态更新/);
+    }
+    app.result({ view: 'brief', task: taskB });
+    if (!inputFirst) app.input({ task_id: taskB.task_id });
+    await app.flush();
+    const briefB = app.root.textContent;
+    assert.match(briefB, /新任务 B/);
+
+    app.partialInput({ task_id: taskA.task_id });
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.equal(app.root.textContent, briefB);
+
+    app.changeHostContext(hostContext('call-c'));
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.match(app.root.textContent, /取消的任务 A/);
+  }
+});
+
+test('With context-only IDs, an unknown cancelled task cannot lock the next call', async () => {
+  const taskA = { task_id: 'unknown-a', label: '迟到的未知任务 A', status: 'running' };
+  const taskB = { task_id: 'unknown-b', label: '应打开的任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+  await app.flush();
+  app.cancel();
+  await app.flush();
+  assert.match(app.root.textContent, /工具调用已取消/);
+
+  app.changeHostContext(hostContext('call-b'));
+  app.input({ task_id: taskA.task_id });
+  app.result({ view: 'brief', task: taskA });
+  app.input({ task_id: taskB.task_id });
+  app.result({ view: 'brief', task: taskB });
+  await app.flush();
+  const briefB = app.root.textContent;
+  assert.match(briefB, /应打开的任务 B/);
+
+  app.input({ task_id: taskA.task_id });
+  app.result({ view: 'brief', task: taskA });
+  await app.flush();
+  assert.equal(app.root.textContent, briefB);
+});
+
+test('An untagged dashboard input or result can replace a tentative cancelled task', async () => {
+  const taskA = { task_id: 'dashboard-a', label: '迟到的任务 A', status: 'waiting_for_approval' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  for (const inputFirst of [true, false]) {
+    const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+    await app.flush();
+    app.input({ task_id: taskA.task_id });
+    app.cancel();
+    app.changeHostContext(hostContext('call-dashboard'));
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+
+    if (inputFirst) {
+      app.input({});
+      await app.flush();
+      assert.match(app.root.textContent, /正在加载 Ajia Harness 控制塔/);
+    }
+    app.result({ view: 'dashboard', tasks: [] });
+    if (!inputFirst) app.input({});
+    await app.flush();
+    const dashboard = app.root.textContent;
+    assert.match(dashboard, /Ajia Harness 控制塔/);
+    assert.doesNotMatch(dashboard, /正在加载|迟到的任务 A/);
+
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.equal(app.root.textContent, dashboard);
+  }
+});
+
+test('An early untagged result for a cancelled task replays only when the new input requests it', async () => {
+  const taskA = { task_id: 'retry-a', label: '重试的任务 A', status: 'running' };
+  const taskB = { task_id: 'retry-b', label: '另一任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  for (const destination of ['same-task', 'different-task', 'different-call']) {
+    const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+    await app.flush();
+    app.input({ task_id: taskA.task_id });
+    app.cancel();
+    app.changeHostContext(hostContext('call-c'));
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.match(app.root.textContent, /正在等待任务状态更新/);
+
+    const task = destination === 'different-task' ? taskB : taskA;
+    const id = destination === 'different-call' ? 'call-d' : 'call-c';
+    if (destination === 'different-call') app.changeHostContext(hostContext(id));
+    app.input({ task_id: task.task_id }, { id });
+    await app.flush();
+    if (destination === 'same-task') {
+      assert.match(app.root.textContent, /重试的任务 A/);
+    } else {
+      assert.match(app.root.textContent, new RegExp(`正在等待任务 ${task.task_id} 状态更新`));
+      app.result({ view: 'brief', task }, { id });
+      await app.flush();
+      assert.ok(app.root.textContent.includes(task.label));
+    }
+  }
+});
+
+test('A tagged input or result corrects a target inferred from late untagged notifications', async () => {
+  const taskA = { task_id: 'stale-a', label: '旧任务 A', status: 'running' };
+  const taskB = { task_id: 'confirmed-b', label: '正确任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  for (const taggedInput of [true, false]) {
+    const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+    await app.flush();
+    app.input({ task_id: taskA.task_id });
+    app.cancel();
+    app.changeHostContext(hostContext('call-b'));
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+
+    if (taggedInput) {
+      app.input({ task_id: taskB.task_id }, { _meta: { toolCallId: 'call-b' } });
+      await app.flush();
+      assert.match(app.root.textContent, /正在等待任务 confirmed-b 状态更新/);
+    }
+    app.result({ view: 'brief', task: taskB }, { id: 'call-b' });
+    await app.flush();
+    assert.match(app.root.textContent, /正确任务 B/);
+    assert.doesNotMatch(app.root.textContent, /旧任务 A/);
+
+    app.changeHostContext(hostContext('call-c'));
+    app.input({ task_id: taskA.task_id }, { id: 'call-c' });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.match(app.root.textContent, /旧任务 A/);
+  }
+});
+
+test('Untagged errors with no task ID cannot replace an open task brief', async () => {
+  const taskA = { task_id: 'error-a', label: '旧任务 A', status: 'running' };
+  const taskB = { task_id: 'error-b', label: '当前任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+  await app.flush();
+  app.input({ task_id: taskA.task_id });
+  app.cancel();
+  app.changeHostContext(hostContext('call-b'));
+  app.input({ task_id: taskB.task_id }, { id: 'call-b' });
+  app.result(undefined, { isError: true, content: [{ type: 'text', text: '任务 B 暂时无法加载' }] });
+  await app.flush();
+  assert.match(app.root.textContent, /任务 B 暂时无法加载/);
+
+  app.result({ view: 'brief', task: taskB });
+  await app.flush();
+  const briefB = app.root.textContent;
+  assert.match(briefB, /当前任务 B/);
+  app.result(undefined, { isError: true, content: [{ type: 'text', text: '找不到任务 A' }] });
+  await app.flush();
+  assert.equal(app.root.textContent, briefB);
+  app.result({ view: 'brief', error: '找不到任务 A' }, { isError: true });
+  await app.flush();
+  assert.equal(app.root.textContent, briefB);
+
+  app.result({ view: 'brief', error: '任务 B 已不可用' }, { id: 'call-b', isError: true });
+  await app.flush();
+  assert.match(app.root.textContent, /任务 B 已不可用/);
+});
+
+test('Late notifications stay isolated when a call is cancelled before its first input', async () => {
+  const taskA = { task_id: 'unannounced-a', label: '取消前未收到的任务', status: 'running' };
+  const taskB = { task_id: 'next-b', label: '新调用打开的任务', status: 'running' };
+  const tool = { name: 'open_harness_ui', inputSchema: { type: 'object' } };
+  for (const lateInput of ['input', 'partialInput', null]) {
+    const app = mcpHarness(bundle, taskA, { hostContext: { toolInfo: { id: 'call-a', tool } } });
+    await app.flush();
+
+    app.cancel();
+    await app.flush();
+    const cancelled = app.root.textContent;
+    assert.match(cancelled, /工具调用已取消/);
+    if (lateInput) {
+      app[lateInput]({ task_id: taskA.task_id });
+      await app.flush();
+      assert.equal(app.root.textContent, cancelled);
+    }
+
+    app.changeHostContext({ toolInfo: { id: 'call-b', tool } });
+    if (lateInput) app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.match(app.root.textContent, /正在等待任务状态更新/);
+
+    app.result({ view: 'brief', task: taskB }, { id: 'call-b' });
+    await app.flush();
+    assert.match(app.root.textContent, /新调用打开的任务/);
+    const briefB = app.root.textContent;
+    app.partialInput({ task_id: taskA.task_id });
+    app.input({ task_id: taskA.task_id });
+    app.result({ view: 'brief', task: taskA });
+    await app.flush();
+    assert.equal(app.root.textContent, briefB);
+  }
+});
+
+test('A new call replays tagged notifications that arrived before its host context', async () => {
+  const taskA = { task_id: 'cancelled-a', label: '已取消的任务', status: 'running' };
+  const taskB = { task_id: 'early-b', label: '提前到达的简报', status: 'running' };
+  const tool = { name: 'open_harness_ui', inputSchema: { type: 'object' } };
+  for (const order of [['input'], ['input', 'result'], ['result', 'input']]) {
+    const app = mcpHarness(bundle, taskA, { hostContext: { toolInfo: { id: 'call-a', tool } } });
+    await app.flush();
+    app.input({ task_id: taskA.task_id });
+    app.cancel();
+    await app.flush();
+
+    const result = { view: 'brief', task: taskB };
+    for (const notification of order) {
+      if (notification === 'input') app.input({ task_id: taskB.task_id }, { _meta: { toolCallId: 'call-b' } });
+      else app.result(result, { id: 'call-b' });
+    }
+    await app.flush();
+    assert.match(app.root.textContent, /cancelled-a.*已取消/);
+
+    app.changeHostContext({ toolInfo: { id: 'call-b', tool } });
+    await app.flush();
+    if (!order.includes('result')) {
+      assert.match(app.root.textContent, /正在等待任务 early-b 状态更新/);
+      app.result(result, { id: 'call-b' });
+      await app.flush();
+    }
+    assert.match(app.root.textContent, /提前到达的简报/);
+    assert.deepEqual(app.outgoing, []);
+  }
+});
+
+test('A queued taskless 404 survives its same-call input arriving after the result', async () => {
+  const taskA = { task_id: 'early-error-a', label: '已取消的任务 A', status: 'running' };
+  const taskB = { task_id: 'early-error-b', label: '新任务 B', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+  await app.flush();
+  app.input({ task_id: taskA.task_id });
+  app.cancel();
+
+  app.result(undefined, {
+    id: 'call-b', isError: true,
+    content: [{ type: 'text', text: JSON.stringify({ error: '404 找不到任务' }) }],
+  });
+  app.input({ task_id: taskB.task_id }, { _meta: { toolCallId: 'call-b' } });
+  await app.flush();
+  assert.match(app.root.textContent, /early-error-a.*已取消/);
+
+  app.changeHostContext(hostContext('call-b'));
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.match(app.root.textContent, /任务 early-error-b.*加载任务简报失败：404 找不到任务/);
+  assert.doesNotMatch(app.root.textContent, /正在等待/);
+  assert.deepEqual(app.outgoing, []);
+
+  app.changeHostContext(hostContext('call-c'));
+  app.input({ task_id: taskB.task_id });
+  await app.flush();
+  assert.match(app.root.textContent, /正在等待任务 early-error-b 状态更新/);
+  app.result({ view: 'brief', task: taskB });
+  await app.flush();
+  assert.match(app.root.textContent, /新任务 B/);
+});
+
+test('A confirmed taskless error cannot be overwritten by an error without identifiers', async () => {
+  const taskA = { task_id: 'old-error-a', status: 'running' };
+  const hostContext = id => ({ toolInfo: { id, tool: { name: 'open_harness_ui', inputSchema: { type: 'object' } } } });
+  const app = mcpHarness(bundle, taskA, { hostContext: hostContext('call-a') });
+  await app.flush();
+  app.input({ task_id: taskA.task_id });
+  app.cancel();
+  app.changeHostContext(hostContext('call-b'));
+  app.input({ task_id: 'missing-b' }, { id: 'call-b' });
+  app.result({ view: 'brief', error: '404 找不到任务 B' }, { id: 'call-b', isError: true });
+  await app.flush();
+  const errorB = app.root.textContent;
+  assert.match(errorB, /任务 missing-b.*404 找不到任务 B/);
+
+  app.result(undefined, { isError: true, content: [{ type: 'text', text: '找不到任务 A' }] });
+  await app.flush();
+  assert.equal(app.root.textContent, errorB);
+  app.result({ view: 'brief', error: '任务 A 的另一个错误' }, { isError: true });
+  await app.flush();
+  assert.equal(app.root.textContent, errorB);
+});
+
+test('Returning to the dashboard while a brief is refreshing ignores the late brief', async () => {
+  const task = { task_id: 'refreshing-task', label: '刷新中的任务', status: 'running' };
+  let finishBrief;
+  const pendingBrief = new Promise(resolve => { finishBrief = resolve; });
+  const app = mcpHarness(bundle, task, { getBrief: () => pendingBrief });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('刷新').fire('click');
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+  app.button('← 控制塔').fire('click');
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief', 'app_list_tasks']);
+  assert.match(app.root.textContent, /Ajia Harness 控制塔/);
+
+  finishBrief({ view: 'brief', task: { ...task, label: '旧简报响应' } });
+  await app.flush();
+  assert.match(app.root.textContent, /Ajia Harness 控制塔/);
+  assert.doesNotMatch(app.root.textContent, /旧简报响应|执行摘要/);
+  assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
+});
+
+test('An inline timeout while waiting for completed keeps approval actions visible', async () => {
+  const approval = { approval_id: 'approval', status: 'pending', is_pending: true };
+  const task = { task_id: 'approval-task', label: '等待审批', status: 'waiting_for_approval', approval };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.input({ task_id: task.task_id, statuses: ['completed'] });
+  await app.flush();
+  app.result({ view: 'inline', timed_out: true, task });
+  await app.flush();
+  assert.ok(app.button('批准并合并'));
+  assert.ok(app.button('展开完整简报'));
+  assert.ok(![...app.intervals.values()].some(timer => timer.ms === 3000));
+  assert.deepEqual(app.outgoing, []);
+});
+
+for (const [decision, taskStatus, approvalStatus] of [
+  ['approve', 'completed', 'approved'],
+  ['rework', 'queued', null],
+  ['reject', 'cancelled', 'rejected'],
+]) {
+  test(`Brief can submit ${decision} without a Squash subject field`, async () => {
+    const label = 'fix: update brief';
+    const approval = { approval_id: 'subject-approval', status: 'pending', is_pending: true, commit_subject: label };
+    const task = { task_id: 'subject-task', label, kind: 'cli_exec', status: 'waiting_for_approval', approval };
+    const submitted = [];
+    const resolved = {
+      ...task, status: taskStatus,
+      approval: approvalStatus ? { ...approval, status: approvalStatus, is_pending: false } : undefined,
+    };
+    const app = mcpHarness(bundle, task, {
+      getBrief: () => ({ view: 'brief', task: resolved }),
+      resolveApproval(args) { submitted.push({ ...args }); return { ok: true }; },
+    });
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+
+    const checkSpotlight = heading => {
+      const [spotlight] = byClass(app.root, 'spotlight');
+      assert.equal(byClass(spotlight, 'card-title')[0].textContent, heading);
+      assert.equal(byClass(spotlight, 'commit-subject-field').length, 0);
+      assert.equal(byClass(spotlight, 'commit-subject-evidence').length, 0);
+      assert.equal(app.document.getElementById('brief-commit-subject'), null);
+      assert.doesNotMatch(spotlight.textContent, /Squash 提交主题/);
+    };
+    checkSpotlight('待定夺焦点');
+
+    if (decision === 'approve') {
+      app.button('批准并合并').fire('click');
+    } else if (decision === 'rework') {
+      app.button('打回返工').fire('click');
+      app.button('发送返工指令').fire('click');
+      assert.match(app.root.textContent, /请输入具体的返工指引/);
+      assert.deepEqual(submitted, []);
+      const note = app.document.getElementById('brief-steer-draft');
+      note.value = '  补齐验证结果  ';
+      note.fire('input');
+      app.button('发送返工指令').fire('click');
+    } else {
+      app.button('否定并丢弃').fire('click');
+      assert.deepEqual(submitted, []);
+      app.button('确认否定并丢弃').fire('click');
+    }
+    await app.flush();
+    assert.deepEqual(submitted, [{
+      task_id: task.task_id, approval_id: approval.approval_id, decision,
+      steer_note: decision === 'rework' ? '补齐验证结果' : null,
+    }]);
+    if (approvalStatus) checkSpotlight('审批记录');
+    assert.equal(byClass(app.root, 'decision-actions').length, 0);
+  });
+}
+
+for (const decision of ['continue_review', 'approve', 'regular']) {
+  test(`MCP App review gate confirmation and RPC for ${decision}`, async () => {
+    const bypass = decision !== 'regular';
+    const approval = {
+      approval_id: 'gate-approval', status: 'pending', is_pending: true, review_bypassed: bypass,
+      can_continue_review: bypass, missing_gates: bypass ? ['prechecks', 'host_verification', 'ai_review'] : [],
+    };
+    const task = { task_id: 'gate-task', label: '修改受保护路径', kind: 'cli_exec', status: 'waiting_for_approval', approval };
+    const submitted = [];
+    const app = mcpHarness(bundle, task, {
+      hostCapabilities: { message: {} },
+      resolveApproval(args) { submitted.push({ ...args }); return { ok: true }; },
+    });
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+
+    if (bypass) {
+      assert.match(byClass(app.root, 'review-gate-warning')[0].textContent,
+        /尚未经过：增量静态预检、宿主机验证、AI Reviewer 审查/);
+      assert.ok(app.button('放行并继续验证/审查').classList.contains('btn-success'));
+      assert.ok(app.button('跳过审查直接合并').classList.contains('btn-warn'));
+      assert.equal(app.button('批准并合并'), undefined);
+    } else {
+      assert.equal(byClass(app.root, 'review-gate-warning').length, 0);
+      assert.equal(app.button('放行并继续验证/审查'), undefined);
+    }
+    if (decision === 'continue_review') {
+      app.button('放行并继续验证/审查').fire('click', { detail: 1 });
+    } else if (decision === 'approve') {
+      app.button('跳过审查直接合并').fire('click', { detail: 1 });
+      assert.match(app.root.textContent, /警告：.*再次点击确认/);
+      app.button('确认跳过审查直接合并').fire('click', { detail: 2 });
+      assert.deepEqual(submitted, []);
+      app.button('确认跳过审查直接合并').fire('click', { detail: 1 });
+    } else {
+      app.button('批准并合并').fire('click', { detail: 1 });
+    }
+    await app.flush();
+    assert.deepEqual(submitted, [{
+      task_id: task.task_id, approval_id: approval.approval_id, decision: decision === 'regular' ? 'approve' : decision,
+      steer_note: null, ...(decision === 'approve' ? { confirm_skip_review: true } : {}),
+    }]);
+    if (decision === 'continue_review') assert.match(app.messages[0], /wait_cli_task.*验证与 AI Reviewer 审查/);
+  });
+}
+
+function webHarness(bundle, {
+  pathname = '/',
+  search = '',
+  bootstrap = null,
+  fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({}) }),
+} = {}) {
+  const app = harness();
+  const { window, document, context, timers, intervals } = app;
+  const root = document.getElementById('app-root');
+  root.id = 'app-root';
+  const bootstrapNode = bootstrap === null ? null : { textContent: JSON.stringify(bootstrap) };
+  root.querySelectorAll = () => descendants(root).filter(node => node.dataset.phaseStartedAt);
+  root.querySelector = () => root.querySelectorAll()[0] || null;
+  document.getElementById = id => {
+    if (id === 'ajia-web-bootstrap') return bootstrapNode;
+    if (id === root.id) return root;
+    return descendants(root).find(node => node.id === id) || null;
+  };
+  document.querySelector = selector => selector === 'meta[name="ajia-harness-runtime"]'
+    ? { getAttribute: name => (name === 'content' ? 'web' : null) }
+    : null;
+  document.addEventListener = window.addEventListener;
+  const createElement = document.createElement;
+  document.createElement = tag => {
+    const element = Object.defineProperty(createElement(tag), 'childElementCount', {
+      get() { return this.children.filter(child => child.nodeType === 1).length; },
+    });
+    element.closest = selector => {
+      const selectors = selector.split(',').map(part => part.trim());
+      for (let node = element; node; node = node.parent) {
+        if (selectors.includes(node.tag) || selectors.includes(`[role='${node.getAttribute('role')}']`) ||
+          selectors.some(part => part.startsWith('.') && node.classList.contains(part.slice(1)))) return node;
+      }
+      return null;
+    };
+    return element;
+  };
+  const historyCalls = [];
+  const copied = [];
+  const requests = [];
+  const applyUrl = nextUrl => {
+    const parsed = new URL(nextUrl, 'http://127.0.0.1:18923');
+    window.location.pathname = parsed.pathname;
+    window.location.search = parsed.search;
+  };
+  window.parent = window;
+  window.location = { protocol: 'http:', origin: 'http://127.0.0.1:18923', pathname, search };
+  window.history = {
+    pushState(_state, _title, nextUrl) {
+      historyCalls.push({ kind: 'push', url: nextUrl });
+      applyUrl(nextUrl);
+    },
+    replaceState(_state, _title, nextUrl) {
+      historyCalls.push({ kind: 'replace', url: nextUrl });
+      applyUrl(nextUrl);
+    },
+  };
+  Object.assign(window, {
+    setTimeout: context.setTimeout, clearTimeout: context.clearTimeout,
+    setInterval: context.setInterval, clearInterval: context.clearInterval,
+    removeEventListener(name) { delete this[name]; },
+  });
+  Object.assign(context, {
+    URL, AbortController, requestAnimationFrame() {},
+    ResizeObserver: class { observe() {} },
+    navigator: { clipboard: { writeText: async text => { copied.push(text); } } },
+    console: { ...console, debug() {} },
+    fetch: async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      requests.push({ url, method: init.method || 'GET', body });
+      return fetchHandler(url, { ...init, method: init.method || 'GET', body });
+    },
+  });
+  bundle.runInContext(context, { displayErrors: false });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    root, document, window, timers, intervals, historyCalls, copied, requests, flush,
+    button: text => descendants(root).find(node => node.tag === 'button' && node.textContent === text),
+    popstate(nextUrl) {
+      applyUrl(nextUrl);
+      window.popstate?.({});
+    },
+  };
+}
+
+test('Standalone web dashboard boots from bootstrap, navigates via history, and uses HTTP endpoints', async () => {
+  const approval = {
+    approval_id: 'apr_web', status: 'pending', is_pending: true,
+    changed_files: ['src/app.py'], diff_stat: '1 file changed, 3 insertions(+)',
+  };
+  const task = {
+    task_id: 't_web', label: '统一前端入口', kind: 'cli_exec', status: 'waiting_for_approval',
+    cli_spec: { role: 'coder', repo_root: '/repo', prompt: '统一浏览器与插件前端' },
+    approval,
+  };
+  const dashboardPayload = {
+    view: 'dashboard', mode: 'b_daemon',
+    daemon: { pid: 1234, base_url: 'http://127.0.0.1:18923' },
+    counts: { queued: 0, running: 0, waiting_for_approval: 1, completed: 0, failed: 0, cancelled: 0, total: 1 },
+    tasks: [task],
+  };
+  const web = webHarness(bundle, {
+    bootstrap: dashboardPayload,
+    fetchHandler: async (url, { method }) => {
+      if (url.startsWith('/api/brief')) {
+        return { ok: true, status: 200, json: async () => ({ view: 'brief', task, approval, has_diff: true }) };
+      }
+      if (url === '/api/tasks') {
+        return { ok: true, status: 200, json: async () => dashboardPayload };
+      }
+      if (url === '/tasks/prune' && method === 'POST') {
+        return { ok: true, status: 200, json: async () => ({ pruned: [{ task_id: 'old' }] }) };
+      }
+      if (url.startsWith('/tasks/t_web/inspect')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            task_id: 't_web', file_path: 'src/app.py', changed_files: ['src/app.py'],
+            parsed_diff: {
+              total_files: 1, total_additions: 3, total_deletions: 0,
+              files: [{ path: 'src/app.py', old_path: null, status: 'modified', additions: 3, deletions: 0, is_binary: false, hunks: [] }],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  await web.flush();
+  assert.match(web.root.textContent, /Ajia Harness 控制塔/);
+  assert.match(web.root.textContent, /统一前端入口/);
+  assert.equal(web.document.title, '(1 待定夺) Ajia Harness 控制塔');
+  assert.deepEqual(web.requests, []);
+
+  // Prune works via POST /tasks/prune and refreshes /api/tasks.
+  web.button('清理已结束').fire('click');
+  await web.flush();
+  await web.flush();
+  assert.equal(web.requests[0].url, '/tasks/prune');
+  assert.equal(web.requests[0].method, 'POST');
+  assert.equal(web.requests[1].url, '/api/tasks');
+  assert.match(web.root.textContent, /已清理 1 个终态任务与工作树/);
+
+  // Clicking the task card opens Brief, pushes URL, and loads /api/brief.
+  const card = byClass(web.root, 'task-card')[0];
+  card.fire('click', { button: 0 });
+  await web.flush();
+  await web.flush();
+  assert.equal(web.historyCalls[0].kind, 'push');
+  assert.equal(web.historyCalls[0].url, '/approve?task_id=t_web&approval_id=apr_web');
+  assert.ok(web.requests.some(r => r.url === '/api/brief?task_id=t_web&approval_id=apr_web'));
+  assert.equal(web.document.title, '统一前端入口 · Ajia Harness');
+  // Host-only controls are cleanly hidden in browser mode.
+  assert.doesNotMatch(web.root.textContent, /通知主对话|附带到主对话/);
+
+  // Switching to the Diff tab lazy-loads via /tasks/{id}/inspect?mode=diff&parsed=1.
+  const diffTab = descendants(web.root).find(node => node.tag === 'button' && node.textContent.includes('代码 Diff'));
+  assert.ok(diffTab);
+  diffTab.fire('click');
+  await web.flush();
+  await web.flush();
+  assert.ok(web.requests.some(r => r.url.startsWith('/tasks/t_web/inspect?mode=diff&parsed=1')));
+
+  // Clicking back returns to dashboard and pushes '/'.
+  web.button('← 控制塔').fire('click');
+  await web.flush();
+  assert.equal(web.historyCalls.at(-1).url, '/');
+  assert.match(web.root.textContent, /Ajia Harness 控制塔/);
+
+  // Browser popstate navigates back to the brief.
+  web.popstate('/?task_id=t_web');
+  await web.flush();
+  await web.flush();
+  assert.match(web.root.textContent, /统一浏览器与插件前端/);
+});
+
+test('Standalone web approval gate uses localhost_web_ui source and requires separate confirmation to skip review', async () => {
+  const approval = {
+    approval_id: 'gate-approval', status: 'pending', is_pending: true, review_bypassed: true,
+    can_continue_review: true, missing_gates: ['host_verification', 'ai_review'],
+    changed_files: ['daemon.py'],
+  };
+  const task = {
+    task_id: 't_gate', label: '修改受保护路径', kind: 'cli_exec', status: 'waiting_for_approval',
+    cli_spec: { role: 'coder', repo_root: '/repo', prompt: '更新守护进程' },
+    approval,
+  };
+  const web = webHarness(bundle, {
+    pathname: '/approve',
+    search: '?task_id=t_gate&approval_id=gate-approval',
+    bootstrap: { view: 'brief', mode: 'b_daemon', task, approval, has_diff: true },
+    fetchHandler: async (url, { method, body }) => {
+      if (url === '/api/approve' && method === 'POST') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, task: { ...task, status: 'completed' } }) };
+      }
+      if (url.startsWith('/api/brief')) {
+        return { ok: true, status: 200, json: async () => ({ view: 'brief', task: { ...task, status: 'completed' }, approval: { ...approval, is_pending: false, status: 'approved' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, body }) };
+    },
+  });
+  await web.flush();
+  assert.match(byClass(web.root, 'review-gate-warning')[0].textContent, /尚未经过：宿主机验证、AI Reviewer 审查/);
+  assert.ok(web.button('放行并继续验证/审查'));
+  web.button('跳过审查直接合并').fire('click', { detail: 1 });
+  assert.match(web.root.textContent, /警告：.*再次点击确认/);
+  web.button('确认跳过审查直接合并').fire('click', { detail: 2 });
+  assert.deepEqual(web.requests, []);
+  web.button('确认跳过审查直接合并').fire('click', { detail: 1 });
+  await web.flush();
+  await web.flush();
+  assert.equal(web.requests[0].url, '/api/approve');
+  assert.deepEqual(web.requests[0].body, {
+    task_id: 't_gate',
+    approval_id: 'gate-approval',
+    decision: 'approve',
+    steer_note: null,
+    source: 'localhost_web_ui',
+    confirm_skip_review: true,
+  });
+});
+
+test('Brief pipeline shows 跳过 when verification is not configured and 未执行 when bypassed or aborted', async () => {
+  const skippedTask = {
+    task_id: 'verify-skipped', kind: 'cli_exec', status: 'waiting_for_approval',
+    cli_spec: { role: 'coder', sandbox: 'workspace-write' },
+    rounds: [{ round: 1, outcome: 'waiting_for_approval' }],
+    approval: { approval_id: 'apr-skip', status: 'pending', is_pending: true },
+  };
+  const app = mcpHarness(bundle, skippedTask);
+  await app.flush();
+  app.result({ view: 'brief', task: skippedTask });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['验证'].detail, '跳过');
+
+  app.result({ view: 'brief', task: { ...skippedTask, status: 'running', rounds: [], approval: null } });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['验证'].detail, '跳过');
+
+  const explicitVerify = {
+    task_id: 'verify-explicit', kind: 'cli_exec', status: 'running',
+    cli_spec: { role: 'coder', sandbox: 'workspace-write', verify_commands: ['pytest -q'] },
+  };
+  app.result({ view: 'brief', task: explicitVerify });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['验证'].detail, '待验证');
+
+  app.result({ view: 'brief', task: { ...explicitVerify, status: 'failed' } });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['验证'].detail, '未执行');
+
+  const gatedTask = {
+    task_id: 'verify-gated', kind: 'cli_exec', status: 'waiting_for_approval',
+    cli_spec: { role: 'coder', sandbox: 'workspace-write', auto_review: true },
+    rounds: [{ round: 1, outcome: 'waiting_for_approval' }],
+    approval: {
+      approval_id: 'apr-gated', status: 'pending', is_pending: true,
+      review_bypassed: true, missing_gates: ['host_verification', 'ai_review'],
+    },
+  };
+  app.result({ view: 'brief', task: gatedTask });
+  await app.flush();
+  assert.equal(pipelineSteps(app.root)['验证'].detail, '未执行');
+});
+
+test('MCP goals, inline waits, cancellation, and standalone dashboard', testMcpApp);

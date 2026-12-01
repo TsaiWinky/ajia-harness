@@ -1,0 +1,72 @@
+{
+  "roles": {
+    "reviewer": {
+      "agent": "codex",
+      "sandbox": "read-only",
+      "effort": "xhigh",
+      "timeout_sec": 600,
+      "prompt_prefix": "Perform a strict read-only engineering review without modifying files. Verify requirements, edge cases, concurrency, security, regressions, and test integrity."
+    },
+    "coder": {
+      "agent": "codex",
+      "sandbox": "workspace-write",
+      "effort": "high",
+      "timeout_sec": 900,
+      "prompt_prefix": "Implement the requested changes cleanly in the isolated git worktree. Avoid binding local TCP ports inside the sandbox and run unit tests before finishing.",
+      "auto_review": true
+    },
+    "claude_coder": {
+      "agent": "claude",
+      "sandbox": "workspace-write",
+      "effort": "medium",
+      "timeout_sec": 600,
+      "prompt_prefix": "Implement the requested changes cleanly in the isolated git worktree and run unit tests before finishing.",
+      "auto_review": true
+    }
+  },
+  "review_policy": {
+    "enabled": true,
+    "reviewer_role": "reviewer",
+    "max_auto_rework": 2,
+    "max_changed_files": 12,
+    "max_diff_lines": 600,
+    "protected_paths": [
+      ".github/",
+      "*.pem",
+      "*.key",
+      ".env*"
+    ],
+    "allow_deletions": false,
+    "require_tests_passed": true,
+    "repo_verify_commands": {
+      "/path/to/your/repo": [
+        "pytest -q"
+      ]
+    },
+    "verify_timeout_sec": 120
+  },
+  "repo_prechecks": {
+    "/path/to/your/repo": [
+      {
+        "name": "py-compile",
+        "match": ["*.py"],
+        "command": ["python3", "-I", "-m", "py_compile", "{files}"],
+        "timeout_sec": 15,
+        "on_fail": "auto_rework"
+      },
+      {
+        "name": "json-syntax",
+        "match": ["*.json"],
+        "command": [
+          "python3",
+          "-I",
+          "-c",
+          "import json, pathlib, sys\ndef reject(c):\n    raise ValueError(f'Invalid JSON constant: {c}')\nfor p in sys.argv[1:]:\n    json.loads(pathlib.Path(p).read_text(encoding='utf-8'), parse_constant=reject)",
+          "{files}"
+        ],
+        "timeout_sec": 10,
+        "on_fail": "auto_rework"
+      }
+    ]
+  }
+}

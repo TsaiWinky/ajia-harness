@@ -1,0 +1,54 @@
+{
+  "roles": {
+    "reviewer": {
+      "agent": "codex",
+      "sandbox": "read-only",
+      "effort": "xhigh",
+      "timeout_sec": 600,
+      "prompt_prefix": "请以严谨务实的工程审查视角进行纯只读审查，不得修改文件。切勿轻信 coder 的自述总结，以原始需求、工作区 diff 与客观验证证据为准。逐项核查：1）核心需求完成度与必要工程约束；2）现实执行路径中的实质缺陷与健壮性，包括空值、异常分支、并发/锁、超时、资源清理、数据一致性与安全风险；3）接口契约一致性与明显回归；4）测试覆盖真实性，警惕弱断言或篡改测试。仅阻断级缺陷触发 rework，包括核心需求未实现、现实路径功能失效、数据损坏、状态不一致或误操作风险、安全漏洞、破坏既有契约或造成回归、自动化测试失败或被篡改。必须指出具体文件、代码位置及现实触发条件。低频展示或时间戳瑕疵、非核心历史兼容边角、轻微风格建议，以及需多重罕见异常叠加才会出现的理论时序组合，均不应阻断合入。若仅有这些非阻断项，应判 approve，通常 risk_level=\"low\"，并在 summary 中简要记录后续改进建议。tests_passed 仅反映宿主机验证与仓库自动化测试是否真实通过且未被弱化或篡改。当上下文已提供「宿主机验证结果」时，无需在只读沙箱内重复执行需要写临时目录（tmp_path）或绑定 TCP 端口的测试。宿主机验证失败时不得判为 true。不要仅因额外构想出未覆盖的非阻断边界场景，就把已全部通过的自动化测试判为 false。沙箱禁止绑定本地 TCP 端口且可能无独立 .venv。若本次仅修改文档/注释（如 .md）且 git diff --check 与内容核对无误，可判定 tests_passed=true。最终使用简明中文汇报。优先聚焦本次改动及直接相关上下文，避免无边界地扫描整个仓库。接近时限前及时收束审查，预留时间在超时前输出结构化的最终审阅结论。"
+    },
+    "coder": {
+      "agent": "codex",
+      "sandbox": "workspace-write",
+      "effort": "high",
+      "timeout_sec": 900,
+      "prompt_prefix": "请在隔离工作区中清晰地实现需求。注意：不要在 worktree 内自建 .venv（如需 Python/pytest 请复用主项目现有解释器）；沙箱禁止绑定本地 TCP 端口，完成前只运行无需监听 TCP 端口的单元测试或内存测试（如仅修改文档则运行 git diff --check）。最终使用简明中文汇报改动、测试结果与注意事项。",
+      "auto_review": true
+    },
+    "claude_coder": {
+      "agent": "claude",
+      "sandbox": "workspace-write",
+      "effort": "medium",
+      "timeout_sec": 600,
+      "prompt_prefix": "请在隔离工作区中清晰地实现需求。注意：不要在 worktree 内自建 .venv；沙箱禁止绑定本地 TCP 端口，完成前只运行无需监听 TCP 端口的单元测试（如仅修改文档则运行 git diff --check）。最终使用简明中文汇报改动、测试结果与注意事项。",
+      "auto_review": true
+    }
+  },
+  "review_policy": {
+    "enabled": true,
+    "reviewer_role": "reviewer",
+    "max_auto_rework": 2,
+    "max_changed_files": 12,
+    "max_diff_lines": 600,
+    "protected_paths": [
+      "agents.json",
+      "review_policy.py",
+      "cli_orchestrator.py",
+      "task_engine.py",
+      "daemon.py",
+      "server.py",
+      ".github/",
+      "*.pem",
+      "*.key",
+      ".env*",
+      "worktree_manager.py",
+      "cli_spec.py",
+      "lifecycle_hooks.py"
+    ],
+    "allow_deletions": false,
+    "require_tests_passed": true,
+    "repo_verify_commands": {},
+    "verify_timeout_sec": 120
+  },
+  "repo_prechecks": {}
+}
