@@ -1,18 +1,29 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ajia-harness",
   "displayName": "Ajia Harness",
-  "version": "0.3.1",
+  "version": "0.3.2",
+  "description": "Contract-enforced local CLI agent harness for Codex & Claude with git worktree isolation, read-only AI review, checkpoints, and an MCP App approval gate.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Ajia Harness Control Tower to inspect active and waiting CLI tasks",
+    "Dispatch a coder task with git worktree isolation to implement a change and wait for approval",
+    "Run a read-only reviewer CLI task on this repository and summarize its findings"
+  ],
   "author": {
     "name": "Ajia",
     "url": "https://github.com/TsaiWinky"
   },
   "homepage": "https://github.com/TsaiWinky/ajia-harness",
   "repository": "https://github.com/TsaiWinky/ajia-harness",
-  "logo": "assets/logo.svg",
-  "description": "Plan/Build contract-enforced local CLI agent harness for Codex & Claude with git worktree isolation, incremental prechecks, host verification, adversarial read-only review, round checkpoints, and a native Antigravity MCP App Control Tower & Human Approval Gate.",
-  "suggestedPrompts": [
-    "Open the Ajia Harness Control Tower to inspect active and waiting CLI tasks",
-    "Dispatch a coder task with git worktree isolation to implement a change and wait for approval",
-    "Run a read-only reviewer CLI task on this repository and summarize its findings"
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "claude",
+    "worktree",
+    "code-review",
+    "approval-gate",
+    "mcp-app",
+    "agent-harness"
   ]
 }

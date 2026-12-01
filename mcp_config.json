@@ -3,7 +3,7 @@
     "ajia-harness": {
       "command": "bash",
       "args": [
-        "${PLUGIN_ROOT}/bin/start-mcp.sh",
+        "${PLUGIN_ROOT}/scripts/start-mcp.sh",
         "--mode",
         "b",
         "--cli-only",

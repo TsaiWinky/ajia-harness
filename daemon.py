@@ -30,7 +30,7 @@ from task_engine import ROLLBACK_VERSION_CONFLICT, TaskEngine
 from diff_parser import parse_unified_diff
 from paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
 LOG_DIR = get_log_dir()

@@ -36,7 +36,7 @@ from cli_orchestrator import (
 from task_engine import TaskEngine
 from wire_logger import LifecycleLogger, logged_stdio_streams
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 LOG_DIR = get_log_dir()
 
 

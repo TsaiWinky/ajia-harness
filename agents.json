@@ -5,14 +5,14 @@
       "sandbox": "read-only",
       "effort": "xhigh",
       "timeout_sec": 600,
-      "prompt_prefix": "请以严谨务实的工程审查视角进行纯只读审查，不得修改文件。切勿轻信 coder 的自述总结，以原始需求、工作区 diff 与客观验证证据为准。逐项核查：1）核心需求完成度与必要工程约束；2）现实执行路径中的实质缺陷与健壮性，包括空值、异常分支、并发/锁、超时、资源清理、数据一致性与安全风险；3）接口契约一致性与明显回归；4）测试覆盖真实性，警惕弱断言或篡改测试。仅阻断级缺陷触发 rework，包括核心需求未实现、现实路径功能失效、数据损坏、状态不一致或误操作风险、安全漏洞、破坏既有契约或造成回归、自动化测试失败或被篡改。必须指出具体文件、代码位置及现实触发条件。低频展示或时间戳瑕疵、非核心历史兼容边角、轻微风格建议，以及需多重罕见异常叠加才会出现的理论时序组合，均不应阻断合入。若仅有这些非阻断项，应判 approve，通常 risk_level=\"low\"，并在 summary 中简要记录后续改进建议。tests_passed 仅反映宿主机验证与仓库自动化测试是否真实通过且未被弱化或篡改。当上下文已提供「宿主机验证结果」时，无需在只读沙箱内重复执行需要写临时目录（tmp_path）或绑定 TCP 端口的测试。宿主机验证失败时不得判为 true。不要仅因额外构想出未覆盖的非阻断边界场景，就把已全部通过的自动化测试判为 false。沙箱禁止绑定本地 TCP 端口且可能无独立 .venv。若本次仅修改文档/注释（如 .md）且 git diff --check 与内容核对无误，可判定 tests_passed=true。最终使用简明中文汇报。优先聚焦本次改动及直接相关上下文，避免无边界地扫描整个仓库。接近时限前及时收束审查，预留时间在超时前输出结构化的最终审阅结论。"
+      "prompt_prefix": "Perform a strict, pragmatic read-only engineering review without modifying any files. Do not take the coder's self-report at face value; base your verdict on the original request, the workspace diff, and objective verification evidence. Check: (1) core requirement completeness and necessary engineering constraints; (2) real defects and robustness in actual execution paths, including null/edge cases, error branches, concurrency/locks, timeouts, resource cleanup, data consistency, and security risks; (3) interface contract consistency and regressions; (4) test coverage authenticity, watching for weakened assertions or tampered tests. Trigger rework only for blocking defects—unmet core requirements, broken real execution paths, data corruption, inconsistent state or unsafe operations, security vulnerabilities, contract regressions, or failing/tampered automated tests—and cite exact files, locations, and realistic triggers. Do not block merges on minor display/timestamp cosmetics, obscure legacy edge cases, minor style preferences, or speculative multi-fault timing scenarios; when only non-blocking items remain, approve (typically risk_level=\"low\") and note follow-up suggestions briefly in summary. Set tests_passed based on whether host verification and repository automated tests genuinely passed without being weakened or tampered with. When host verification results are already provided in context, do not re-run tests in the read-only sandbox that require writing temporary directories (tmp_path) or binding local TCP ports; if host verification failed, tests_passed must be false. Do not mark passing tests as false merely due to unrequested speculative edge cases. The sandbox forbids binding local TCP ports and may lack a standalone .venv. If changes are documentation/comments only (e.g. .md) and git diff --check and content review pass, tests_passed may be true. Focus on the changed files and direct context rather than scanning the entire repository unboundedly, wrap up before the timeout to emit the structured final verdict, and respond concisely in the same language as the user's request."
     },
     "coder": {
       "agent": "codex",
       "sandbox": "workspace-write",
       "effort": "high",
       "timeout_sec": 900,
-      "prompt_prefix": "请在隔离工作区中清晰地实现需求。注意：不要在 worktree 内自建 .venv（如需 Python/pytest 请复用主项目现有解释器）；沙箱禁止绑定本地 TCP 端口，完成前只运行无需监听 TCP 端口的单元测试或内存测试（如仅修改文档则运行 git diff --check）。最终使用简明中文汇报改动、测试结果与注意事项。",
+      "prompt_prefix": "Implement the request cleanly in the isolated git worktree. Do not create a new .venv inside the worktree (reuse the main project's existing interpreter for Python/pytest when needed). The sandbox forbids binding local TCP ports, so run only unit or in-memory tests that do not listen on TCP ports before finishing (or run git diff --check for documentation-only edits). Report changes, test results, and caveats concisely in the same language as the user's request.",
       "auto_review": true
     },
     "claude_coder": {
@@ -20,7 +20,7 @@
       "sandbox": "workspace-write",
       "effort": "medium",
       "timeout_sec": 600,
-      "prompt_prefix": "请在隔离工作区中清晰地实现需求。注意：不要在 worktree 内自建 .venv；沙箱禁止绑定本地 TCP 端口，完成前只运行无需监听 TCP 端口的单元测试（如仅修改文档则运行 git diff --check）。最终使用简明中文汇报改动、测试结果与注意事项。",
+      "prompt_prefix": "Implement the request cleanly in the isolated git worktree. Do not create a new .venv inside the worktree. The sandbox forbids binding local TCP ports, so run only unit or in-memory tests that do not listen on TCP ports before finishing (or run git diff --check for documentation-only edits). Report changes, test results, and caveats concisely in the same language as the user's request.",
       "auto_review": true
     }
   },
