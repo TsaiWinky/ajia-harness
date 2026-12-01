@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="84" height="84" />
+  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="80" height="80" />
 </p>
 
 <h1 align="center">Ajia Harness</h1>
@@ -9,76 +9,67 @@
 </p>
 
 <p align="center">
-  <strong>A deterministic CLI agent harness &amp; human approval gate for Google Antigravity.</strong><br/>
-  Orchestrate local <code>codex</code> &amp; <code>claude</code> CLIs in isolated Git worktrees with contract guardrails, shift-left verification, adversarial review, and a native MCP App Control Tower.
+  <strong>Deterministic CLI Agent Harness &amp; Human Approval Gate for Google Antigravity.</strong><br/>
+  Worktree isolation · Contract guardrails · Adversarial review · Native MCP App Control Tower
 </p>
 
 ---
 
 ## Why Ajia Harness?
 
-A **deterministic execution and governance layer** around your local coding CLIs inside Antigravity:
-
-- **Isolated worktrees**: Every write task runs in its own `git worktree`—zero pollution to your active branch until approved.
-- **Contract guardrails**: Enforces `allowed_paths`, `forbidden_paths`, and trusted host `verify_commands`, with automatic rework on violations.
-- **Human-only approval gate**: Merge, reject, and rollback run through model-invisible `visibility: ["app"]` tools backed by a local `approval.token`—the model cannot self-approve.
-- **Native MCP App + zero-config**: Opens in Antigravity's side pane and sidebar (or localhost browser), auto-bootstrapping its Python venv and daemon on first use.
+- **Official-CLI Compliant**: Invokes local `codex` & `claude` CLIs directly with your own login—no credential scraping, no third-party relay, no ToS bypass.
+- **Worktree Isolation**: One `git worktree` per write task—zero pollution to your active branch before approval.
+- **Contract Guardrails**: Host-enforced `allowed_paths`, `forbidden_paths`, and trusted `verify_commands`—auto-rework on violations.
+- **Human-Only Merge Gate**: `visibility: ["app"]` tools + `0600` `approval.token`—the model physically cannot self-approve.
+- **Local-First & Zero-Config**: Loopback-only daemon (`127.0.0.1`), zero telemetry, auto-bootstrapped venv & daemon.
 
 ---
 
-## Feature Showcase
+## Showcase
 
-### Control Tower — Multi-Task Orchestration at a Glance
-Track parallel `codex` and `claude` tasks across `Waiting for Approval`, `Running`, and `Completed` states, with prominent escalation reasons and one-click task inspection.
+### Control Tower
+Parallel task status, escalation reasons, one-click inspection.
 
 ![Ajia Harness Control Tower](assets/screenshots/control-tower.png)
 
-### Decision Brief — Live Activity, Token Ledger, Pipeline & Approval Gate
-Inspect real-time agent activity, per-round token & cache-hit metrics, connected stage progress (`Coder → Prechecks → Verification → Reviewer → Human Gate`), round checkpoints (`R1`/`R2`), and lazy-loaded per-file diffs before approving a clean squash merge.
+### Decision Brief
+Live activity rail · Token & cache ledger · Stage pipeline · Round checkpoints (`R1`/`R2`) · Lazy file diffs · Human merge gate.
 
 ![Ajia Harness Decision Brief](assets/screenshots/decision-brief.png)
 
 ---
 
-## Key Features & Design Inspirations
+## Key Features & Inspirations
 
-Ajia Harness combines a strict Plan/Build contract engine with battle-tested patterns inspired by the broader coding-agent ecosystem:
-
-- **Worktree Cold-Start Bootstrap** *(inspired by [T3 Code](https://github.com/pingdotgg/t3code))*: Supports `.worktreeinclude` and trusted `on_worktree_create` hooks so git-ignored local files (`.env`, local configs, `node_modules`) are copied or symlinked into isolated worktrees automatically.
-- **Round Checkpoints & One-Click Rollback** *(inspired by [T3 Code](https://github.com/pingdotgg/t3code))*: Every round is snapshotted under private Git refs (`refs/ajia-checkpoints/<task_id>/r<N>`). If a rework goes off track, restore any prior round in one click to rework again or re-issue an approval.
-- **Incremental Static Prechecks** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Runs fast, changed-file-only diagnostics (e.g. `py_compile`, `ruff`, `tsc`) before expensive full test suites and AI review, catching trivial errors in seconds and triggering automatic rework.
-- **Live Activity Stream** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Streams structured, human-readable agent actions (reads, edits, commands, review steps) with timestamps so long-running tasks are never a black box.
-- **Token, Cache Hit Rate & Duration Ledger** *(inspired by DeepSeek Harness)*: Persists per-round Coder & Reviewer input/cached/output tokens, prefix cache hit rates, and stage durations directly in the Decision Brief.
-- **Shift-Left Quality Pipeline**: Static path checks → Lifecycle hooks → Incremental prechecks → Git commit hook preflight (`pre-commit` / `commit-msg`) → Host `verify_commands` → Adversarial read-only AI Reviewer → Human Approval Gate.
+- **Worktree Bootstrap** *(inspired by [T3 Code](https://github.com/pingdotgg/t3code))*: `.worktreeinclude` + `on_worktree_create` hooks for `.env` & ignored deps.
+- **Round Checkpoints** *(inspired by [T3 Code](https://github.com/pingdotgg/t3code))*: Private Git ref snapshots (`refs/ajia-checkpoints/...`) with one-click rollback.
+- **Incremental Prechecks** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Changed-file-only static checks (`py_compile`, `ruff`, `tsc`) before full tests.
+- **Live Activity Stream** *(inspired by [OpenCode](https://github.com/anomalyco/opencode))*: Real-time timestamped reads, edits, commands, and review steps.
+- **Token & Cache Ledger** *(inspired by DeepSeek Harness)*: Per-round Coder/Reviewer token usage, cache hit rate, and stage duration.
+- **Shift-Left Pipeline**: Path check → Hooks → Prechecks → Git commit hook preflight → Host verify → Read-only AI Reviewer → Human Gate.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-- **Python 3.11+** (`uv` recommended for faster first-run bootstrap) & **Git**
-- At least one local coding CLI installed and logged in: `codex` or `claude`
-
-### Install in Antigravity
+**Requirements**: Python 3.11+ (`uv` optional) · Git · Authenticated `codex` or `claude` CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
 ```
 
-That's it—once enabled, open **Ajia Harness** from the Antigravity sidebar or ask the agent to dispatch a coding/review task.
-
-### Optional Customization
-
-Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` (or point `CLI_ROLES_FILE` to it) to configure custom CLI models, per-repo `repo_verify_commands`, `repo_prechecks`, lifecycle `hooks`, or `.worktreeinclude` rules. Set `AJIA_HARNESS_PORT` if you need a port other than `18923`, or `CODEX_BIN` / `CLAUDE_BIN` if your CLI binaries are not on `PATH`.
+**Optional customization**: Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` for custom models, `repo_verify_commands`, `repo_prechecks`, or hooks. Override defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.
 
 ---
 
-## Security & Development
+## Security & Compliance
 
-- **Localhost-only & token-authenticated**: The Mode B daemon only binds loopback addresses and enforces `approval.token` / `HttpOnly` session cookies (`python3 ctl.py dashboard-url` or `/approval-login`) on all approval and rollback endpoints.
-- **Run tests**: `pytest -v` (backend) and `node web/tests/goals_inline.cjs` (UI).
-- **Rebuild MCP App**: `cd mcp_app && pnpm install --ignore-scripts && node build.mjs`.
+- **First-party CLI execution**: Runs official `codex` / `claude` binaries locally; no token harvesting, no OAuth/API spoofing, no external proxy.
+- **Strict localhost boundary**: Daemon binds loopback only (`127.0.0.1` / `::1`) with `approval.token` & `HttpOnly` session auth on all approval/rollback routes.
+- **Trusted host config**: Verification commands, prechecks, and hooks live only in host-owned `agents.json`—never injectable by prompts or MCP payloads.
 
-## License
+## Development & License
 
-[MIT](LICENSE) — Third-party notices for bundled frontend dependencies are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Tests**: `pytest -v` · `node web/tests/goals_inline.cjs`
+- **Build UI**: `cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
+- **License**: [MIT](LICENSE) · Bundled frontend notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

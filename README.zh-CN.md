@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="84" height="84" />
+  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="80" height="80" />
 </p>
 
 <h1 align="center">Ajia Harness</h1>
@@ -10,31 +10,30 @@
 
 <p align="center">
   <strong>面向 Google Antigravity 的确定性 CLI Agent Harness 与人工审批门禁。</strong><br/>
-  在隔离的 Git Worktree 中编排本地 <code>codex</code> 与 <code>claude</code> CLI，内置施工契约护栏、左移验证流水线、对抗式只读审查与原生 MCP App 控制塔。
+  Worktree 隔离 · 施工契约护栏 · 对抗式审查 · 原生 MCP App 控制塔
 </p>
 
 ---
 
-## 为什么选择 Ajia Harness？
+## 核心优势
 
-套在本地 Coding CLI 之外的**确定性执行与治理控制层**，让代码生成始终可验证、可回滚、有边界：
-
-- **主工作区零污染**：写入任务在独立 `git worktree` 执行，未经验证与批准不改动当前分支。
-- **确定性契约护栏**：强制校验路径范围与宿主机验证命令，越界自动返工，受保护路径升级人工。
-- **协议级审批隔离**：合入与回滚仅通过模型不可见的 `visibility: ["app"]` 工具与本机 `approval.token` 执行，杜绝模型自批合并。
-- **原生体验，安装即用**：原生集成 Antigravity 侧边栏与全局控制塔（兼顾本机浏览器），首次启动自动完成环境引导与守护进程拉起。
+- **厂商合规直调**：直接调用本机官方 `codex` / `claude` CLI 与自有登录态——不提取凭据、不中转代理、不绕过模型厂商服务条款。
+- **主工作区零污染**：每个写入任务独占 `git worktree`，批准合入前零改动主分支。
+- **确定性契约护栏**：宿主机强校验 `allowed_paths`、`forbidden_paths` 与受信任 `verify_commands`，越界自动返工。
+- **协议级审批隔离**：`visibility: ["app"]` 专用工具 + `0600` `approval.token`，模型物理上无法自批合并。
+- **纯本机 · 安装即用**：仅监听 `127.0.0.1`，零外部遥测，首次启动自动引导虚拟环境并拉起守护进程。
 
 ---
 
-## 功能截图
+## 界面一览
 
-### 控制塔（Control Tower）— 多任务并行编排一目了然
-集中管理并行执行的 `codex` / `claude` 任务，按「待定夺 / 执行中 / 已完成」分组，高亮展示升级人工的原因，支持一键查看任务简报。
+### 控制塔（Control Tower）
+并行任务总览 · 升级原因高亮 · 一键进入简报。
 
 ![Ajia Harness 控制塔](assets/screenshots/control-tower.png)
 
-### 决策简报（Decision Brief）— 实时活动流、Token 账本、流水线与人工门禁
-一屏查看运行中实时活动流、每轮 Token 与缓存命中率、全链路阶段流水线（`派单 → Coder → 增量静态预检 → 验证 → Reviewer → 人工定夺`）、历史轮次检查点（`R1` / `R2`）与按文件懒加载 Diff，一键批准 Squash 合入或带反馈打回返工。
+### 决策简报（Decision Brief）
+实时活动流 · Token 与缓存命中率账本 · 阶段流水线 · 轮次检查点（`R1`/`R2`）· 按文件懒加载 Diff · 人工合入门禁。
 
 ![Ajia Harness 决策简报](assets/screenshots/decision-brief.png)
 
@@ -42,43 +41,35 @@
 
 ## 核心特性与设计借鉴
 
-在严格施工契约与原生 MCP App 审批门禁之上，Ajia Harness 吸收并落地了社区优秀 Coding Agent 的工程实践：
-
-- **Worktree 冷启动预热** *（借鉴自 [T3 Code](https://github.com/pingdotgg/t3code)）*：支持 `.worktreeinclude` 与受信任的 `on_worktree_create` 钩子，建完隔离工作树后自动复制或软链 `.env`、本地配置、`node_modules` 等被 Git 忽略的依赖文件。
-- **轮次检查点与一键回退** *（借鉴自 [T3 Code](https://github.com/pingdotgg/t3code)）*：每轮结果自动保存在私有 Git 引用 `refs/ajia-checkpoints/<task_id>/r<N>`；返工改歪时可一键回退到任意历史轮次重新返工或重新待批。
-- **变更文件增量静态预检** *（借鉴自 [OpenCode](https://github.com/anomalyco/opencode)）*：在昂贵的全量测试与 AI 审查前，仅针对本轮变更文件秒级运行静态诊断（如 `py_compile`、`ruff`、`tsc`），低级错误秒级拦截并自动返工。
-- **直播级实时活动流** *（借鉴自 [OpenCode](https://github.com/anomalyco/opencode)）*：实时提炼并展示 Agent 正在读取、编辑、执行命令与审查的关键动作及时间戳，告别长任务黑盒等待。
-- **Token / 缓存命中率 / 耗时账本** *（借鉴自 DeepSeek Harness）*：按轮次记录并展示 Coder 与 Reviewer 的输入/缓存/输出 Token、Prefix Cache 命中率及阶段耗时，让每次返工成本透明可量化。
-- **完整左移质量流水线**：静态路径检查 → 生命周期 Hooks → 增量静态预检 → Git 提交钩子预检（`pre-commit` / `commit-msg`）→ 宿主机验证 → 对抗式只读 AI Reviewer → 人工审批门禁。
+- **Worktree 冷启动预热** *（借鉴 [T3 Code](https://github.com/pingdotgg/t3code)）*：`.worktreeinclude` + `on_worktree_create` 自动同步 `.env` 与忽略依赖。
+- **轮次检查点回退** *（借鉴 [T3 Code](https://github.com/pingdotgg/t3code)）*：私有 Git 引用快照（`refs/ajia-checkpoints/...`），改歪一键回退。
+- **增量静态预检** *（借鉴 [OpenCode](https://github.com/anomalyco/opencode)）*：变更文件秒级诊断（`py_compile` / `ruff` / `tsc`），低级错误前置拦截。
+- **实时活动流** *（借鉴 [OpenCode](https://github.com/anomalyco/opencode)）*：带时间戳的读/写/命令/审查轨迹，告别长任务黑盒等待。
+- **Token 与缓存账本** *（借鉴 DeepSeek Harness）*：按轮次记录 Coder/Reviewer Token、Prefix Cache 命中率与阶段耗时。
+- **左移质量流水线**：路径检查 → Hooks → 增量预检 → Git 提交钩子预检 → 宿主机验证 → 只读 AI Reviewer → 人工门禁。
 
 ---
 
 ## 快速开始
 
-### 前置条件
-- **Python 3.11+**（推荐安装 `uv` 加速首次引导）与 **Git**
-- 至少安装并登录一个本地 Coding CLI：`codex` 或 `claude`
-
-### 在 Antigravity 中安装
+**前置条件**：Python 3.11+（可选 `uv`）· Git · 已登录的 `codex` 或 `claude` CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
 ```
 
-启用插件后，在 Antigravity 侧边栏打开 **Ajia Harness** 控制塔，或直接在对话中派发多文件编码 / 代码审查任务即可使用。
-
-### 按需自定义
-
-如需自定义模型预设、仓库级 `repo_verify_commands` / `repo_prechecks`、生命周期 `hooks` 或 `.worktreeinclude` 规则，将 [`agents.example.json`](agents.example.json) 复制到 `${PLUGIN_DATA}/agents.json`（或通过 `CLI_ROLES_FILE` 指定）即可。如需修改默认端口（`18923`）或 CLI 路径，可按需设置 `AJIA_HARNESS_PORT`、`CODEX_BIN`、`CLAUDE_BIN`。
+**按需自定义**：复制 [`agents.example.json`](agents.example.json) 到 `${PLUGIN_DATA}/agents.json` 即可配置自定义模型、`repo_verify_commands`、`repo_prechecks` 与 Hooks；端口和 CLI 路径支持 `AJIA_HARNESS_PORT`、`CODEX_BIN`、`CLAUDE_BIN`。
 
 ---
 
-## 安全与开发
+## 合规与安全
 
-- **本机回环 + 强鉴权**：Mode B 守护进程仅监听 localhost，所有审批与回滚接口均强制校验 `approval.token` 或 `HttpOnly` 会话（浏览器可通过 `/approval-login` 或 `python3 ctl.py dashboard-url` 登录）。
-- **运行测试**：`pytest -v`（后端）与 `node web/tests/goals_inline.cjs`（前端）。
-- **重新构建前端单文件**：`cd mcp_app && pnpm install --ignore-scripts && node build.mjs`。
+- **官方原生 CLI 合规**：仅调度本机官方 `codex` / `claude` 可执行程序，无凭据窃取、无鉴权伪造、无第三方流量转发。
+- **严格本机安全边界**：Daemon 仅绑定回环地址（`127.0.0.1` / `::1`），审批与回滚全接口强制校验 `approval.token` / `HttpOnly` 会话。
+- **受信任配置隔离**：宿主机验证命令、预检与 Hooks 仅从本机受信任 `agents.json` 读取，阻断提示词或 MCP 参数注入执行。
 
-## 开源许可
+## 开发与许可
 
-[MIT](LICENSE) — 前端单文件打包产物中包含的第三方依赖许可与版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **测试**：`pytest -v` · `node web/tests/goals_inline.cjs`
+- **构建前端**：`cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
+- **许可**：[MIT](LICENSE) · 前端打包第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
