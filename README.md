@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="80" height="80" />
+  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="76" height="76" />
 </p>
 
 <h1 align="center">Ajia Harness</h1>
@@ -13,29 +13,19 @@
   Worktree isolation · Contract guardrails · Adversarial review · Native MCP App Control Tower
 </p>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Ajia Harness Control Tower and Decision Brief" width="100%" />
+</p>
+
 ---
 
 ## Why Ajia Harness?
 
-- **Official-CLI Compliant**: Invokes local `codex` & `claude` CLIs directly with your own login—no credential scraping, no third-party relay, no ToS bypass.
-- **Worktree Isolation**: One `git worktree` per write task—zero pollution to your active branch before approval.
+- **Official-CLI Compliant**: Calls local `codex` / `claude` CLIs directly with your own login—no credential scraping, no relay proxy, no ToS bypass.
+- **Worktree Isolation**: Dedicated `git worktree` per write task—zero pollution to your active branch before approval.
 - **Contract Guardrails**: Host-enforced `allowed_paths`, `forbidden_paths`, and trusted `verify_commands`—auto-rework on violations.
-- **Human-Only Merge Gate**: `visibility: ["app"]` tools + `0600` `approval.token`—the model physically cannot self-approve.
-- **Local-First & Zero-Config**: Loopback-only daemon (`127.0.0.1`), zero telemetry, auto-bootstrapped venv & daemon.
-
----
-
-## Showcase
-
-### Control Tower
-Parallel task status, escalation reasons, one-click inspection.
-
-![Ajia Harness Control Tower](assets/screenshots/control-tower.png)
-
-### Decision Brief
-Live activity rail · Token & cache ledger · Stage pipeline · Round checkpoints (`R1`/`R2`) · Lazy file diffs · Human merge gate.
-
-![Ajia Harness Decision Brief](assets/screenshots/decision-brief.png)
+- **Human-Only Merge Gate**: Model-invisible `visibility: ["app"]` tools + `0600` `approval.token` on loopback-only daemon—no self-approval, no prompt-injected commands.
+- **Zero-Config Plugin**: Auto-bootstraps venv & daemon on first use, zero telemetry.
 
 ---
 
@@ -58,18 +48,12 @@ Live activity rail · Token & cache ledger · Stage pipeline · Round checkpoint
 agy plugin install https://github.com/TsaiWinky/ajia-harness
 ```
 
-**Optional customization**: Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` for custom models, `repo_verify_commands`, `repo_prechecks`, or hooks. Override defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.
+**Customization**: Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` for custom models, `repo_verify_commands`, `repo_prechecks`, or hooks. Override defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.
 
 ---
-
-## Security & Compliance
-
-- **First-party CLI execution**: Runs official `codex` / `claude` binaries locally; no token harvesting, no OAuth/API spoofing, no external proxy.
-- **Strict localhost boundary**: Daemon binds loopback only (`127.0.0.1` / `::1`) with `approval.token` & `HttpOnly` session auth on all approval/rollback routes.
-- **Trusted host config**: Verification commands, prechecks, and hooks live only in host-owned `agents.json`—never injectable by prompts or MCP payloads.
 
 ## Development & License
 
 - **Tests**: `pytest -v` · `node web/tests/goals_inline.cjs`
 - **Build UI**: `cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
-- **License**: [MIT](LICENSE) · Bundled frontend notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **License**: [MIT](LICENSE) · Third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
