@@ -395,12 +395,6 @@ button, input, textarea, select {
   white-space: pre-wrap;
 }
 
-.alert.escalation-callout.is-manual {
-  border-color: color-mix(in srgb, var(--info-border) 48%, var(--border));
-  border-left-color: var(--info-border);
-  background: color-mix(in srgb, var(--info-bg) 24%, var(--surface));
-}
-
 .escalation-icon, .escalation-callout strong {
   color: var(--tone-text);
   font-weight: 700;
@@ -772,9 +766,12 @@ button, input, textarea, select {
   line-height: 1.45;
 }
 
+.alert.escalation-callout.is-manual,
 .task-escalation-reason.is-manual {
-  border-left-color: var(--info-border);
-  background: color-mix(in srgb, var(--info-bg) 24%, var(--surface));
+  --tone-text: color-mix(in srgb, var(--warn-text) 34%, var(--secondary-text));
+  border-color: color-mix(in srgb, var(--warn-border) 24%, var(--border));
+  border-left-color: color-mix(in srgb, var(--warn-border) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn-bg) 12%, var(--panel));
 }
 
 .task-escalation-icon, .task-escalation-reason strong {

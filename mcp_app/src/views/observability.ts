@@ -39,7 +39,7 @@ export function resolveApprovalReason(
   let text = "等待人工审阅变更并决定是否合并";
   if (approval?.checkpoint_round != null) {
     text = `已回退至第 ${approval.checkpoint_round} 轮检查点，等待人工审阅并决定是否合并`;
-  } else if (task.cli_spec?.auto_review === false || task.cli_spec?.review_policy?.enabled === false) {
+  } else if (task.cli_spec && (task.cli_spec.auto_review !== true || task.cli_spec.review_policy?.enabled === false)) {
     text = "未启用自动审查，需人工审阅变更并决定是否合并";
   }
   return { kind: "manual", label: "待定夺原因：", text };

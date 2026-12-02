@@ -120,7 +120,7 @@ function renderTaskCard(
   const reason = task.status === "waiting_for_approval" ? resolveApprovalReason(task, task.approval) : null;
   if (reason) {
     const manual = reason.kind === "manual";
-    const bar = card.appendChild(el("div", `task-escalation-reason ${manual ? "tone-info is-manual" : "tone-warn"}`));
+    const bar = card.appendChild(el("div", `task-escalation-reason ${manual ? "is-manual" : "tone-warn"}`));
     bar.title = `${reason.label}${reason.text}`;
     bar.appendChild(el("span", "task-escalation-icon", manual ? "ℹ" : "⚠")).setAttribute("aria-hidden", "true");
     const message = bar.appendChild(el("span", "task-escalation-text"));

@@ -1296,6 +1296,7 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
     const [callout] = byClass(spotlight, 'escalation-callout');
     assert.equal(callout.textContent, `⚠ 升级人工原因： ${reason}`);
     assert.equal(callout.getAttribute('role'), role);
+    assert.ok(callout.classList.contains('warn'));
     assert.equal(callout.classList.contains('is-manual'), false);
   }
 
@@ -1304,6 +1305,7 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   const [pendingCard, completedCard] = byClass(app.root, 'task-card');
   const [bar] = byClass(pendingCard, 'task-escalation-reason');
   assert.equal(pendingCard.children[2], bar);
+  assert.ok(bar.classList.contains('tone-warn'));
   assert.equal(bar.textContent, `⚠ 升级人工原因： ${reason}`);
   assert.equal(bar.title, `升级人工原因：${reason}`);
   assert.equal(byClass(pendingCard, 'task-excerpt')[0].textContent, task.final_message);
@@ -1313,17 +1315,20 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
 
 test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard summaries', async () => {
   const reason = '未启用自动审查，需人工审阅变更并决定是否合并';
+  const fallback = '等待人工审阅变更并决定是否合并';
   const approval = { approval_id: 'approval-manual', status: 'pending', is_pending: true };
   const task = {
     task_id: 'pending-manual', status: 'waiting_for_approval', approval, final_message: ` ${reason} `,
-    cli_spec: { auto_review: false, prompt: '执行摘要' },
   };
   const app = mcpHarness(bundle, task);
   await app.flush();
   for (const [record, text, excerpt] of [
-    [task, reason, task.cli_spec.prompt],
+    [task, fallback, task.final_message],
+    [{ ...task, cli_spec: { prompt: '执行摘要' } }, reason, '执行摘要'],
+    [{ ...task, cli_spec: { auto_review: true } }, fallback, task.final_message],
+    [{ ...task, cli_spec: { auto_review: true, review_policy: { enabled: false } } }, reason, undefined],
     [{ ...task, cli_spec: { auto_review: false, prompt: reason } }, reason, undefined],
-    [{ ...task, approval: { ...approval, checkpoint_round: 2 } },
+    [{ ...task, cli_spec: { auto_review: false }, approval: { ...approval, checkpoint_round: 2 } },
       '已回退至第 2 轮检查点，等待人工审阅并决定是否合并', task.final_message],
   ]) {
     app.result({ view: 'brief', task: record });
@@ -1331,6 +1336,7 @@ test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard 
     const [spotlight] = byClass(app.root, 'spotlight');
     const [callout] = byClass(spotlight, 'escalation-callout');
     assert.ok(callout.classList.contains('is-manual'));
+    assert.equal(callout.classList.contains('info'), false);
     assert.equal(callout.textContent, `ℹ 待定夺原因： ${text}`);
     assert.equal(callout.getAttribute('role'), undefined);
 
@@ -1339,6 +1345,7 @@ test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard 
     const [card] = byClass(app.root, 'task-card');
     const [bar] = byClass(card, 'task-escalation-reason');
     assert.ok(bar.classList.contains('is-manual'));
+    assert.equal(bar.classList.contains('tone-info'), false);
     assert.equal(bar.textContent, `ℹ 待定夺原因： ${text}`);
     assert.equal(byClass(card, 'task-excerpt')[0]?.textContent, excerpt);
   }

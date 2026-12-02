@@ -548,7 +548,7 @@ function formatReviewContext(taskId: string, review: AiReview): string {
 
 function renderApprovalReason(container: HTMLElement, reason: ApprovalReason, isPending = false): void {
   const manual = reason.kind === "manual";
-  const alert = container.appendChild(el("div", `alert escalation-callout ${manual ? "info is-manual" : "warn"}`));
+  const alert = container.appendChild(el("div", `alert escalation-callout ${manual ? "is-manual" : "warn"}`));
   if (isPending && !manual) alert.setAttribute("role", "alert");
   alert.appendChild(el("span", "escalation-icon", manual ? "ℹ" : "⚠")).setAttribute("aria-hidden", "true");
   const message = alert.appendChild(el("div"));
