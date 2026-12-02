@@ -15,9 +15,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import daemon
-from diff_parser import parse_unified_diff
-from task_engine import TaskEngine
+from ajia_harness import daemon
+from ajia_harness.diff_parser import parse_unified_diff
+from ajia_harness.task_engine import TaskEngine
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -765,7 +765,7 @@ def test_task_long_poll_invalid_timeout(api, wait_sec):
 @pytest.mark.parametrize("mode", ["a", "b"])
 def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
     import anyio
-    import server
+    from ajia_harness import server
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from urllib.parse import parse_qs, urlparse
@@ -888,7 +888,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
 
 
 def test_http_json_timeout_in_memory(monkeypatch):
-    import server
+    from ajia_harness import server
 
     response = Mock()
     response.status = 200

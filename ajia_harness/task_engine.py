@@ -15,8 +15,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
-from cli_spec import _task_review_policy, resolve_commit_subject
-from review_policy import (
+from .cli_spec import _task_review_policy, resolve_commit_subject
+from .review_policy import (
     blocking_precheck_scopes, check_build_contract, configured_verify_commands, load_review_policy,
     protected_review_paths, review_gate_scope,
 )

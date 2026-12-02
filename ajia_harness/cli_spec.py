@@ -10,8 +10,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
-from paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
-from review_policy import authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict
+from .paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
+from .review_policy import authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict
 
 DEFAULT_ROLES_FILE = resolve_roles_file()
 DEFAULT_WORKTREE_ROOT = get_runtime_dir() / "worktrees"

@@ -13,10 +13,10 @@ import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
-from cli_spec import resolve_commit_subject
-from paths import resolve_roles_file
-from diff_parser import parse_unified_diff
-from review_policy import _canonical_repo_keys, check_build_contract, terminate_process_group
+from .cli_spec import resolve_commit_subject
+from .paths import resolve_roles_file
+from .diff_parser import parse_unified_diff
+from .review_policy import _canonical_repo_keys, check_build_contract, terminate_process_group
 
 
 _INCLUDE_LIMITS = {"max_file_bytes": 20 * 1024**2, "max_total_bytes": 100 * 1024**2, "max_files": 5000}

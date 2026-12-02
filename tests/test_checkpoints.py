@@ -18,11 +18,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import daemon
-import server
-from cli_orchestrator import CliTaskDispatcher
-from task_engine import TaskEngine
-from worktree_manager import WorktreeManager
+from ajia_harness import daemon
+from ajia_harness import server
+from ajia_harness.cli_orchestrator import CliTaskDispatcher
+from ajia_harness.task_engine import TaskEngine
+from ajia_harness.worktree_manager import WorktreeManager
 
 
 NAMESPACE = "refs/ajia-checkpoints"

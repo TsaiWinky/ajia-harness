@@ -15,9 +15,9 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
-from task_engine import TaskEngine
-from review_policy import (DEFAULT_REVIEW_POLICY, build_reviewer_prompt, evaluate_review_policy,
+from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
+from ajia_harness.task_engine import TaskEngine
+from ajia_harness.review_policy import (DEFAULT_REVIEW_POLICY, build_reviewer_prompt, evaluate_review_policy,
                            load_review_policy, parse_reviewer_verdict, resolve_verify_commands,
                            run_host_verifications)
 
@@ -158,7 +158,7 @@ def test_dispatcher_stops_host_process_group(running_review_task, tmp_path, monk
     engine, dispatcher, tid, repo, wt = running_review_task
     pid_file, marker = tmp_path / "child.pid", tmp_path / "should-not-run"
     # Set policy through the same resolver used by production tasks.
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     monkeypatch.setattr(cli_orchestrator, "resolve_verify_commands", lambda *args: [
         shell_child_command(pid_file),
         [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"],
@@ -323,7 +323,7 @@ print(json.dumps({'type': 'result', 'result': 'new round completed'}), flush=Tru
 @pytest.mark.parametrize("action", ["shutdown", "cancel"])
 def test_stop_after_policy_check_prevents_merge(running_review_task, monkeypatch, action):
     engine, dispatcher, tid, repo, wt = running_review_task
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     evaluated, proceed = threading.Event(), threading.Event()
     original = cli_orchestrator.evaluate_review_policy
     def evaluate(*args, **kwargs):
@@ -417,7 +417,7 @@ def test_merge_and_finalize_are_serialized_with_stop(running_review_task, monkey
 
 def test_verification_added_protected_file_is_reviewed(running_review_task, monkeypatch):
     engine, dispatcher, tid, repo, wt = running_review_task
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     monkeypatch.setattr(cli_orchestrator, "resolve_verify_commands", lambda *args: [
         [sys.executable, "-c", "from pathlib import Path; Path('agents.json').write_text('{}')"]])
     before = WorktreeManager.inspect_changes(wt)
@@ -455,7 +455,7 @@ def test_review_snapshot_blocks_late_changes(running_review_task, monkeypatch, m
         return json.dumps(verdict())
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", reviewer)
     # Allow the long fixture so the snapshot gate, rather than the size gate, blocks it.
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     original = cli_orchestrator.load_review_policy
     monkeypatch.setattr(cli_orchestrator, "load_review_policy",
                         lambda **kwargs: original(**kwargs) | {"max_diff_lines": 2000})
@@ -912,7 +912,7 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
 
 
 def test_roles_and_start_memory_handler(tmp_path, monkeypatch):
-    import daemon
+    from ajia_harness import daemon
     roles = tmp_path / "roles.json"
     roles.write_text('{"roles": {"coder": {"sandbox": "workspace-write", "auto_review": true}}}')
     monkeypatch.setenv("CLI_ROLES_FILE", str(roles))
@@ -998,7 +998,7 @@ def test_renamed_protected_path_is_checked_outside_the_diff_preview(running_revi
 @pytest.mark.parametrize("mode", ["a", "b"])
 def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
     import anyio
-    import server
+    from ajia_harness import server
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from mcp import types
@@ -1055,7 +1055,7 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
 
 
 def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
-    import server
+    from ajia_harness import server
 
     all_names = {t.name for t in server.build_tools(cli_only=False)}
     cli_tools = server.build_tools(cli_only=True)
@@ -1111,7 +1111,7 @@ def test_p0_protected_paths_cannot_be_cleared_and_preempt_host_verify(running_re
     before = WorktreeManager.inspect_changes(wt)
     host_verify = Mock(side_effect=AssertionError("命中受保护路径时不得先执行宿主机验证"))
     reviewer = Mock(side_effect=AssertionError("命中受保护路径时不得启动 reviewer"))
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     monkeypatch.setattr(cli_orchestrator, "run_host_verifications", host_verify)
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", reviewer)
 
@@ -1172,7 +1172,7 @@ def test_p0_parallel_worktree_mutations_share_the_repo_lock(running_review_task,
 
 
 def test_p1_build_contract_validation_and_policy_enforcement(tmp_path):
-    from review_policy import check_build_contract
+    from ajia_harness.review_policy import check_build_contract
 
     ok_bad, err_bad = resolve_cli_spec("p", str(tmp_path), allowed_paths=[""])
     assert not ok_bad and "allowed_paths" in err_bad
@@ -1323,7 +1323,7 @@ def test_p1_verify_commands_must_be_authorized_by_trusted_config(running_review_
                                      verify_commands=["echo pwned"])
     bad_id = bad_task["task_id"]
     engine.mark_cli_running(bad_id, worktree_path=str(wt), worktree_branch="task/bad")
-    import cli_orchestrator
+    from ajia_harness import cli_orchestrator
     host_verify = Mock(side_effect=AssertionError("未授权宿主机命令不得执行"))
     monkeypatch.setattr(cli_orchestrator, "run_host_verifications", host_verify)
     dispatcher._run_reviewer_and_gate(bad_id, WorktreeManager.inspect_changes(wt), "merge")
@@ -1395,7 +1395,7 @@ def test_p1_human_approve_verifies_bound_snapshot_and_cancel_preserves_worktree(
 
 
 def test_inspect_cli_task_reads_bound_snapshot_and_blocks_traversal(running_review_task, tmp_path):
-    import daemon
+    from ajia_harness import daemon
 
     engine, dispatcher, _, repo, wt = running_review_task
     (wt / "result.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")

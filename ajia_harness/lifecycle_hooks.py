@@ -15,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from paths import resolve_roles_file
-from review_policy import _canonical_repo_keys, terminate_process_group
-from task_engine import TERMINAL_STATUSES, TaskEngine
+from .paths import resolve_roles_file
+from .review_policy import _canonical_repo_keys, terminate_process_group
+from .task_engine import TERMINAL_STATUSES, TaskEngine
 
 HOOK_EVENTS = ("on_worktree_create", "on_before_review", "on_waiting_approval", "on_after_merge")
 _NOTIFICATION_EVENTS = frozenset(HOOK_EVENTS[2:])

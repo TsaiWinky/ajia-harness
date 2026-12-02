@@ -10,10 +10,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from cli_orchestrator import CliTaskDispatcher
-from cli_spec import resolve_cli_spec
-from task_engine import TaskEngine
-from worktree_manager import WorktreeManager
+from ajia_harness.cli_orchestrator import CliTaskDispatcher
+from ajia_harness.cli_spec import resolve_cli_spec
+from ajia_harness.task_engine import TaskEngine
+from ajia_harness.worktree_manager import WorktreeManager
 
 
 SECRET = "API_KEY=bootstrap-test-value\n"

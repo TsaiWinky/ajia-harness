@@ -79,6 +79,8 @@ Ajia Harness 在设计演进中借鉴并落地了以下优秀开源项目的工�
 
 ## 开发与许可
 
+Python 后端代码位于 `ajia_harness/`。根目录的 `server.py`、`daemon.py` 和 `ctl.py` 分别用于启动 MCP 服务、启动后台进程和管理任务。
+
 - **测试**：`pytest -v` · `node web/tests/goals_inline.cjs`
 - **构建前端**：`cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
 - **开源许可**：[MIT](LICENSE) · 前端打包第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

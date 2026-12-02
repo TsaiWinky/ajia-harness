@@ -13,11 +13,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import cli_orchestrator
-import cli_spec
-from cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
-from lifecycle_hooks import HOOK_EVENTS, HookRunner
-from task_engine import TaskEngine
+from ajia_harness import cli_orchestrator
+from ajia_harness import cli_spec
+from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
+from ajia_harness.lifecycle_hooks import HOOK_EVENTS, HookRunner
+from ajia_harness.task_engine import TaskEngine
 
 
 def git(repo, *args):

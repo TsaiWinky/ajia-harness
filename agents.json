@@ -32,6 +32,7 @@
     "max_diff_lines": 600,
     "protected_paths": [
       "agents.json",
+      "ajia_harness/",
       "review_policy.py",
       "cli_orchestrator.py",
       "task_engine.py",

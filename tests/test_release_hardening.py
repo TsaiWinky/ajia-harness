@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import server
+from ajia_harness import server
 
 
 def _start_stub_server(handler_cls: type[BaseHTTPRequestHandler]):

@@ -22,7 +22,7 @@ SERVER_SCRIPT = str(BASE_DIR / "server.py")
 DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
-from task_engine import TaskEngine, TaskStatus  # noqa: E402
+from ajia_harness.task_engine import TaskEngine, TaskStatus  # noqa: E402
 
 
 def test_engine_readonly_and_timer_progression() -> None:

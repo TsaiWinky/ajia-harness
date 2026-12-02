@@ -16,11 +16,11 @@ from mcp import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import cli_orchestrator
-import daemon
-import server
-from cli_orchestrator import CliTaskDispatcher, WorktreeManager
-from task_engine import TaskEngine, TaskStatus
+from ajia_harness import cli_orchestrator
+from ajia_harness import daemon
+from ajia_harness import server
+from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
+from ajia_harness.task_engine import TaskEngine, TaskStatus
 from test_approval_api import in_memory_requests
 
 

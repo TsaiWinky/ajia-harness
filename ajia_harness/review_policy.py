@@ -11,7 +11,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from diff_parser import parse_unified_diff
+from .diff_parser import parse_unified_diff
 
 SENSITIVE_REVIEW_PATHS = (
     "agents.json", ".github/", "*.pem", "*.key", "*.token", ".env*", "runtime/", ".githooks/",
@@ -98,7 +98,7 @@ def _extract_trusted_layers(
     roles_file: str | Path | None = None,
     role: str | None = None,
 ) -> list[dict[str, Any]]:
-    from paths import resolve_roles_file
+    from .paths import resolve_roles_file
 
     path = resolve_roles_file(roles_file)
     try:
@@ -164,7 +164,7 @@ def authorize_verify_commands(
 
 def load_trusted_prechecks(repo_root: str, *, roles_file: Path | None = None) -> list[dict[str, Any]]:
     """Read top-level static diagnostics from the service's trusted role file."""
-    from paths import resolve_roles_file
+    from .paths import resolve_roles_file
 
     path = resolve_roles_file(roles_file)
     try:

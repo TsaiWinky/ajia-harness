@@ -80,6 +80,8 @@ Ajia Harness draws inspiration from and builds upon ideas pioneered by the codin
 
 ## Development & License
 
+The Python backend lives in `ajia_harness/`. At the repository root, `server.py` starts the MCP server, `daemon.py` starts the task daemon, and `ctl.py` manages the daemon and its tasks.
+
 - **Tests**: `pytest -v` · `node web/tests/goals_inline.cjs`
 - **Build UI**: `cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
 - **License**: [MIT](LICENSE) · Third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

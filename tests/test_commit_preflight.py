@@ -19,13 +19,13 @@ from mcp import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import cli_orchestrator
-import daemon
-import server
-from cli_orchestrator import CliTaskDispatcher
-from cli_spec import build_effective_prompt, resolve_commit_subject, validate_commit_subject
-from task_engine import TaskEngine
-from worktree_manager import WorktreeManager
+from ajia_harness import cli_orchestrator
+from ajia_harness import daemon
+from ajia_harness import server
+from ajia_harness.cli_orchestrator import CliTaskDispatcher
+from ajia_harness.cli_spec import build_effective_prompt, resolve_commit_subject, validate_commit_subject
+from ajia_harness.task_engine import TaskEngine
+from ajia_harness.worktree_manager import WorktreeManager
 
 
 def git(path, *args):
@@ -119,7 +119,7 @@ def test_no_executable_hooks_skips_worktree_and_events(harness, tmp_path, monkey
     with monkeypatch.context() as patch:
         temp_worktree = Mock(side_effect=AssertionError("fast path created a temporary directory"))
         started = Mock()
-        patch.setattr("worktree_manager.tempfile.TemporaryDirectory", temp_worktree)
+        patch.setattr("ajia_harness.worktree_manager.tempfile.TemporaryDirectory", temp_worktree)
         assert WorktreeManager.preflight_commit(task, {"changed_files": ["change.txt"]}, on_run=started) is None
         temp_worktree.assert_not_called()
         started.assert_not_called()

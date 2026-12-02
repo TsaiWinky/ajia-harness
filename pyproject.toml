@@ -24,17 +24,5 @@ Homepage = "https://github.com/TsaiWinky/ajia-harness"
 Repository = "https://github.com/TsaiWinky/ajia-harness"
 
 [tool.setuptools]
-py-modules = [
-    "cli_orchestrator",
-    "cli_spec",
-    "ctl",
-    "daemon",
-    "diff_parser",
-    "lifecycle_hooks",
-    "paths",
-    "review_policy",
-    "server",
-    "task_engine",
-    "wire_logger",
-    "worktree_manager",
-]
+packages = ["ajia_harness"]
+py-modules = ["ctl", "daemon", "server"]

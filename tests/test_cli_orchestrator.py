@@ -30,12 +30,12 @@ SERVER_SCRIPT = str(BASE_DIR / "server.py")
 DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
-from cli_orchestrator import (  # noqa: E402
+from ajia_harness.cli_orchestrator import (  # noqa: E402
     CliTaskDispatcher, WorktreeManager, build_effective_prompt, load_roles, resolve_cli_spec,
 )
-from cli_spec import build_cli_command  # noqa: E402
-from daemon import DaemonLogger, DaemonState, make_handler  # noqa: E402
-from task_engine import TaskEngine, TaskStatus  # noqa: E402
+from ajia_harness.cli_spec import build_cli_command  # noqa: E402
+from ajia_harness.daemon import DaemonLogger, DaemonState, make_handler  # noqa: E402
+from ajia_harness.task_engine import TaskEngine, TaskStatus  # noqa: E402
 
 
 @pytest.mark.parametrize("contents", [
@@ -579,7 +579,7 @@ def test_recover_orphaned_cli_tasks_on_restart(tmp_path: Path) -> None:
 
 
 def test_ctl_http_req_handles_connection_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    import ctl  # noqa: E402
+    from ajia_harness import ctl  # noqa: E402
 
     def _raise_reset(*_args: object, **_kwargs: object) -> object:
         raise ConnectionResetError(104, "Connection reset by peer")
@@ -631,7 +631,7 @@ def _daemon_request(
 def test_dashboard_renders_errors_and_retry_controls(
     daemon_state: DaemonState, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import daemon as daemon_mod
+    from ajia_harness import daemon as daemon_mod
 
     engine = daemon_state.engine
     failed = engine.start_cli_task(prompt="fail", repo_root=".")
@@ -965,7 +965,7 @@ def test_retry_form_escapes_validation_error(daemon_state: DaemonState) -> None:
 @pytest.mark.parametrize("code,expected", [(200, 0), (503, 1)])
 def test_ctl_prune_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
                            code: int, expected: int) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     monkeypatch.setattr(ctl, "RUNTIME_DIR", tmp_path)
     (tmp_path / "approval.token").write_text("prune-token\n", encoding="utf-8")
@@ -981,7 +981,7 @@ def test_ctl_prune_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
 
 
 def test_ctl_cleanup_preserves_state_when_shutdown_denied(tmp_path, monkeypatch):
-    import ctl
+    from ajia_harness import ctl
 
     pid_file = tmp_path / "daemon.pid"
     state_file = tmp_path / "state.json"
@@ -1004,7 +1004,7 @@ def test_ctl_cleanup_preserves_state_when_shutdown_denied(tmp_path, monkeypatch)
 
 
 def test_ctl_watch_completed(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     events = [
         {"seq": seq, "event_type": kind, "message": message}
@@ -1033,7 +1033,7 @@ def test_ctl_watch_completed(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
 
 
 def test_ctl_watch_waiting_for_approval(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     event = {"seq": 4, "event_type": "approval_required", "message": "Review diff"}
     request = Mock(side_effect=[
@@ -1063,7 +1063,7 @@ def test_ctl_watch_waiting_for_approval(monkeypatch: pytest.MonkeyPatch, capsys:
 def test_ctl_watch_failed_or_cancelled(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: str,
 ) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     event = {"seq": 3, "event_type": status, "message": "Task stopped"}
     request = Mock(return_value=(200, {"task": {"status": status, "events": [event]}}))
@@ -1084,7 +1084,7 @@ def test_ctl_watch_failed_or_cancelled(
 def test_ctl_watch_http_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: int,
 ) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     request = Mock(return_value=(code, {"error": "unavailable"}))
     sleep = Mock()
@@ -1100,7 +1100,7 @@ def test_ctl_watch_http_error(
 
 @pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
 def test_ctl_watch_invalid_interval(monkeypatch: pytest.MonkeyPatch, interval: str) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     request = Mock()
     monkeypatch.setattr(ctl, "http_req", request)
@@ -1238,7 +1238,7 @@ def test_cli_timeout_fails_when_auto_resume_unavailable(tmp_path, monkeypatch, c
 
 def test_mark_cli_running_extends_wall_clock_limit(tmp_path, monkeypatch):
     now = 1000.0
-    monkeypatch.setattr("task_engine.time.time", lambda: now)
+    monkeypatch.setattr("ajia_harness.task_engine.time.time", lambda: now)
     engine = TaskEngine("test")
     task = engine.start_cli_task("长时间排队", str(tmp_path), timeout_sec=90, max_runtime_sec=150)
     task_id = task["task_id"]
@@ -1312,7 +1312,7 @@ else:
         assert (Path(failed["worktree_path"]) / "part1.txt").exists()
 
         # Verify dashboard shows Resume in Worktree button for failed task with worktree
-        import daemon as daemon_mod
+        from ajia_harness import daemon as daemon_mod
 
         dlog = daemon_mod.DaemonLogger(tmp_path / "dlogs")
         dstate = daemon_mod.DaemonState(engine=eng, dispatcher=dispatcher, dlog=dlog, host="127.0.0.1", port=18923)
@@ -1348,7 +1348,7 @@ else:
 
 
 def test_daemon_resume_endpoint_and_ui_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import daemon as daemon_mod
+    from ajia_harness import daemon as daemon_mod
     from io import BytesIO
 
     wt = tmp_path / "wt"
@@ -1407,7 +1407,7 @@ def test_daemon_resume_endpoint_and_ui_button(tmp_path: Path, monkeypatch: pytes
 def test_ctl_dashboard_url_and_token_approve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import ctl
+    from ajia_harness import ctl
 
     url = "http://localhost:1234"
     argv = ["ctl.py", "--url", url]

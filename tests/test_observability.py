@@ -15,12 +15,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import cli_orchestrator
-import cli_spec
-import task_engine
-from cli_orchestrator import CliTaskDispatcher, WorktreeManager
-from cli_spec import extract_cli_activity, extract_cli_usage
-from task_engine import TaskEngine
+from ajia_harness import cli_orchestrator
+from ajia_harness import cli_spec
+from ajia_harness import task_engine
+from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
+from ajia_harness.cli_spec import extract_cli_activity, extract_cli_usage
+from ajia_harness.task_engine import TaskEngine
 
 
 @pytest.mark.parametrize(
