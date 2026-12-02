@@ -73,6 +73,8 @@ By default, `coder` runs automatic review and can merge eligible low-risk edits.
 
 Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` to customize models, per-repo verification commands, incremental prechecks, or lifecycle hooks. Override port/binary defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.
 
+Upgrades supply the built-in `researcher` or `reviewer` role when either is missing from an older configuration. Existing role presets keep their model, prompt and reasoning effort. Both built-in roles always run read-only. When upgrading from 0.3.2, let active tasks finish and restart the daemon and MCP server so both run the same version.
+
 ---
 
 ## References & Acknowledgements

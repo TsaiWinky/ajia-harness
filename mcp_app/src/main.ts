@@ -66,7 +66,7 @@ function buildWebBriefUrl(taskId: string, approvalId?: string | null): string {
 
 const standaloneWeb = isStandaloneWebRuntime();
 const root = document.getElementById("app-root")!;
-const app = standaloneWeb ? null : new App({ name: "Ajia Harness", version: "0.3.2" }, {});
+const app = standaloneWeb ? null : new App({ name: "Ajia Harness", version: "0.3.3" }, {});
 const rpc: HarnessRpc = app ? new McpAppRpc(app) : new HttpDaemonRpc();
 const host = new HostBridge(app);
 

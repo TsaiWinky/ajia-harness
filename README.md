@@ -72,6 +72,8 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 复制 [`agents.example.json`](agents.example.json) 到 `${PLUGIN_DATA}/agents.json` 即可配置自定义模型、仓库级验证命令、增量预检或生命周期钩子；端口与 CLI 路径可通过 `AJIA_HARNESS_PORT`、`CODEX_BIN`、`CLAUDE_BIN` 覆盖。
 
+旧配置若缺少 `researcher` 或 `reviewer`，升级会补上缺少的角色。已有角色保留自定义模型、提示词和推理强度，这两个内置角色始终只读。从 0.3.2 升级后，请在当前任务结束后重启 daemon 和 MCP 服务，使两者使用相同版本。
+
 ---
 
 ## 参考与致谢

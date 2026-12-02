@@ -62,6 +62,50 @@ def test_model_status_reports_current_checks_without_replaying_output():
     assert len(summarize_tool_result("wait_cli_task", {"task": coder_task})["task"]["final_message"]) == 1401
 
 
+@pytest.mark.parametrize("length", [4344, 4800, 6000])
+def test_standalone_reviewer_report_budget(length):
+    report = "评" * length
+    task = {"status": "completed", "cli_spec": {"role": "reviewer"}, "final_message": report}
+    message = summarize_tool_result("wait_cli_task", {"task": task})["task"]["final_message"]
+    assert message == (report if length <= 4800 else report[:4800] + "…")
+
+
+def test_rework_summary_exposes_current_verification_and_clears_previous_verdict(tmp_path):
+    engine = TaskEngine(mode="test")
+    tid = engine.start_cli_task("edit", str(tmp_path), sandbox="workspace-write")["task_id"]
+    assert engine.mark_cli_running(tid)[0]
+    verification = {"all_passed": False, "total": 1, "failed_count": 1, "results": []}
+    engine.record_cli_round_progress(tid, ["a.py"], "1 file", host_verification=verification)
+    ok, waiting = engine.wait_for_task(tid, timeout_sec=0)
+    assert ok and waiting["timed_out"] is True
+    brief = summarize_tool_result("wait_cli_task", waiting)["task"]
+    assert brief["host_verification"] == {"all_passed": False, "total": 1, "failed_count": 1}
+    review = {"decision": "auto_rework", "tests_passed": False, "host_verification": verification}
+    assert engine.auto_rework_cli_task(tid, "revert change", ai_review=review)[0]
+    assert engine.mark_cli_running(tid)[0]
+    ok, task = engine.complete_cli_task(tid, final_message="Reverted. No changes.")
+    assert ok and task["ai_review"] is None
+    # Earlier daemon snapshots can still contain a stale task-level verdict.
+    task["ai_review"] = review
+    for name in ("wait_cli_task", "get_cli_task"):
+        brief = summarize_tool_result(name, {"task": task})["task"]
+        assert brief["status"] == "completed" and brief["final_message"] == "Reverted. No changes."
+        assert "ai_review" not in brief and "host_verification" not in brief
+
+
+def test_reissued_approval_only_shows_verdict_for_its_snapshot(tmp_path):
+    engine = TaskEngine(mode="test")
+    tid = engine.start_cli_task("edit", str(tmp_path), sandbox="workspace-write")["task_id"]
+    assert engine.mark_cli_running(tid)[0]
+    args = (tid, "review", ["a.py"], "stat", "diff")
+    assert engine.set_cli_waiting_approval(*args, snapshot=("base", "first"),
+        host_verification={"all_passed": True}, ai_review={"decision": "auto_approved"})[0]
+    ok, task = engine.set_cli_waiting_approval(*args, snapshot=("base", "second"), ai_review={"decision": "escalated"})
+    assert ok
+    brief = summarize_tool_result("wait_cli_task", {"task": task})["task"]
+    assert brief["ai_review"] == {"decision": "escalated"} and "host_verification" not in brief
+
+
 def test_engine_readonly_and_timer_progression() -> None:
     eng = TaskEngine(mode="test")
     t = eng.start_task(label="timer-job", duration_sec=4, total_steps=4)

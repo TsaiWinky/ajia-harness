@@ -40,7 +40,7 @@ from ajia_harness.task_engine import TaskEngine, TaskStatus  # noqa: E402
 
 @pytest.mark.parametrize("contents", [
     "[]", "null", "true", "42", '"text"', "{invalid",
-    "{}", '{"roles": []}', '{"roles": null}',
+    '{"roles": []}', '{"roles": null}',
 ])
 def test_load_roles_malformed_file(tmp_path: Path, contents: str) -> None:
     roles_file = tmp_path / "agents.json"
@@ -103,6 +103,30 @@ def test_resolve_cli_spec_missing_roles_uses_defaults(tmp_path: Path) -> None:
     assert spec["timeout_sec"] == 120
     assert spec["agent"] == "codex"
     assert spec["sandbox"] == "read-only"
+
+
+def test_upgrade_persistent_roles_keeps_customizations_and_read_only_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CLI_ROLES_FILE", raising=False)
+    path = tmp_path / "agents.json"
+    custom = {"reviewer": {"model": "local-model", "prompt_prefix": "Inspect the change."},
+              "local-coder": {"agent": "codex", "sandbox": "workspace-write"}}
+    saved = json.dumps({"roles": custom, "repo_prechecks": {}})
+    path.write_text(saved)
+    roles = load_roles()
+    assert set(roles) == {"researcher", "reviewer", "local-coder"}
+    assert roles["local-coder"] == custom["local-coder"]
+    assert roles["reviewer"]["model"] == "local-model" and roles["reviewer"]["prompt_prefix"] == "Inspect the change."
+    assert "effort" not in roles["reviewer"]
+    for name in ("researcher", "reviewer"):
+        assert roles[name]["allow_sandbox_override"] is False
+        ok, spec = resolve_cli_spec("inspect", str(tmp_path), role=name)
+        assert ok and spec["sandbox"] == "read-only"
+        ok, error = resolve_cli_spec("inspect", str(tmp_path), role=name, sandbox="workspace-write")
+        assert not ok and "read-only" in error
+    assert path.read_text() == saved
+    path.write_text("{}")
+    assert set(load_roles()) == {"researcher", "reviewer"}
 
 
 def test_claude_read_only_is_rejected_before_dispatch(tmp_path: Path) -> None:

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
+from . import __version__ as APP_VERSION
 from .cli_spec import resolve_commit_subject, validate_commit_subject
 from .review_policy import load_review_policy
 from .cli_orchestrator import (
@@ -30,7 +31,6 @@ from .task_engine import ROLLBACK_VERSION_CONFLICT, TaskEngine
 from .diff_parser import parse_unified_diff
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 
-APP_VERSION = "0.3.2"
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
 LOG_DIR = get_log_dir()

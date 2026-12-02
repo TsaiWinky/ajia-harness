@@ -26,8 +26,9 @@ from mcp.server.models import InitializationOptions
 from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 
+from . import __version__ as APP_VERSION
 from .diff_parser import parse_unified_diff
-from .model_view import summarize_tool_result
+from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import resolve_commit_subject, validate_commit_subject
 from .review_policy import load_review_policy
@@ -37,7 +38,6 @@ from .cli_orchestrator import (
 from .task_engine import TaskEngine
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
-APP_VERSION = "0.3.2"
 LOG_DIR = get_log_dir()
 
 
@@ -229,6 +229,15 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
             ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
             if not ok and conflict:
                 return 503, {"error": conflict}
+    if method == "POST" and url.endswith("/cli-tasks"):
+        # Operator-managed daemons also need the current sandbox semantics. Check before submitting work.
+        code, health = _http_json("GET", url.removesuffix("/cli-tasks") + "/health",
+                                  timeout=min(timeout, 5.0), _allow_auto_start=_allow_auto_start)
+        if code != 200:
+            return 503, {"error": health.get("error") or "Daemon health check failed before task submission"}
+        if not health.get("ok") or health.get("version") != APP_VERSION:
+            return 503, {"error": f"Daemon version mismatch: running {health.get('version')!r}, "
+                                  f"expected {APP_VERSION!r}. Restart the daemon before submitting tasks."}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = {"Content-Type": "application/json"} if data is not None else {}
     if headers:
@@ -237,11 +246,18 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw else {}
+            body = json.loads(raw) if raw else {}
+            if not isinstance(body, dict):
+                return 502, {"error": "Invalid daemon response: expected a JSON object"}
+            return resp.status, body
+    except (UnicodeError, json.JSONDecodeError):
+        return 502, {"error": "Invalid daemon response: expected a JSON object"}
     except urllib.error.HTTPError as err:
         raw = err.read().decode("utf-8")
         try:
             parsed = json.loads(raw) if raw else {"error": str(err)}
+            if not isinstance(parsed, dict):
+                parsed = {"error": str(err)}
         except Exception:
             parsed = {"error": raw or str(err)}
         return err.code, parsed
@@ -365,7 +381,9 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             description=(
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
-                "get_cli_task with scheduled wakeups. Returns status, decision and recent state changes."
+                "get_cli_task with scheduled wakeups. In Antigravity use 120–150 seconds per call "
+                "and continue with after_seq=last_event_seq for longer jobs. "
+                "Returns status, decision and recent state changes."
             ),
             inputSchema={
                 "type": "object",
@@ -729,9 +747,24 @@ async def run_server(
             return _text_result({"error": "detail must be summary or full"}, is_error=True)
 
         def model_result(body: dict, is_error: bool = False) -> types.CallToolResult:
-            if is_error or detail == "full":
-                return _text_result(body, is_error=is_error)
-            return _text_result(summarize_tool_result(name, body), compact=True)
+            if is_error:
+                return _text_result(body, is_error=True)
+            try:
+                validate_tool_payload(name, body)
+                if name in {"get_cli_task", "wait_cli_task"}:
+                    task = body["task"]
+                    approval = task.get("approval") or {}
+                    if approval.get("status") == "pending":
+                        tid = task["task_id"]
+                        if engine is None:
+                            query = urlencode({"task_id": tid, "approval_id": approval["approval_id"]})
+                            body["approval_url"] = f"{daemon_url}/approve?{query}"
+                        elif name == "wait_cli_task":
+                            body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
+                result = body if detail == "full" else summarize_tool_result(name, body)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                return _text_result({"error": f"Invalid response for {name}: {exc}"}, is_error=True)
+            return _text_result(result, compact=detail != "full")
 
         req_id = ctx.request_id
         progress_token = None
@@ -769,13 +802,6 @@ async def run_server(
                     _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?{query}",
                     timeout=max(15.0, wait_sec + 15.0),
                 ))
-            approval = (body.get("task", {}).get("approval") or {})
-            if code == 200 and approval.get("status") == "pending":
-                if engine is None:
-                    aid = approval["approval_id"]
-                    body["approval_url"] = f"{daemon_url}/approve?task_id={tid}&approval_id={aid}"
-                else:
-                    body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
             return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
 
@@ -1278,9 +1304,6 @@ async def run_server(
             code, body = await anyio.to_thread.run_sync(
                 _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?after_seq={after_seq}"
             )
-            if code == 200 and body.get("task", {}).get("approval", {}) and body["task"]["approval"].get("status") == "pending":
-                aid = body["task"]["approval"]["approval_id"]
-                body["approval_url"] = f"{daemon_url}/approve?task_id={tid}&approval_id={aid}"
             return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "inspect_cli_task":
@@ -1354,7 +1377,7 @@ async def run_server(
 
     server = Server(
         name=f"ajia-harness-{mode}",
-        version="0.1.0",
+        version=APP_VERSION,
         lifespan=lifespan,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,

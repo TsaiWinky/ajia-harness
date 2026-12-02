@@ -1018,7 +1018,9 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(server.signal, "signal", Mock())
     def http(method, url, body=None):
         calls.append((method, url, body))
-        return (200, {"roles": {}, "review_policy": policy}) if method == "GET" else (201, {"task": {"cli_spec": body}})
+        if method == "GET":
+            return 200, {"roles": {}, "review_policy": policy}
+        return 201, {"task": {"task_id": "t", "status": "queued", "cli_spec": body}}
     monkeypatch.setattr(server, "_http_json", http)
     async def run_sync(function, *args):
         return function(*args)

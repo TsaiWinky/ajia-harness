@@ -24,7 +24,7 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
 3. **Batch `.git/` write commands**:
    - When making a baseline commit in the active workspace, combine `git add ... && git commit ...` into a single shell command to avoid redundant sandbox prompts.
 4. **Use `wait_cli_task` or spaced checks — NEVER 1-second polling loops**:
-   - After dispatching with `start_cli_task`, call `wait_cli_task(task_id=..., timeout_sec=120)` or use up to 300 seconds for a long job. On timeout, pass the returned `task.last_event_seq` as `after_seq` on the next wait.
+   - After dispatching with `start_cli_task`, call `wait_cli_task(task_id=..., timeout_sec=120)`. In Antigravity, use 120–150 seconds per call to leave room before the host's three-minute RPC deadline. For longer jobs, repeat the wait and pass the last returned `task.last_event_seq` as `after_seq`.
    - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Use `get_cli_task(task_id=..., detail="full")` for full logs or unabridged conclusions, and `inspect_cli_task` for a specific diff. Each of the seven tools supports `detail="full"` for its original response.
 
 ## Plan / Build Contract Workflow

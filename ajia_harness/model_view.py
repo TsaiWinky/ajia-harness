@@ -50,6 +50,7 @@ def _outcome(task: dict, approval: dict) -> dict:
     current = rounds[-1] if rounds else {}
     if current.get("round") != task.get("rework_count", 0) + 1:
         current = {}
+    approval_round = current.get("outcome") == "waiting_for_approval"
     if current.get("snapshot") and approval.get("snapshot") and current["snapshot"] != approval["snapshot"]:
         current = {}
 
@@ -57,14 +58,15 @@ def _outcome(task: dict, approval: dict) -> dict:
     review = {}
     status = task.get("status")
     role = (task.get("cli_spec") or {}).get("role")
-    message_limit = 2800 if role == "researcher" else 1400
-    if status in {"completed", "waiting_for_approval"}:
-        review = task.get("ai_review") or {}
-        result.update(_fields(task, "final_message", limit=message_limit))
-    elif status in {"failed", "cancelled"}:
-        # A failed retry can retain the previous round's task-level message and review.
+    message_limit = {"researcher": 2800, "reviewer": 4800}.get(role, 1400)
+    if status in {"completed", "waiting_for_approval", "failed", "cancelled"}:
+        # Legacy records without rounds store the outcome on the task itself.
+        # An empty review on a recorded round means that round had no review.
         review = current.get("ai_review") if rounds else task.get("ai_review")
         message = current.get("coder_summary") if rounds else task.get("final_message")
+        if approval_round and approval.get("status") in {"pending", "approved"}:
+            # Reissuing an approval refreshes its live verdict without rewriting the historical round.
+            review = task.get("ai_review")
         result.update(_fields({"final_message": message}, "final_message", limit=message_limit))
     review = review or {}
     decision = _fields(review, "decision", "verdict", "risk_level", "tests_passed", "summary",
@@ -122,3 +124,25 @@ def summarize_tool_result(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     else:
         view = _task_status(task)
     return {**payload, "task": view}
+
+
+def validate_tool_payload(name: str, payload: dict) -> None:
+    if name == "list_cli_roles":
+        if not isinstance(payload.get("roles"), dict) or not isinstance(payload.get("review_policy"), dict):
+            raise ValueError("expected roles and review_policy objects")
+        return
+    if name == "list_cli_tasks":
+        tasks = payload.get("tasks")
+        if not isinstance(tasks, list):
+            raise ValueError("expected a tasks array")
+    else:
+        tasks = [payload.get("task")]
+    for task in tasks:
+        if not isinstance(task, dict) or not isinstance(task.get("task_id"), str) or not isinstance(task.get("status"), str):
+            raise ValueError("expected a task object with task_id and status")
+        approval = task.get("approval")
+        if approval is not None and (not isinstance(approval, dict) or
+                                     (approval.get("status") == "pending" and not approval.get("approval_id"))):
+            raise ValueError("invalid task approval")
+    if name == "wait_cli_task" and not isinstance(payload.get("timed_out"), bool):
+        raise ValueError("expected a boolean timed_out flag")

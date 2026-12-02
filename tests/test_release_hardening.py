@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -10,6 +11,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import anyio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -121,3 +125,62 @@ def test_default_daemon_url_honors_ajia_harness_port(monkeypatch):
     monkeypatch.delenv("MOCK_DAEMON_URL", raising=False)
     monkeypatch.setenv("AJIA_HARNESS_PORT", "19999")
     assert server._default_daemon_url() == "http://127.0.0.1:19999"
+
+
+def test_upgraded_adapter_blocks_old_daemon_and_reports_invalid_success_payloads(tmp_path, monkeypatch):
+    version = "0.3.2"
+    response_body = {}
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = ({"ok": True, "version": version, "data_dir": str(tmp_path)}
+                    if self.path == "/health" else response_body)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_POST(self):
+            posts.append(self.path)
+            self.do_GET()
+
+    httpd, url = _start_stub_server(Handler)
+    try:
+        monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(server, "_DAEMON_CONFLICT_ERROR", None)
+        ok, message = server._ensure_local_daemon(url, tmp_path / "logs")
+        assert not ok and "version mismatch" in message
+
+        async def check():
+            nonlocal version, response_body
+            # Manually managed daemons do not use the auto-start health check.
+            params = StdioServerParameters(command=sys.executable,
+                args=[str(server.BASE_DIR / "server.py"), "--mode", "b", "--daemon-url", url, "--log-dir", str(tmp_path)],
+                env={**os.environ, "AJIA_HARNESS_AUTO_START_DAEMON": "0"})
+            async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
+                await session.initialize()
+                blocked = await session.call_tool("start_cli_task", {"role": "researcher", "prompt": "locate"})
+                assert blocked.is_error and "Restart the daemon" in blocked.content[0].text
+                assert not posts
+                version = server.APP_VERSION
+                cases = [
+                    ("start_cli_task", {"prompt": "locate"}, {}),
+                    ("wait_cli_task", {"task_id": "t"}, {"task": None}),
+                    ("get_cli_task", {"task_id": "t"}, {"task": {"task_id": "t", "status": "running", "approval": []}}),
+                    ("list_cli_tasks", {}, {"tasks": [{}]}),
+                    ("list_cli_roles", {}, {"roles": []}),
+                    ("rework_cli_task", {"task_id": "t", "feedback": "adjust"}, {}),
+                    ("resume_cli_task", {"task_id": "t"}, []),
+                ]
+                for name, arguments, response_body in cases:
+                    for detail in ("summary", "full"):
+                        res = await session.call_tool(name, {**arguments, "detail": detail})
+                        assert res.is_error and "Invalid" in json.loads(res.content[0].text)["error"]
+
+        anyio.run(check)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

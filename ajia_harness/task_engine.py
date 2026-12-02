@@ -217,6 +217,8 @@ class TaskRecord:
             result["active_round_usage"] = copy.deepcopy(self.active_cli_round["usage"])
         if self.active_cli_round and self.active_cli_round.get("prechecks") is not None:
             result["active_round_prechecks"] = copy.deepcopy(self.active_cli_round["prechecks"])
+        if self.active_cli_round and self.active_cli_round.get("host_verification") is not None:
+            result["active_round_host_verification"] = copy.deepcopy(self.active_cli_round["host_verification"])
         if self.active_cli_round and self.active_cli_round.get("commit_preflight") is not None:
             result["active_round_commit_preflight"] = copy.deepcopy(self.active_cli_round["commit_preflight"])
         if self.active_cli_round and self.active_cli_round.get("stage_finished_at"):
@@ -1232,8 +1234,7 @@ class TaskEngine:
             rec.worktree_path = None
             if final_message:
                 rec.final_message = final_message
-            if ai_review is not None:
-                rec.ai_review = ai_review
+            rec.ai_review = ai_review
             self._finish_cli_round(
                 rec, "completed", final_message=final_message, changed_files=changed_files,
                 diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,

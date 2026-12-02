@@ -36,19 +36,28 @@ def resolve_commit_subject(
     return validate_commit_subject(f"cli-task({task_id})") if task_id else None
 
 
-def load_roles(roles_file: Path | None = None) -> dict[str, dict[str, Any]]:
-    """加载角色预设；文件缺失、读取或解析失败、roles 非字典时返回空字典。"""
-    path = resolve_roles_file(roles_file)
-    if not path.exists():
-        return {}
+def _read_role_presets(path: Path) -> dict | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
+        return None
+    roles = raw.get("roles", {}) if isinstance(raw, dict) else None
+    return roles if isinstance(roles, dict) else None
+
+
+def load_roles(roles_file: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Keep trusted role customizations while upgrading the two built-in read-only roles."""
+    path = resolve_roles_file(roles_file)
+    roles = _read_role_presets(path)
+    if roles is None:
         return {}
-    if not isinstance(raw, dict):
-        return {}
-    roles = raw.get("roles", {})
-    return roles if isinstance(roles, dict) else {}
+    bundled = BASE_DIR / "agents.json"
+    defaults = roles if path.resolve() == bundled else _read_role_presets(bundled) or {}
+    for name in ("reviewer", "researcher"):
+        preset = roles.get(name, defaults.get(name))
+        if isinstance(preset, dict):
+            roles[name] = {**preset, "sandbox": "read-only", "allow_sandbox_override": False}
+    return roles
 
 
 def resolve_cli_spec(
