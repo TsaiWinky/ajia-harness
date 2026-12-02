@@ -1,8 +1,17 @@
 {
   "roles": {
+    "researcher": {
+      "agent": "codex",
+      "sandbox": "read-only",
+      "allow_sandbox_override": false,
+      "effort": "high",
+      "timeout_sec": 600,
+      "prompt_prefix": "Investigate the requested question using read-only inspection. Return a brief in the user's language, aiming for 500-1000 characters. State the finding or likely cause, cite relevant file:line evidence, propose allowed_paths and acceptance checks for a coder, and flag any uncertainty. Distinguish verified facts from hypotheses. Stop after reporting your findings."
+    },
     "reviewer": {
       "agent": "codex",
       "sandbox": "read-only",
+      "allow_sandbox_override": false,
       "effort": "xhigh",
       "timeout_sec": 600,
       "prompt_prefix": "Perform a strict read-only engineering review without modifying files. Verify requirements, edge cases, concurrency, security, regressions, and test integrity."

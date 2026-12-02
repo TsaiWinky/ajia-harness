@@ -467,16 +467,19 @@ function renderPipeline(
   if (policyOnly) {
     step("策略拦截", "warn", "已升级人工");
   } else if (readOnly || reviewReported || reviewerStarted || task.cli_spec?.auto_review === true) {
+    const research = readOnly && task.cli_spec?.role === "researcher";
+    const stage = research ? "只读调研" : "Reviewer";
     if (reviewReported || (readOnly && completed)) {
       const verdict = review?.verdict;
-      step("Reviewer", verdict && verdict !== "approve" ? "warn" : "done",
+      step(stage, verdict && verdict !== "approve" ? "warn" : "done",
         (verdict && VERDICT_LABELS[verdict]) || "已结束", reviewerAt);
     } else if (running && (reviewerStarted || readOnly)) {
-      step("Reviewer", "current", "审查中");
+      step(stage, "current", research ? "调研中" : "审查中");
     } else if (stopped && (reviewerStarted || readOnly)) {
-      step("Reviewer", "stopped", "已中断", reviewerAt);
+      step(stage, "stopped", "已中断", reviewerAt);
     } else {
-      step("Reviewer", "idle", queued || running ? "待审查" : "未审查");
+      const action = research ? "调研" : "审查";
+      step(stage, "idle", (queued || running ? "待" : "未") + action);
     }
   }
 

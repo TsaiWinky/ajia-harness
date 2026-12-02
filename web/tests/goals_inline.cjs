@@ -1015,7 +1015,7 @@ test('Brief check disclosure choices persist through polling and reset for anoth
   assert.deepEqual(open(), [false, true]);
 });
 
-test('MCP goal strips current and historical Reviewer prefixes', async () => {
+test('MCP goal shows the user request for researcher and reviewer tasks', async () => {
   const legacyReviewerPrefix = '请以对抗式挑刺视角进行全面的纯只读审查，不得修改文件。'
     + '切勿轻信 coder 的自述总结，须以原始需求、工作区 diff 与客观验证证据为准。'
     + '接近时限前及时收束审查，预留时间在超时前输出结构化的最终审阅结论。';
@@ -1023,13 +1023,16 @@ test('MCP goal strips current and historical Reviewer prefixes', async () => {
   const task = { task_id: 'review-task', kind: 'cli_exec', status: 'completed' };
   const app = mcpHarness(bundle, task);
   await app.flush();
-  for (const prefix of [roles.reviewer.prompt_prefix, legacyReviewerPrefix]) {
-    const cli_spec = { role: 'reviewer', sandbox: 'read-only', prompt: [prefix, ...paragraphs].join('\r\n\r\n') };
+  for (const [role, prefix] of [
+    ['reviewer', roles.reviewer.prompt_prefix], ['reviewer', legacyReviewerPrefix], ['researcher', roles.researcher.prompt_prefix],
+  ]) {
+    const cli_spec = { role, sandbox: 'read-only', prompt: [prefix, ...paragraphs].join('\r\n\r\n') };
     app.result({ view: 'brief', task: { ...task, cli_spec } });
     await app.flush();
     const goal = byClass(app.root, 'card').find(card => card.firstChild?.textContent === '任务目标');
     assert.ok(goal);
     assert.deepEqual(goal.children[1].children.map(node => node.textContent), paragraphs);
+    if (role === 'researcher') assert.equal(pipelineSteps(app.root)['只读调研'].detail, '已结束');
   }
 });
 

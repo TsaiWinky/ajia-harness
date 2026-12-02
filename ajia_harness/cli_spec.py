@@ -81,7 +81,10 @@ def resolve_cli_spec(
     if resolved_agent not in {"codex", "claude"}:
         return False, f"Unsupported agent: {resolved_agent}"
 
-    resolved_sandbox = str(sandbox or preset.get("sandbox") or "read-only")
+    preset_sandbox = preset.get("sandbox") or "read-only"
+    resolved_sandbox = str(sandbox or preset_sandbox)
+    if preset.get("allow_sandbox_override") is False and resolved_sandbox != preset_sandbox:
+        return False, f"Role {role!r} requires sandbox={preset_sandbox!r}"
     if resolved_sandbox not in {"read-only", "workspace-write"}:
         return False, f"Unsupported sandbox: {resolved_sandbox}"
     if resolved_agent == "claude" and resolved_sandbox == "read-only":

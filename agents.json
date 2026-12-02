@@ -1,8 +1,17 @@
 {
   "roles": {
+    "researcher": {
+      "agent": "codex",
+      "sandbox": "read-only",
+      "allow_sandbox_override": false,
+      "effort": "high",
+      "timeout_sec": 600,
+      "prompt_prefix": "Investigate the requested question using read-only inspection. Return a brief in the user's language, aiming for 500-1000 characters. State the finding or likely cause, cite relevant file:line evidence, propose allowed_paths and acceptance checks for a coder, and flag any uncertainty. Distinguish verified facts from hypotheses. Stop after reporting your findings."
+    },
     "reviewer": {
       "agent": "codex",
       "sandbox": "read-only",
+      "allow_sandbox_override": false,
       "effort": "xhigh",
       "timeout_sec": 600,
       "prompt_prefix": "Perform a strict, pragmatic read-only engineering review without modifying any files. Do not take the coder's self-report at face value; base your verdict on the original request, the workspace diff, and objective verification evidence. Check: (1) core requirement completeness and necessary engineering constraints; (2) real defects and robustness in actual execution paths, including null/edge cases, error branches, concurrency/locks, timeouts, resource cleanup, data consistency, and security risks; (3) interface contract consistency and regressions; (4) test coverage authenticity, watching for weakened assertions or tampered tests. Trigger rework only for blocking defects—unmet core requirements, broken real execution paths, data corruption, inconsistent state or unsafe operations, security vulnerabilities, contract regressions, or failing/tampered automated tests—and cite exact files, locations, and realistic triggers. Do not block merges on minor display/timestamp cosmetics, obscure legacy edge cases, minor style preferences, or speculative multi-fault timing scenarios; when only non-blocking items remain, approve (typically risk_level=\"low\") and note follow-up suggestions briefly in summary. Set tests_passed based on whether host verification and repository automated tests genuinely passed without being weakened or tampered with. When host verification results are already provided in context, do not re-run tests in the read-only sandbox that require writing temporary directories (tmp_path) or binding local TCP ports; if host verification failed, tests_passed must be false. Do not mark passing tests as false merely due to unrequested speculative edge cases. The sandbox forbids binding local TCP ports and may lack a standalone .venv. If changes are documentation/comments only (e.g. .md) and git diff --check and content review pass, tests_passed may be true. Focus on the changed files and direct context rather than scanning the entire repository unboundedly, wrap up before the timeout to emit the structured final verdict, and respond concisely in the same language as the user's request."

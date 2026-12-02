@@ -61,6 +61,9 @@ const PHASE_LABELS: Record<LiveActivity["phase"], string> = {
 
 export function taskPhaseLabel(task: TaskRecord): string {
   const phase = task.live_activity?.phase;
+  if (task.cli_spec?.role === "researcher" && (phase === "coding" || phase === "reviewing")) {
+    return "只读调研中";
+  }
   return phase && !(phase === "coding" && task.kind === "mock")
     ? PHASE_LABELS[phase] || taskStatusLabel(task.status)
     : taskStatusLabel(task.status);

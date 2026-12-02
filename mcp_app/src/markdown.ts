@@ -186,6 +186,7 @@ export function cleanPrompt(prompt: string | null | undefined): string {
   let text = String(prompt || "").trim().replace(/\r\n/g, "\n");
   // The prompt has at most one role prefix. Its body can start like another template.
   for (const prefix of [
+    /^Investigate the requested question using read-only inspection\.[^\n]*?Stop after reporting your findings\.(?:[ \t]*\n(?:[ \t]*\n)*|$)/,
     /^Implement the request cleanly in the isolated git worktree\.[^\n]*?same language as the user's request\.\s*/,
     /^Perform a strict, pragmatic read-only engineering review without modifying any files\.[^\n]*?same language as the user's request\.(?:[ \t]*\n(?:[ \t]*\n)*|$)/,
     /^请在隔离工作区中清晰地实现需求。注意：不要在 worktree 内自建 \.venv[^\n]*?最终使用简明中文汇报改动、测试结果与注意事项。\s*/,

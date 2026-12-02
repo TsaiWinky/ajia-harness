@@ -3,7 +3,7 @@
 Decide whether to handle a request directly or delegate it via the `ajia-harness` skill. Production MCP tools are `start_cli_task`, `wait_cli_task`, `inspect_cli_task`, `get_cli_task`, `list_cli_tasks`, `rework_cli_task`, `resume_cli_task`, `list_cli_roles`, and `open_harness_ui`.
 
 ## Handle Directly (Do NOT Dispatch)
-- Conceptual questions, quick explanations, or reading 1-3 files.
+- Conceptual questions, quick explanations, or a targeted lookup in 1-3 known files.
 - Small, localized edits (a few lines in a single file) or fast checks (< ~30s) where immediate inline output is preferred.
 - Tightly coupled interactive back-and-forth debugging where waiting for a background worktree cycle would slow the user down.
 - Write tasks targeting directories that are not Git repositories with commits (unless using `read-only` review), or live self-edits to the active `ajia-harness` daemon/server while it is serving the current call unless explicitly requested.
@@ -14,6 +14,7 @@ Automatically load the `ajia-harness` skill and dispatch via `ajia-harness` MCP 
 2. **Coordinator-reviewed phased delivery**: When planning with the user and delegating execution to a coding CLI (`auto_review=False`), wait with `wait_cli_task`, review the worktree diff, call `rework_cli_task` if acceptance checks need fixes, and present the final `approval_url` to the user when ready to merge.
 3. **Parallel workstreams**: Requests that split cleanly into 2 or more independent subtasks that can run concurrently in separate worktrees.
 4. **Standalone code review or audit**: Requests to review a repo, module, or recent changes for bugs, security risks, or edge cases (`role="reviewer"`, `sandbox="read-only"`).
+5. **Investigation or planning**: When the cause or edit scope is unclear and requires tracing code across the repository, dispatch `role="researcher"` with the question, symptoms and known constraints. Wait for its short report. For a planning-only request, return the findings. When implementation is requested, use the cited evidence to set the coder's goal, acceptance checks and path boundaries. If those are already clear, dispatch the coder directly.
 
 ## Mandatory Execution Rules
 - **MCP only**: Operate strictly through `ajia-harness` MCP tools (`call_mcp_tool`), **never** via `run_command` calling `ctl.py` or `curl` during normal orchestration.

@@ -39,6 +39,13 @@ As a native Antigravity plugin, you plan with Gemini, delegate coding to Codex /
 - **One-click undo per round**: Every round is saved as a Git checkpoint (`R1`/`R2`); if a rework goes sideways, roll back to a previous round in one click.
 - **Auto-merge when safe, human gate when it matters**: Low-risk `coder` changes that pass local checks and read-only AI review can auto-merge; protected paths, escalations, or tasks with `auto_review: false` wait for you in the Control Tower (merge controls are hidden from the model).
 
+### Design Restraint
+
+Ajia Harness is a **lightweight, on-demand governance plugin**, not a heavy standalone multi-agent desktop shell trying to replace your IDE:
+
+- **Invisible until needed**: Quick questions, small edits, and 1–3 file changes stay right in your main Antigravity chat—no unnecessary worktrees or wasted subscription quota. Dispatch only when a task actually needs isolation, cross-model review, or contract guardrails.
+- **Minimal footprint & attack surface**: No standalone Electron shell, no embedded browser, and no cloud relay—everything stays strictly on `127.0.0.1` loopback using your unmodified official CLIs.
+
 ---
 
 ## Quick Start

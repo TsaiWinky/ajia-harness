@@ -23,6 +23,43 @@ DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
 from ajia_harness.task_engine import TaskEngine, TaskStatus  # noqa: E402
+from ajia_harness.model_view import summarize_tool_result  # noqa: E402
+
+
+def test_model_status_reports_current_checks_without_replaying_output():
+    failure = {"passed": False, "command": ["node", "web/tests/goals_inline.cjs"], "returncode": 1,
+               "output_tail": "verbose diagnostic" * 1000}
+    check = {"all_passed": False, "total": 1, "failed_count": 1, "results": [failure]}
+    task = {"task_id": "t", "status": "failed", "error": "verification failed", "rework_count": 0,
+            "events": [{"seq": 1, "event_type": "cli_event", "message": "raw event"},
+                       {"seq": 2, "event_type": "failed", "message": "verification failed"}],
+            "last_event_seq": 2,
+            "rounds": [{"round": 1, "coder_summary": "first attempt", "host_verification": check,
+                        "ai_review": {"decision": "escalated", "summary": "test failed"}}]}
+    summary = summarize_tool_result("get_cli_task", {"task": task})["task"]
+    assert summary["error"] == "verification failed"
+    assert summary["host_verification"]["failures"] == [
+        {"command": "node web/tests/goals_inline.cjs", "returncode": 1}]
+    assert summary["ai_review"]["decision"] == "escalated"
+    assert summary["final_message"] == "first attempt"
+    assert [e["seq"] for e in summary["events"]] == [2]
+    assert "verbose diagnostic" not in json.dumps(summary)
+
+    task.update(status="queued", rework_count=1, error=None, final_message="old", ai_review={"summary": "old"})
+    resumed = summarize_tool_result("resume_cli_task", {"task": task})["task"]
+    assert resumed["next_action"] == "wait_cli_task"
+    assert not {"host_verification", "ai_review", "final_message"} & resumed.keys()
+
+    task.update(status="waiting_for_approval", rework_count=0, approval={"checkpoint_round": 1, "status": "pending"})
+    restored = summarize_tool_result("wait_cli_task", {"task": task})["task"]
+    assert restored["approval"]["checkpoint_round"] == 1 and restored["next_action"] == "open_harness_ui"
+    assert not {"host_verification", "ai_review", "final_message"} & restored.keys()
+
+    long_report = "x" * 2000
+    research_task = {"task_id": "r", "status": "completed", "cli_spec": {"role": "researcher"}, "final_message": long_report}
+    coder_task = {"task_id": "c", "status": "completed", "cli_spec": {"role": "coder"}, "final_message": long_report}
+    assert summarize_tool_result("wait_cli_task", {"task": research_task})["task"]["final_message"] == long_report
+    assert len(summarize_tool_result("wait_cli_task", {"task": coder_task})["task"]["final_message"]) == 1401
 
 
 def test_engine_readonly_and_timer_progression() -> None:
@@ -185,6 +222,9 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                 assert entry_types == {"aux_pane", "global"}
                 wait_ui_meta = (tools_by_name["wait_cli_task"].meta or {}).get("ui", {})
                 assert "resourceUri" not in wait_ui_meta
+                for name in ("start_cli_task", "get_cli_task", "list_cli_tasks", "wait_cli_task",
+                             "resume_cli_task", "rework_cli_task", "list_cli_roles"):
+                    assert tools_by_name[name].input_schema["properties"]["detail"]["default"] == "summary"
 
                 # Verify MCP App resource registration & HTML bundle
                 res_list = await session.list_resources()
@@ -200,13 +240,22 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                     "start_cli_task",
                     {"prompt": "inspect only", "repo_root": str(tmp_path), "sandbox": "read-only"},
                 )
-                tid = json.loads(start_res.content[0].text)["task"]["task_id"]
+                receipt = json.loads(start_res.content[0].text)["task"]
+                tid = receipt["task_id"]
+                assert "cli_spec" not in receipt
 
                 steer_res = await session.call_tool("steer_cli_task", {"task_id": tid, "instruction": "keep-exact-a"})
                 assert json.loads(steer_res.content[0].text)["ok"] is True
 
                 get_res = await session.call_tool("get_cli_task", {"task_id": tid})
                 assert json.loads(get_res.content[0].text)["task"]["steering_messages"][0]["instruction"] == "keep-exact-a"
+                full = await session.call_tool("get_cli_task", {"task_id": tid, "detail": "full"})
+                assert json.loads(full.content[0].text)["task"]["cli_spec"]["prompt"] == "inspect only"
+                listed = await session.call_tool("list_cli_tasks", {})
+                row, = json.loads(listed.content[0].text)["tasks"]
+                assert row["task_id"] == tid and "events" not in row and "cli_spec" not in row
+                roles = await session.call_tool("list_cli_roles", {})
+                assert all("prompt_prefix" not in role for role in json.loads(roles.content[0].text)["roles"].values())
 
                 cancel_res = await session.call_tool("cancel_cli_task", {"task_id": tid, "reason": "pytest_cancel"})
                 assert json.loads(cancel_res.content[0].text)["result"]["status"] == "cancelled"
@@ -250,7 +299,13 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
         "args = sys.argv\n"
         "cwd = Path(args[args.index('-C') + 1])\n"
         "print(json.dumps({'thread_id': 'mode-b-thread'}), flush=True)\n"
+        "if args[args.index('-s') + 1] == 'read-only':\n"
+        "    assert 'model_reasoning_effort=\"high\"' in args\n"
+        "    assert (cwd / 'app.txt').read_text() == 'v0\\n'\n"
+        "    print(json.dumps({'type': 'result', 'result': 'app.txt:1 has v0'}), flush=True)\n"
+        "    sys.exit(0)\n"
         "if 'resume' not in args:\n"
+        "    assert 'Research finding: app.txt:1 has v0' in args[-1]\n"
         "    (cwd / 'app.txt').write_text('v1\\n', encoding='utf-8')\n"
         "else:\n"
         "    assert 'apply v2-reworked' in args[-1]\n"
@@ -259,7 +314,8 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
         encoding="utf-8",
     )
     fake_cli.chmod(0o755)
-    env = {**os.environ, "CODEX_BIN": str(fake_cli), "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
+    env = {**os.environ, "CODEX_BIN": str(fake_cli), "CLI_ROLES_FILE": str(BASE_DIR / "agents.json"),
+           "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
 
     proc = subprocess.Popen(
         [
@@ -301,10 +357,21 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
+                    research = {"role": "researcher", "repo_root": str(repo), "prompt": "Locate the initial value."}
+                    invalid = await session.call_tool("start_cli_task", {**research, "sandbox": "workspace-write"})
+                    assert invalid.is_error and "read-only" in invalid.content[0].text
+                    started = await session.call_tool("start_cli_task", research)
+                    assert not started.is_error
+                    receipt = json.loads(started.content[0].text)["task"]
+                    assert receipt["role"] == "researcher" and receipt["agent"] == "codex"
+                    waited = await session.call_tool("wait_cli_task", {"task_id": receipt["task_id"], "timeout_sec": 10})
+                    report = json.loads(waited.content[0].text)["task"]
+                    assert report["status"] == "completed" and report["final_message"] == "app.txt:1 has v0"
+                    assert "approval" not in report
                     res = await session.call_tool(
                         "start_cli_task",
                         {
-                            "prompt": "initial edit",
+                            "prompt": "Update the value. Research finding: " + report["final_message"],
                             "repo_root": str(repo),
                             "sandbox": "workspace-write",
                             "auto_review": False,
@@ -364,6 +431,8 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
                     rw_data = json.loads(rw_res.content[0].text)
                     assert not rw_res.is_error
                     assert rw_data["task"]["rework_count"] == 1
+                    assert "cli_spec" not in rw_data["task"]
+                    assert "final_message" not in rw_data["task"]
 
         anyio.run(_session_2_check_and_rework)
 
@@ -507,8 +576,15 @@ def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
                     assert wait_body["task"]["status"] == "waiting_for_approval"
                     approval = wait_body["task"]["approval"]
                     aid = approval["approval_id"]
-                    assert approval["diff_preview"]
+                    assert "diff_preview" not in approval and approval["changed_files"]
+                    assert wait_body["task"]["next_action"] == "open_harness_ui"
+                    assert "cli_spec" not in wait_body["task"]
                     assert wait_body["approval_url"] == f"{url}/approve?task_id={tid}&approval_id={aid}"
+                    cursor = wait_body["task"]["last_event_seq"]
+                    full = await session.call_tool("wait_cli_task", {"task_id": tid, "detail": "full", "after_seq": cursor})
+                    full_task = json.loads(full.content[0].text)["task"]
+                    assert full_task["approval"]["diff_preview"] and full_task["events"] == []
+                    assert full_task["last_event_seq"] == cursor
 
                     opened = await session.call_tool("open_harness_ui", {"task_id": tid})
                     assert not opened.is_error

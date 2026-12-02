@@ -27,6 +27,7 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from .diff_parser import parse_unified_diff
+from .model_view import summarize_tool_result
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import resolve_commit_subject, validate_commit_subject
 from .review_policy import load_review_policy
@@ -67,6 +68,10 @@ HARNESS_PANE_META: dict[str, Any] = {
     },
 }
 APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+MODEL_SUMMARY_TOOLS = {
+    "list_cli_tasks", "get_cli_task", "wait_cli_task", "start_cli_task",
+    "rework_cli_task", "resume_cli_task", "list_cli_roles",
+}
 APP_ONLY_TOOLS = {
     "app_list_tasks",
     "app_get_task_brief",
@@ -260,9 +265,12 @@ def _text_result(
     is_error: bool = False,
     *,
     structured: dict[str, Any] | None = None,
+    compact: bool = False,
 ) -> types.CallToolResult:
+    text = json.dumps(data, ensure_ascii=False, indent=None if compact else 2,
+                      separators=(",", ":") if compact else None)
     kwargs: dict[str, Any] = {
-        "content": [types.TextContent(type="text", text=json.dumps(data, indent=2, ensure_ascii=False))],
+        "content": [types.TextContent(type="text", text=text)],
         "isError": is_error,
     }
     if structured is not None:
@@ -339,7 +347,10 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     tools = [
         types.Tool(
             name="get_cli_task",
-            description="Read-only query of a CLI task status, approval state, and incremental events.",
+            description=(
+                "Read task status, approval and recent state changes since after_seq. "
+                "Use detail=full for all incremental events."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -354,7 +365,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             description=(
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
-                "get_cli_task with scheduled wakeups."
+                "get_cli_task with scheduled wakeups. Returns status, decision and recent state changes."
             ),
             inputSchema={
                 "type": "object",
@@ -639,6 +650,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             meta=APP_ONLY_META,
         ),
     ]
+    for tool in tools:
+        if tool.name in MODEL_SUMMARY_TOOLS:
+            tool.input_schema["properties"]["detail"] = {
+                "type": "string", "enum": ["summary", "full"], "default": "summary",
+                "description": "Defaults to a compact summary. Use full for the original unabridged response.",
+            }
     if cli_only:
         return [t for t in tools if t.name not in CLI_ONLY_EXCLUDED_TOOLS]
     return tools
@@ -707,6 +724,15 @@ async def run_server(
         if cli_only and name in CLI_ONLY_EXCLUDED_TOOLS:
             return _text_result({"error": f"Tool is unavailable in CLI-only mode: {name}"}, is_error=True)
         args = dict(params.arguments or {})
+        detail = args.get("detail", "summary")
+        if name in MODEL_SUMMARY_TOOLS and detail not in ("summary", "full"):
+            return _text_result({"error": "detail must be summary or full"}, is_error=True)
+
+        def model_result(body: dict, is_error: bool = False) -> types.CallToolResult:
+            if is_error or detail == "full":
+                return _text_result(body, is_error=is_error)
+            return _text_result(summarize_tool_result(name, body), compact=True)
+
         req_id = ctx.request_id
         progress_token = None
         if ctx.meta:
@@ -751,7 +777,7 @@ async def run_server(
                 else:
                     body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
-            return _text_result({"mode": mode_tag, **body}, is_error=code >= 400)
+            return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
 
         if name in {"open_harness_ui", *APP_ONLY_TOOLS}:
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
@@ -1079,7 +1105,7 @@ async def run_server(
         if mode == "a":
             assert engine is not None and dispatcher is not None
             if name == "list_cli_roles":
-                return _text_result({"mode": "a_inproc", "roles": load_roles(), "review_policy": load_review_policy()})
+                return model_result({"mode": "a_inproc", "roles": load_roles(), "review_policy": load_review_policy()})
             if name == "start_cli_task":
                 ok, spec = resolve_cli_spec(
                     prompt=str(args["prompt"]),
@@ -1125,7 +1151,7 @@ async def run_server(
                     verify_commands=spec.get("verify_commands"),
                 )
                 dispatcher.poll_and_dispatch()
-                return _text_result({"mode": "a_inproc", "task": rec})
+                return model_result({"mode": "a_inproc", "task": rec})
             if name == "rework_cli_task":
                 ok, res = dispatcher.resolve_approval(
                     task_id=str(args["task_id"]),
@@ -1137,7 +1163,7 @@ async def run_server(
                 )
                 if ok:
                     dispatcher.poll_and_dispatch()
-                return _text_result(
+                return model_result(
                     {"mode": "a_inproc", "ok": ok, "task": res} if ok else {"mode": "a_inproc", "ok": False, "error": res},
                     is_error=not ok,
                 )
@@ -1150,12 +1176,12 @@ async def run_server(
                 )
                 if ok:
                     dispatcher.poll_and_dispatch()
-                return _text_result({"mode": "a_inproc", "ok": ok, "task": res} if ok else {"mode": "a_inproc", "ok": False, "error": res}, is_error=not ok)
+                return model_result({"mode": "a_inproc", "ok": ok, "task": res} if ok else {"mode": "a_inproc", "ok": False, "error": res}, is_error=not ok)
             if name == "get_cli_task":
                 rec = engine.get_task(str(args["task_id"]), after_seq=int(args.get("after_seq", 0)))
                 if not rec:
                     return _text_result({"error": f"Task not found: {args['task_id']}"}, is_error=True)
-                return _text_result({"mode": "a_inproc", "task": rec})
+                return model_result({"mode": "a_inproc", "task": rec})
             if name == "inspect_cli_task":
                 rec = engine.get_task(str(args["task_id"]))
                 if not rec:
@@ -1175,7 +1201,7 @@ async def run_server(
                 )
             if name == "list_cli_tasks":
                 tasks = engine.list_tasks(status=args.get("status"))
-                return _text_result({"mode": "a_inproc", "tasks": tasks})
+                return model_result({"mode": "a_inproc", "tasks": tasks})
             if name == "cancel_cli_task":
                 ok, res = dispatcher.cancel_and_cleanup(
                     str(args["task_id"]), reason=str(args.get("reason", "user_requested"))
@@ -1189,7 +1215,7 @@ async def run_server(
         # Mode B: forward to localhost daemon
         if name == "list_cli_roles":
             code, body = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/roles")
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "start_cli_task":
             payload: dict[str, Any] = {
@@ -1215,7 +1241,7 @@ async def run_server(
                 f"{daemon_url}/cli-tasks",
                 payload,
             )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "rework_cli_task":
             tid = str(args["task_id"])
@@ -1230,7 +1256,7 @@ async def run_server(
                     "trusted": False,
                 },
             )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "resume_cli_task":
             tid = str(args["task_id"])
@@ -1244,7 +1270,7 @@ async def run_server(
                     "source": "mcp_mode_b",
                 },
             )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "get_cli_task":
             tid = str(args["task_id"])
@@ -1255,7 +1281,7 @@ async def run_server(
             if code == 200 and body.get("task", {}).get("approval", {}) and body["task"]["approval"].get("status") == "pending":
                 aid = body["task"]["approval"]["approval_id"]
                 body["approval_url"] = f"{daemon_url}/approve?task_id={tid}&approval_id={aid}"
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "inspect_cli_task":
             tid = str(args["task_id"])
@@ -1276,7 +1302,7 @@ async def run_server(
             status = args.get("status")
             qs = f"?status={status}" if status else ""
             code, body = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/tasks{qs}")
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "cancel_cli_task":
             tid = str(args["task_id"])

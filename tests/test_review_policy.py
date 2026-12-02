@@ -1039,7 +1039,8 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
             ctx = SimpleNamespace(request_id="test", meta=None)
             roles = await self.call(ctx, types.CallToolRequestParams(name="list_cli_roles", arguments={}))
             assert "review_policy" in json.loads(roles.content[0].text)
-            response = await self.call(ctx, types.CallToolRequestParams(name="start_cli_task", arguments=options))
+            response = await self.call(ctx, types.CallToolRequestParams(
+                name="start_cli_task", arguments={**options, "detail": "full"}))
             spec = json.loads(response.content[0].text)["task"]["cli_spec"]
             assert spec["auto_review"] is True
             assert spec["review_policy"]["max_changed_files"] == 4

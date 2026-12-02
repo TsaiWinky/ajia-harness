@@ -1,7 +1,7 @@
 ---
 name: ajia-harness
 description: >-
-  Orchestrate multi-file coding, refactoring, test generation, parallel
+  Orchestrate read-only investigation and planning, multi-file coding, refactoring, test generation, parallel
   subtasks, dependency-chained workflows (coder -> reviewer), Plan/Build
   contract enforcement (allowed_paths / forbidden_paths / verify_commands),
   and read-only code reviews via local Codex/Claude CLIs with git worktree
@@ -24,16 +24,18 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
 3. **Batch `.git/` write commands**:
    - When making a baseline commit in the active workspace, combine `git add ... && git commit ...` into a single shell command to avoid redundant sandbox prompts.
 4. **Use `wait_cli_task` or spaced checks — NEVER 1-second polling loops**:
-   - After dispatching with `start_cli_task`, call `wait_cli_task(task_id=..., timeout_sec=120)` to wait server-side without burning turns, or return the `task_id` and dashboard URL (`http://127.0.0.1:18923`) to the user.
+   - After dispatching with `start_cli_task`, call `wait_cli_task(task_id=..., timeout_sec=120)` or use up to 300 seconds for a long job. On timeout, pass the returned `task.last_event_seq` as `after_seq` on the next wait.
+   - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Use `get_cli_task(task_id=..., detail="full")` for full logs or unabridged conclusions, and `inspect_cli_task` for a specific diff. Each of the seven tools supports `detail="full"` for its original response.
 
 ## Plan / Build Contract Workflow
 
 1. **Plan Phase (Align & Define Contract)**:
-   - Explore the repository read-only and align with the user on scope.
+   - When the cause or affected paths need investigation, delegate that question to `start_cli_task(role="researcher", repo_root=..., prompt=...)`. Read `task.final_message` from `wait_cli_task`. It contains the finding, file references, suggested edit boundaries, checks and open questions.
+   - For a requested implementation, pass the relevant findings, acceptance checks and confirmed path boundaries to the coder. `depends_on` controls execution order. Dispatch the coder directly when the goal and scope are clear.
    - Compile a structured **Build Contract** when calling `start_cli_task`:
      - `prompt`: Self-contained implementation spec.
      - `repo_root`: **Absolute path** of the target Git repository.
-     - `role`: `coder` (`workspace-write`) or `reviewer` (`read-only`).
+     - `role`: `researcher` for read-only investigation, `coder` for implementation, or `reviewer` for read-only review.
      - `allowed_paths`: File or directory patterns the worker is permitted to modify (e.g. `["scripts/", "tests/test_*.py"]`). An empty list permits no file changes.
      - `forbidden_paths`: Frozen/forbidden paths that must not be touched (e.g. `["reports/", "vendor/", "weights/"]`).
      - `verify_commands`: Host verification commands for write tasks, supplied as shell strings or argument lists (must be authorized in trusted `agents.json`). Explicit commands also run with `auto_review=False`.

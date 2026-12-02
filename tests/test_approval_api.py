@@ -836,7 +836,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             aid = task["approval"]["approval_id"]
             if mode == "b":
                 task["worktree_exists"] = False
-            response = await call()
+            response = await call(detail="full")
             assert not response.is_error
             assert response.structured_content is None
             body = json.loads(response.content[0].text)
@@ -853,7 +853,12 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             }
             response = await call(after_seq=body["task"]["last_event_seq"])
             assert response.structured_content is None
-            assert json.loads(response.content[0].text)["task"]["events"] == []
+            summary = json.loads(response.content[0].text)
+            assert summary["task"]["events"] == []
+            assert summary["task"]["last_event_seq"] == task["last_event_seq"]
+            assert summary["task"]["approval"]["approval_id"] == aid
+            assert "diff_preview" not in summary["task"]["approval"]
+            assert {k: summary[k] for k in approval_entry} == approval_entry
             response = await call(statuses=["completed", "failed"], timeout_sec=1)
             assert response.structured_content is None
             assert json.loads(response.content[0].text)["timed_out"] is True
