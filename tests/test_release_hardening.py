@@ -214,3 +214,54 @@ def test_upgraded_adapter_blocks_old_daemon_and_reports_invalid_success_payloads
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_wire_logger_filters_app_polling_omits_large_blobs_and_rotates(tmp_path):
+    from types import SimpleNamespace
+    from ajia_harness.wire_logger import LifecycleLogger
+
+    class FakeMsg:
+        def __init__(self, data):
+            self._data = data
+
+        def model_dump(self, **_kwargs):
+            return self._data
+
+    def wrap(data):
+        return SimpleNamespace(message=FakeMsg(data))
+
+    logger = LifecycleLogger("mode_b", tmp_path, max_protocol_bytes=4096, max_lifecycle_bytes=512)
+
+    # 1. app_* UI polling request & response are skipped by default
+    logger.log_wire("client->server", wrap({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "app_list_tasks", "arguments": {}}}))
+    logger.log_wire("server->client", wrap({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "x" * 20000}]}}))
+    assert not logger.protocol_path.exists()
+
+    # 2. resources/read HTML body is omitted in protocol log
+    logger.log_wire("client->server", wrap({"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                                            "params": {"uri": "ui://ajia-harness/app.html"}}))
+    logger.log_wire("server->client", wrap({"jsonrpc": "2.0", "id": 2,
+                                            "result": {"contents": [{"uri": "ui://ajia-harness/app.html", "text": "<html>" + "a" * 50000 + "</html>"}]}}))
+    entries = [json.loads(line) for line in logger.protocol_path.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    assert entries[1]["message"]["result"]["contents"][0]["text"].startswith("<omitted ")
+
+    # 3. Model-facing tools/call keeps content intact while omitting huge structuredContent
+    logger.log_wire("client->server", wrap({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                            "params": {"name": "wait_cli_task", "arguments": {"task_id": "t1"}}}))
+    logger.log_wire("server->client", wrap({"jsonrpc": "2.0", "id": 3,
+                                            "result": {"content": [{"type": "text", "text": "{\"ok\":true}"}],
+                                                       "structuredContent": {"blob": "y" * 20000}}}))
+    entries = [json.loads(line) for line in logger.protocol_path.read_text(encoding="utf-8").splitlines()]
+    assert entries[-1]["message"]["result"]["content"][0]["text"] == "{\"ok\":true}"
+    assert entries[-1]["message"]["result"]["structuredContent"].startswith("<omitted ")
+
+    # 4. Size-based rotation keeps active log bounded and writes single .1 backup
+    for idx in range(10, 40):
+        logger.log_wire("client->server", wrap({"jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                                                "params": {"name": "get_cli_task", "arguments": {"task_id": f"t_{idx}", "pad": "z" * 300}}}))
+    backup = tmp_path / "protocol_mode_b.jsonl.1"
+    assert backup.exists() and backup.stat().st_size >= 4096
+    assert logger.protocol_path.stat().st_size < 4096 + 1024
+    assert (tmp_path / "lifecycle_mode_b.log.1").exists()

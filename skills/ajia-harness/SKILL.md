@@ -25,12 +25,12 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
    - When making a baseline commit in the active workspace, combine `git add ... && git commit ...` into a single shell command to avoid redundant sandbox prompts.
 4. **Use `wait_cli_task` or spaced checks — NEVER 1-second polling loops**:
    - After dispatching with `start_cli_task`, call `wait_cli_task(task_id=..., timeout_sec=120)`. In Antigravity, use 120–150 seconds per call to leave room before the host's three-minute RPC deadline. For longer jobs, repeat the wait and pass the last returned `task.last_event_seq` as `after_seq`.
-   - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Use `get_cli_task(task_id=..., detail="full")` for full logs or unabridged conclusions, and `inspect_cli_task` for a specific diff. Each of the seven tools supports `detail="full"` for its original response.
+   - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Stay on the default summary unless `task.final_message` ends with `…` (truncated) or you specifically need raw logs/policy fields — do **not** call `detail="full"` after an untruncated report or on `list_cli_roles`. Use `inspect_cli_task` for a specific diff; each of the seven tools supports `detail="full"` only when genuinely needed.
 
 ## Plan / Build Contract Workflow
 
 1. **Plan Phase (Align & Define Contract)**:
-   - When the cause or affected paths need investigation, delegate that question to `start_cli_task(role="researcher", repo_root=..., prompt=...)`. Read `task.final_message` from `wait_cli_task`. It contains the finding, file references, suggested edit boundaries, checks and open questions.
+   - When the cause or affected paths need investigation, delegate that question to `start_cli_task(role="researcher", repo_root=..., prompt=...)`. Read `task.final_message` from `wait_cli_task`. It contains the finding, file references, suggested edit boundaries, checks and open questions. Trust the researcher's cited evidence without re-reading every cited file; only spot-check a file if the report flags an unverified hypothesis or ambiguity.
    - For a requested implementation, pass the relevant findings, acceptance checks and confirmed path boundaries to the coder. `depends_on` controls execution order. Dispatch the coder directly when the goal and scope are clear.
    - Compile a structured **Build Contract** when calling `start_cli_task`:
      - `prompt`: Self-contained implementation spec.
