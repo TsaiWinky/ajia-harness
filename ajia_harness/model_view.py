@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+_CHECK_FIELDS = ("host_verification", "prechecks", "commit_preflight")
+
 
 def _fields(record: dict, *keys: str, limit: int = 600) -> dict:
     result = {}
@@ -73,7 +75,7 @@ def _outcome(task: dict, approval: dict) -> dict:
                        "escalation_reason", "rework_instruction")
     if decision:
         result["ai_review"] = decision
-    for key in ("host_verification", "prechecks", "commit_preflight"):
+    for key in _CHECK_FIELDS:
         check = task.get("active_round_" + key) or review.get(key) or current.get(key)
         if check:
             result[key] = _check_summary(check)
@@ -126,6 +128,18 @@ def summarize_tool_result(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "task": view}
 
 
+def _validate_checks(record: dict, prefix: str = "") -> None:
+    for key in _CHECK_FIELDS:
+        field = prefix + key
+        check = record.get(field)
+        if check is None:
+            continue
+        if not isinstance(check, dict):
+            raise ValueError(f"expected a {field} object")
+        if "all_passed" in check and not isinstance(check["all_passed"], bool):
+            raise ValueError(f"expected a boolean {field}.all_passed")
+
+
 def validate_tool_payload(name: str, payload: dict) -> None:
     if name == "list_cli_roles":
         if not isinstance(payload.get("roles"), dict) or not isinstance(payload.get("review_policy"), dict):
@@ -141,8 +155,17 @@ def validate_tool_payload(name: str, payload: dict) -> None:
         if not isinstance(task, dict) or not isinstance(task.get("task_id"), str) or not isinstance(task.get("status"), str):
             raise ValueError("expected a task object with task_id and status")
         approval = task.get("approval")
-        if approval is not None and (not isinstance(approval, dict) or
-                                     (approval.get("status") == "pending" and not approval.get("approval_id"))):
-            raise ValueError("invalid task approval")
+        if approval is not None:
+            if not isinstance(approval, dict):
+                raise ValueError("invalid task approval")
+            aid = approval.get("approval_id")
+            if aid is not None or approval.get("status") == "pending":
+                if not isinstance(aid, str) or not aid.strip():
+                    raise ValueError("expected a non-empty string approval_id")
+        _validate_checks(task, "active_round_")
+        _validate_checks(task.get("ai_review") or {})
+        for recorded_round in task.get("rounds") or ():
+            _validate_checks(recorded_round)
+            _validate_checks(recorded_round.get("ai_review") or {})
     if name == "wait_cli_task" and not isinstance(payload.get("timed_out"), bool):
         raise ValueError("expected a boolean timed_out flag")

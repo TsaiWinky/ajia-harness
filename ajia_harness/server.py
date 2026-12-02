@@ -6,6 +6,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ CODEX_BIN = resolve_codex_bin()
 _DAEMON_START_LOCK = threading.Lock()
 _AUTO_START_CONFIG: tuple[str, Path] | None = None
 _DAEMON_CONFLICT_ERROR: str | None = None
+_CLI_EXECUTION_ROUTE = re.compile(r"/(?:cli-tasks|tasks/[^/]+/(?:rework|resume))\Z")
 
 APP_URI = "ui://ajia-harness/app.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -229,9 +231,9 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
             ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
             if not ok and conflict:
                 return 503, {"error": conflict}
-    if method == "POST" and url.endswith("/cli-tasks"):
-        # Operator-managed daemons also need the current sandbox semantics. Check before submitting work.
-        code, health = _http_json("GET", url.removesuffix("/cli-tasks") + "/health",
+    if method == "POST" and (route := _CLI_EXECUTION_ROUTE.search(url)):
+        # A manually managed daemon must support the current sandbox rules before starting another run.
+        code, health = _http_json("GET", url[:route.start()] + "/health",
                                   timeout=min(timeout, 5.0), _allow_auto_start=_allow_auto_start)
         if code != 200:
             return 503, {"error": health.get("error") or "Daemon health check failed before task submission"}

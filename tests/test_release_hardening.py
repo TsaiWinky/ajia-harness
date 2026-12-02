@@ -162,10 +162,21 @@ def test_upgraded_adapter_blocks_old_daemon_and_reports_invalid_success_payloads
                 env={**os.environ, "AJIA_HARNESS_AUTO_START_DAEMON": "0"})
             async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
                 await session.initialize()
-                blocked = await session.call_tool("start_cli_task", {"role": "researcher", "prompt": "locate"})
-                assert blocked.is_error and "Restart the daemon" in blocked.content[0].text
+                execution_calls = [
+                    ("start_cli_task", {"role": "researcher", "prompt": "locate"}, "/cli-tasks"),
+                    ("rework_cli_task", {"task_id": "t", "feedback": "adjust"}, "/tasks/t/rework"),
+                    ("resume_cli_task", {"task_id": "t"}, "/tasks/t/resume"),
+                ]
+                for name, arguments, _ in execution_calls:
+                    blocked = await session.call_tool(name, arguments)
+                    assert blocked.is_error and "Restart the daemon" in blocked.content[0].text
                 assert not posts
                 version = server.APP_VERSION
+                response_body = {"task": {"task_id": "t", "status": "queued"}}
+                for name, arguments, _ in execution_calls:
+                    result = await session.call_tool(name, arguments)
+                    assert not result.is_error
+                assert posts == [path for _, _, path in execution_calls]
                 cases = [
                     ("start_cli_task", {"prompt": "locate"}, {}),
                     ("wait_cli_task", {"task_id": "t"}, {"task": None}),
@@ -179,6 +190,25 @@ def test_upgraded_adapter_blocks_old_daemon_and_reports_invalid_success_payloads
                     for detail in ("summary", "full"):
                         res = await session.call_tool(name, {**arguments, "detail": detail})
                         assert res.is_error and "Invalid" in json.loads(res.content[0].text)["error"]
+
+                task = {"task_id": "t", "status": "waiting_for_approval"}
+                for detail in ("summary", "full"):
+                    for field, value, invalid_key in [
+                        ("approval", {"status": "pending", "approval_id": ["bad"]}, "approval_id"),
+                        ("active_round_host_verification", {"all_passed": "false"}, "all_passed"),
+                        ("rounds", [{"round": 1, "prechecks": {"all_passed": 0}}], "all_passed"),
+                    ]:
+                        response_body = {"task": {**task, field: value}, "timed_out": False}
+                        res = await session.call_tool("wait_cli_task", {"task_id": "t", "detail": detail})
+                        error = json.loads(res.content[0].text)
+                        assert res.is_error and invalid_key in error["error"] and "approval_url" not in error
+                    response_body = {"task": {**task, "approval": {"status": "pending", "approval_id": "apr_1"},
+                                              "active_round_host_verification": {"all_passed": False}}}
+                    res = await session.call_tool("get_cli_task", {"task_id": "t", "detail": detail})
+                    body = json.loads(res.content[0].text)
+                    assert not res.is_error and body["approval_url"] == f"{url}/approve?task_id=t&approval_id=apr_1"
+                    key = "host_verification" if detail == "summary" else "active_round_host_verification"
+                    assert body["task"][key]["all_passed"] is False
 
         anyio.run(check)
     finally:
