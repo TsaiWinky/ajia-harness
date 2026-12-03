@@ -394,12 +394,29 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.diff-mode-tabs\s*\{[^}]*padding: 2px;[^}]*border-radius: 8px;[^}]*background: var\(--panel\);/);
   assert.match(css, /\.is-clamped::after\s*\{[^}]*linear-gradient\(transparent, var\(--surface\)\);[^}]*pointer-events: none;/);
   assert.match(css, /\.step-current \.pipeline-icon\s*\{\s*animation: pipeline-halo[^}]+infinite;/);
-  assert.match(css, /\.approval-stamp\.is-stamping\s*\{\s*animation: approval-stamp-slam 380ms/);
-  assert.match(css, /@media \(width <= 540px\)\s*\{[^}]*min-height: 64px;[^}]*\}\s*\.approval-stamp svg\s*\{ width: 62px; height: 62px;/);
   const reducedMotion = css.split('@media (prefers-reduced-motion: reduce)').at(-1);
   assert.match(reducedMotion, /\.step-current \.pipeline-icon\s*\{\s*animation: none;/);
   assert.match(reducedMotion, /\.approval-stamp\.is-stamping,[^{]*\{\s*animation: none;/);
   assert.doesNotMatch(css, /font(?:-size)?:[^;]*\b11\.5px/);
+});
+
+test('Brief CSS layers the approval stamp over the full-width title with theme-aware ink', () => {
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
+  assert.match(css, /^\.brief-header \.title-wrap\.has-approval-stamp\s*\{\s*position: relative;\s*\}/m);
+  assert.doesNotMatch(css, /\.brief-header \.title-wrap[^{}]*\{[^}]*\b(?:padding-inline-end|min-height):/);
+
+  const stamp = css.match(/^\.approval-stamp\s*\{([^}]+)\}/m)[1];
+  assert.match(stamp, /position: absolute;[^}]*z-index: 2;[^}]*inset-inline-end: 18px;[^}]*top: 44%;/);
+  assert.match(stamp, /transform: translateY\(-50%\) rotate\(-14deg\);/);
+  assert.match(stamp, /pointer-events: none;[^}]*user-select: none;/);
+  assert.match(stamp, /--stamp-opacity: 0\.72;[^}]*opacity: var\(--stamp-opacity\);[^}]*mix-blend-mode: multiply;/);
+  assert.match(css, /:root\[data-theme="dark"\] \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
+  assert.match(css, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-theme\]\) \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
+  assert.match(css, /@media \(width <= 540px\)\s*\{\s*\.approval-stamp\s*\{\s*inset-inline-end: 6px;\s*\}\s*\.approval-stamp svg\s*\{\s*width: 80px;\s*height: 80px;/);
+
+  assert.match(css, /\.title-wrap:has\(\.approval-stamp\.is-stamping\)\s*\{\s*overflow-x: clip;\s*overflow-y: visible;/);
+  assert.match(css, /\.approval-stamp\.is-stamping\s*\{\s*animation: approval-stamp-slam 380ms/);
+  assert.match(css, /@keyframes approval-stamp-slam\s*\{[^]*?\bto\s*\{\s*transform: translateY\(-50%\) scale\(1\) rotate\(-14deg\);\s*opacity: var\(--stamp-opacity\);/);
 });
 
 test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
@@ -669,7 +686,10 @@ test('Brief renders one circular approval stamp in the header for each resolved 
     assert.equal(stamp.classList.contains('is-stamping'), false);
     assert.equal(stamp.getAttribute('role'), 'img');
     assert.equal(stamp.getAttribute('aria-label'), `审批结论：${label}`);
-    assert.equal(stamp.title, [`审批结论：${label}`, fullTime, 'mcp_app_ui'].filter(Boolean).join(' · '));
+    const tooltip = [`审批结论：${label}`, fullTime, 'mcp_app_ui'].filter(Boolean).join(' · ');
+    assert.equal(stamp.title, tooltip);
+    const [meta] = byClass(stamp.parent, 'brief-meta');
+    assert.equal(byClass(meta, 'status-pill')[0].title, tooltip);
     assert.doesNotMatch(app.root.textContent, /来源[:：]|mcp_app_ui/);
     assert.equal(byClass(app.root, 'approval-resolved-strip').length, 0);
     assert.ok(app.document.getElementById('brief-panel').firstChild.classList.contains('brief-overview'));
@@ -677,7 +697,7 @@ test('Brief renders one circular approval stamp in the header for each resolved 
     const [svg] = stamp.children;
     assert.equal(svg.tag, 'svg');
     assert.ok(descendants(svg).every(node => node.namespaceURI === 'http://www.w3.org/2000/svg'));
-    assert.deepEqual(['viewBox', 'width', 'height'].map(name => svg.getAttribute(name)), ['0 0 88 88', '76', '76']);
+    assert.deepEqual(['viewBox', 'width', 'height'].map(name => svg.getAttribute(name)), ['0 0 88 88', '98', '98']);
     const [defs, ink] = svg.children;
     const [filter] = defs.children;
     assert.equal(filter.getAttribute('id'), 'approval-stamp-ink');
@@ -704,6 +724,8 @@ test('Brief keeps the approval stamp visible across tabs and in inline mode', as
     const [stamp] = byClass(header, 'approval-stamp');
     assert.equal(stamp.getAttribute('aria-label'), '审批结论：已批准');
     assert.equal(stamp.title, '审批结论：已批准');
+    const [meta] = byClass(header, 'brief-meta');
+    assert.equal(byClass(meta, 'status-pill')[0].title, stamp.title);
     assert.equal(byClass(app.root, 'approval-stamp').length, 1);
     assert.equal(byClass(app.root, 'approval-resolved-strip').length, 0);
   };
@@ -758,6 +780,9 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     if (status === 'completed') {
       assert.ok(panel.firstChild.classList.contains('approval-resolved-strip'));
       assert.equal(panel.firstChild.textContent, '升级人工原因：需人工核对');
+    } else {
+      const [meta] = byClass(app.root, 'brief-meta');
+      assert.equal(byClass(meta, 'status-pill')[0].title ?? '', '');
     }
     assert.doesNotMatch(panel.firstChild.textContent, /来源:|mcp_app_ui/);
     assert.equal(byClass(panel, 'brief-overview').length, 1);

@@ -1279,7 +1279,7 @@ function renderApprovalStamp(
     return parent.appendChild(node);
   }
 
-  const svg = appendSvg(stamp, "svg", { viewBox: "0 0 88 88", width: "76", height: "76", "aria-hidden": "true" });
+  const svg = appendSvg(stamp, "svg", { viewBox: "0 0 88 88", width: "98", height: "98", "aria-hidden": "true" });
   const defs = appendSvg(svg, "defs", {});
   const filterId = "approval-stamp-ink";
   const filter = appendSvg(defs, "filter", { id: filterId });
@@ -1588,7 +1588,7 @@ export function renderBriefView(
   const heading = titleRow.appendChild(el("h1", "top-title title", commit?.subject ?? title));
   heading.title = title;
   const subPills = titleWrap.appendChild(el("div", "pill-row brief-meta"));
-  subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
+  const statusPill = subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
   const copyId = subPills.appendChild(el("button", "pill mono muted brief-copy-id", task.task_id));
   copyId.type = "button";
   copyId.title = "点击复制任务 ID";
@@ -1629,7 +1629,8 @@ export function renderBriefView(
   if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));
   if (approval && resolvedStatus !== null) {
     titleWrap.classList.add("has-approval-stamp");
-    titleWrap.appendChild(renderApprovalStamp(task, active, approval, resolvedStatus, animateResolved));
+    const stamp = titleWrap.appendChild(renderApprovalStamp(task, active, approval, resolvedStatus, animateResolved));
+    statusPill.title = stamp.title;
   }
   state.animateResolved = false;
 
