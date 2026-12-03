@@ -63,7 +63,7 @@ function mcpHarness(bundle, task, {
     removeEventListener(name) { delete this[name]; },
   });
   Object.assign(context, {
-    URL, AbortController, requestAnimationFrame() {},
+    URL, AbortController, TextDecoder, requestAnimationFrame() {},
     ResizeObserver: class { observe() {} },
     console: { ...console, debug() {} },
   });
@@ -148,14 +148,22 @@ function assertLineIcon(icon) {
 }
 
 function pipelineSteps(root) {
-  return Object.fromEntries(byClass(root, 'pipeline-step').map(step => [
-    byClass(step, 'pipeline-text')[0].firstChild.textContent,
-    {
-      detail: byClass(step, 'pipeline-detail')[0].textContent,
+  return Object.fromEntries(byClass(root, 'pipeline-step').map(step => {
+    const [detail] = byClass(step, 'pipeline-detail');
+    const [status, time] = detail.childNodes;
+    assert.equal(status.className, 'pipeline-status');
+    if (time) {
+      assert.equal(time.className, 'pipeline-time');
+      assert.equal(time.tag, 'time');
+    }
+    assert.equal(detail.childNodes.length, time ? 2 : 1);
+    return [byClass(step, 'pipeline-text')[0].firstChild.textContent, {
+      detail: status.textContent.replaceAll('\u00a0', ' '),
+      ...(time && { time: time.textContent }),
       title: step.title,
       current: step.getAttribute('aria-current'),
-    },
-  ]));
+    }];
+  }));
 }
 
 function timedStep(label, detail, timestamp) {
@@ -163,7 +171,7 @@ function timedStep(label, detail, timestamp) {
     hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
   const short = new Date(timestamp * 1000).toTimeString().slice(0, 5);
-  return { detail: `${detail} · ${short}`, title: `${label} · ${detail}（完成于 ${exact}）`, current: undefined };
+  return { detail, time: short, title: `${label} · ${detail}（完成于 ${exact}）`, current: undefined };
 }
 
 function toggleCheck(row, open) {
@@ -224,11 +232,14 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   assert.equal(byClass(panel(), 'brief-overview').length, 0);
   const [stat] = byClass(panel(), 'diff-stat');
   assert.equal(stat.open, false);
-  assert.equal(stat.firstChild.textContent.trim(), '变更统计 +350 / -214');
-  assert.equal(byClass(stat.firstChild, 'diff-stat-totals')[0].textContent, '+350 / -214');
+  assert.equal(stat.firstChild.textContent.replace(/\s+/g, ' ').trim(), '变更统计 +350 / -214');
   assertLineIcon(stat.firstChild.firstChild);
   toggleCheck(stat, true);
-  assert.equal(byClass(stat, 'raw-pre')[0].textContent, task.approval.diff_stat);
+  const [totals] = byClass(stat.firstChild, 'diff-stat-totals');
+  assert.equal(byClass(totals, 'stat-add')[0].textContent, '+350');
+  assert.equal(byClass(totals, 'stat-del')[0].textContent, '-214');
+  assert.equal(byClass(stat, 'diff-stat-path')[0].textContent, 'src/a.ts');
+  assert.equal(byClass(stat, 'diff-stat-count')[0].textContent, '564');
 
   const keypress = tab('diff').fire('keydown', { key: 'ArrowRight' });
   assert.equal(keypress.defaultPrevented, true);
@@ -259,9 +270,70 @@ test('Brief Diff totals handle one-sided changes and skip unrecognized or count-
     app.document.getElementById('brief-tab-diff').fire('click');
     await app.flush();
     const [stat] = byClass(app.root, 'diff-stat');
-    assert.equal(byClass(stat.firstChild, 'diff-stat-totals')[0]?.textContent, expected);
+    assert.equal(byClass(stat.firstChild, 'diff-stat-totals')[0]?.textContent.replace(/\s+/g, ' '), expected);
     assert.equal(byClass(stat, 'raw-pre')[0].textContent, diff_stat);
   }
+});
+
+test('Brief Diff stat preserves commit notes and selects the matching text, binary, or renamed file', async () => {
+  const notes = 'Commits on branch (2):\n123abcd change text\n234bcde rename the file';
+  const files = ['src/main.ts', 'assets/icon.bin', 'src/old.ts', 'src/new.ts', 'src/文件.ts', 'very/long/path/other.ts'];
+  const task = {
+    task_id: 'pr-diff-stats', status: 'completed', approval: {
+      changed_files: files,
+      diff_stat: [
+        notes, '',
+        'src/main.ts | 107 +++++++---',
+        'assets/icon.bin | Bin 2 -> 7 bytes',
+        'src/{old => new}.ts | 0',
+        String.raw`"src/\346\226\207\344\273\266.ts" | 1 +`,
+        '.../path/other.ts | 2 --',
+        '5 files changed, 71 insertions(+), 39 deletions(-)',
+      ].join('\n'),
+    },
+  };
+  const requested = [];
+  const app = mcpHarness(bundle, task, {
+    getDiff({ file_path }) {
+      requested.push(file_path);
+      return { parsed_diff: { files: [{ path: file_path, status: 'modified', hunks: [] }] } };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+
+  const stat = () => byClass(app.root, 'diff-stat')[0];
+  assert.equal(byClass(stat(), 'raw-pre')[0].textContent, notes);
+  const rows = () => byClass(stat(), 'diff-stat-row');
+  const [text, binary, rename, quoted, shortened] = rows();
+  assert.deepEqual(rows().map(row => row.tag), Array(5).fill('button'));
+  assert.deepEqual(rows().map(row => byClass(row, 'diff-stat-count')[0].textContent),
+    ['107', 'Bin 2 -> 7 bytes', '0', '1', '2']);
+  const [bar] = byClass(text, 'diff-stat-bar');
+  assert.deepEqual(bar.children.map(segment => [segment.className, segment.style.flexGrow]),
+    [['diff-stat-add', '7'], ['diff-stat-del', '3']]);
+  for (const row of [binary, rename]) assert.equal(byClass(row, 'diff-stat-bar').length, 0);
+  assert.equal(byClass(quoted, 'diff-stat-del').length, 0);
+  assert.equal(byClass(shortened, 'diff-stat-add').length, 0);
+
+  toggleCheck(stat(), true);
+  for (const [index, file] of [files[1], files[3], files[4], files[5]].entries()) {
+    const row = rows()[index + 1];
+    row.focus();
+    row.fire('click');
+    await app.flush();
+    assert.equal(stat().open, true);
+    assert.equal(app.document.activeElement, rows()[index + 1]);
+    assert.equal(byClass(app.root, 'select-input')[0].value, file);
+    assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, file);
+    const [totals] = byClass(stat().firstChild, 'diff-stat-totals');
+    assert.equal(byClass(totals, 'stat-add')[0].textContent, '+71');
+    assert.equal(byClass(totals, 'stat-del')[0].textContent, '-39');
+  }
+  assert.deepEqual(requested, [files[0], files[1], files[3], files[4], files[5]]);
 });
 
 test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping approval toolbar', () => {
@@ -270,6 +342,8 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.pipeline-step:not\(:last-child\)::after\s*\{[^}]*top: 11px;[^}]*height: 1\.5px;/);
   assert.match(css, /:is\(\.step-current, \.step-idle\) \.pipeline-icon::before\s*\{[^}]*border-radius: 50%;/);
   assert.match(css, /\.step-current \.pipeline-icon::before\s*\{[^}]*background: currentColor;/);
+  assert.match(css, /\.pipeline-detail\s*\{[^}]*display: grid;[^}]*justify-items: center;/);
+  assert.match(css, /\.dashboard-action\s*\{[^}]*min-height: 32px;/);
   assert.match(css, /\.dashboard-action\.refresh-action\s*\{[^}]*width: 32px;[^}]*height: 32px;/);
   assert.match(css, /\.dashboard-action\.brief-back-btn\s*\{[^}]*min-height: 32px;/);
   assert.match(css, /\.pr-tab\[aria-selected="true"\]\s*\{[^}]*border-bottom-color: var\(--text\);/);
@@ -277,11 +351,17 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.row-between[^{}]*\{[^}]*flex-wrap: wrap;/);
   assert.doesNotMatch(css, /\.decision-actions\s*\{[^}]*border-top:/);
   assert.match(css, /\.rework-drawer\s*\{[^}]*border-top: 1px solid var\(--hairline\);[^}]*background: transparent;/);
-  assert.match(css, /\.diff-stat\[open\] > summary > \.diff-stat-totals\s*\{\s*display: none;/);
+  assert.doesNotMatch(css, /\.diff-stat\[open\][^{]*\.diff-stat-totals\s*\{/);
+  assert.match(css, /\.diff-table\.diff-split\s*\{[^}]*table-layout: fixed;[^}]*width: 100%;/);
+  assert.match(css, /\.diff-split \.diff-ln-col\s*\{\s*width: 42px;/);
+  assert.match(css, /\.diff-split :is\(\.diff-code, \.diff-hunk-row td\)\s*\{\s*white-space: pre-wrap;/);
+  assert.match(css, /\.diff-split td\s*\{\s*overflow-wrap: anywhere;/);
+  assert.doesNotMatch(css, /font(?:-size)?:[^;]*\b11\.5px/);
 });
 
 test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
   const files = ['src/main.ts', 'src/with spaces.ts'];
+  const longLine = `  ${'x'.repeat(4000)}`;
   const task = {
     task_id: 'pr-files', status: 'completed', approval: { status: 'approved', changed_files: files },
     cli_spec: { repo_root: '/workspace/project' },
@@ -299,7 +379,7 @@ test('Brief changed-file rows open the matching lazy Diff, while the source butt
           path: args.file_path, status: 'modified', additions: 1, deletions: 1, hunks: [{
             header: '@@ -1 +1 @@',
             lines: [
-              { type: 'del', old_line: 1, content: 'old' },
+              { type: 'del', old_line: 1, content: longLine },
               { type: 'add', new_line: 1, content: 'new' },
             ],
           }],
@@ -350,8 +430,31 @@ test('Brief changed-file rows open the matching lazy Diff, while the source butt
   app.button('附带到对话').fire('click');
   await app.flush();
   assert.match(app.attachments[0], /Diff Context.*file=src\/with spaces\.ts/);
-  app.button('单栏视图').fire('click');
+  const modeTabs = () => byClass(app.root, 'diff-mode-tabs')[0];
+  const modeState = () => modeTabs().children.map(button => [button.textContent, button.getAttribute('aria-pressed')]);
+  assert.equal(modeTabs().getAttribute('role'), 'group');
+  assert.equal(modeTabs().getAttribute('aria-label'), '切换代码视图');
+  const unified = [['单栏', 'true'], ['双栏', 'false']];
+  const split = [['单栏', 'false'], ['双栏', 'true']];
+  assert.deepEqual(modeState(), unified);
+  app.button('双栏').focus();
+  app.button('双栏').fire('click');
+  assert.deepEqual(modeState(), split);
+  assert.equal(app.document.activeElement, app.button('双栏'));
+  const [table] = byClass(app.root, 'diff-split');
+  const [columns, body] = table.children;
+  assert.equal(columns.tag, 'colgroup');
+  assert.deepEqual(columns.children.map(col => [col.tag, col.className]),
+    [['col', 'diff-ln-col'], ['col', ''], ['col', 'diff-ln-col'], ['col', '']]);
+  assert.equal(body.firstChild.firstChild.colSpan, 4);
+  const [, leftCode, rightNumber, rightCode] = body.children[1].children;
+  assert.equal(leftCode.children[1].textContent, longLine);
+  assert.ok(rightNumber.classList.contains('split-div'));
+  assert.equal(rightCode.children[1].textContent, 'new');
   assert.equal(byClass(app.root, 'split-add').length, 2);
+  app.button('单栏').fire('click');
+  assert.deepEqual(modeState(), unified);
+  assert.equal(byClass(app.root, 'diff-split').length, 0);
   assert.deepEqual(requested, [files[1]]);
   const [refresh] = byClass(app.root, 'diff-refresh');
   assertLineIcon(refresh.firstChild);
@@ -689,8 +792,10 @@ test('Brief header adds a reviewer pill only when review metadata supports it', 
 
 test('Brief live activity renders one SVG rail node and a trailing 24-hour time per row', async () => {
   const cases = [
-    ['message', '消息', 'coder', 'Coder', '正在查看任务'],
+    ['message', '消息', 'coder', 'Coder', '执行命令 后继续查看任务'],
     ['command', '命令', 'coder', 'Coder', 'git status --short'],
+    ['command', '命令', 'coder', 'Coder', '执行命令 git status --short', true],
+    ['command', '命令', 'coder', 'Coder', '命令结束 git status --short'],
     ['edit', '编辑', 'coder', 'Coder', '更新说明'],
     ['read', '读取', 'coder', 'Coder', '查看说明'],
     ['search', '搜索', 'coder', 'Coder', '查找活动记录'],
@@ -713,9 +818,10 @@ test('Brief live activity renders one SVG rail node and a trailing 24-hour time 
   assert.equal(list.children.length, cases.length);
 
   const paths = new Map();
-  for (const [index, [kind, label, source, sourceLabel, summaryText]] of [...cases].reverse().entries()) {
+  for (const [index, [kind, label, source, sourceLabel, summaryText, commandStart = false]] of [...cases].reverse().entries()) {
     const row = list.children[index];
     assert.equal(row.children.length, 3);
+    assert.equal(row.classList.contains('is-command-start'), commandStart);
     assert.equal(byClass(row, 'pill').length, 0);
     const [rail, detail, time] = row.children;
     assert.equal(rail.className, 'live-event-rail');
@@ -778,7 +884,10 @@ test('Brief activity CSS keeps separate stream heights and wraps narrow event me
   const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
   assert.match(css, /^\.live-event-list\s*\{[^}]*max-height: 16rem;/m);
   assert.match(css, /\.brief-activity-tab \.live-event-list\s*\{\s*max-height: 30rem;/);
+  assert.match(css, /\.live-event\.is-command-start\s*\{\s*opacity: 0\.68;/);
+  assert.match(css, /\.live-event\.is-command-start:hover\s*\{\s*opacity: 1;/);
   assert.match(css, /\.event-item\s*\{[^}]*grid-template-columns: auto auto minmax\(0, 1fr\);/);
+  assert.match(css, /@media \(width >= 640px\)\s*\{\s*\.event-item\s*\{\s*grid-template-columns: 8ch minmax\(156px, auto\) minmax\(0, 1fr\);\s*\}\s*\.event-item > \.pill\s*\{\s*justify-self: start;/);
   assert.match(css, /@media \(width < 480px\)\s*\{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
   assert.match(css, /\.event-item > :last-child\s*\{\s*grid-column: 2 \/ -1;/);
 });
@@ -813,7 +922,7 @@ test('Brief pipeline uses line icons and dots with labeled steps', async () => {
     assert.ok(detail.classList.contains('pipeline-detail'));
     assert.ok(detail.classList.contains('mono'));
     const iconPath = icon.firstChild ? assertLineIcon(icon.firstChild) : null;
-    return [state, iconPath, label.textContent, detail.textContent, step.getAttribute('aria-current')];
+    return [state, iconPath, label.textContent, detail.textContent.replaceAll('\u00a0', ' '), step.getAttribute('aria-current')];
   }), [
     ['step-done', checkPath, '派单', '已派单', undefined],
     ['step-done', checkPath, 'Coder', '已结束', undefined],
@@ -821,6 +930,7 @@ test('Brief pipeline uses line icons and dots with labeled steps', async () => {
     ['step-current', null, '验证', '验证中', 'step'],
     ['step-idle', null, '人工定夺', '待处理', undefined],
   ]);
+  assert.equal(byClass(rail, 'pipeline-status')[2].textContent, '1 通过 ·\u00a01 失败');
   assert.equal(checkRow.open, true);
 
   app.result({ view: 'brief', task: { ...task, status: 'cancelled', events: [], active_round_prechecks: null } });
@@ -897,7 +1007,7 @@ test('Brief pipeline uses saved stage times and hides times on current and idle 
   await app.flush();
   const steps = pipelineSteps(app.root);
   assert.deepEqual(steps['验证'], timedStep('验证', '已通过', times.verify));
-  assert.equal(steps['验证'].detail, '已通过 · 16:44');
+  assert.equal(steps['验证'].time, '16:44');
   assert.deepEqual(steps.Reviewer, timedStep('Reviewer', '建议批准', times.reviewer));
   assert.deepEqual(steps['人工定夺'], { detail: '待你定夺', title: undefined, current: 'step' });
 
@@ -1330,7 +1440,7 @@ test('Brief pipeline falls back to old round events and leaves missing times bla
     Reviewer: timedStep('Reviewer', '建议返工', start + 300),
     '返工': timedStep('返工', '已转入返工', first.finished_at),
   });
-  assert.equal(steps['派单'].detail, '已派单 · 00:01');
+  assert.equal(steps['派单'].time, '00:01');
 
   app.result({ view: 'brief', task: {
     ...task, approval_history: [{

@@ -472,7 +472,7 @@ button, input, textarea, select {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 30px;
+  min-height: 32px;
   border-color: transparent;
   background: transparent;
   color: var(--secondary-text);
@@ -893,6 +893,9 @@ button, input, textarea, select {
   --live-event-bg: color-mix(in srgb, var(--tertiary) 45%, var(--panel));
 }
 
+.live-event.is-command-start { opacity: 0.68; }
+.live-event.is-command-start:hover { opacity: 1; }
+
 .live-event-rail {
   position: relative;
   align-self: stretch;
@@ -988,7 +991,7 @@ button, input, textarea, select {
   border-radius: 5px;
   background: color-mix(in srgb, var(--commit-color) 10%, var(--surface));
   color: var(--commit-color);
-  font: 600 11.5px/1.25 var(--mono);
+  font: 600 12px/1.25 var(--mono);
 }
 
 .ctype.feat, .ctype.docs { --commit-color: var(--info-text); }
@@ -1025,7 +1028,7 @@ button, input, textarea, select {
 
 .task-id {
   color: var(--meta-text);
-  font-size: 11.5px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -1317,9 +1320,14 @@ button, input, textarea, select {
 }
 
 .pipeline-detail {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
   font-size: 12px;
   color: var(--meta-text);
 }
+
+.pipeline-time { white-space: nowrap; }
 
 .brief-panel {
   display: grid;
@@ -1646,17 +1654,52 @@ button, input, textarea, select {
 .diff-stat > summary:hover { background: var(--panel-head); }
 .diff-stat:not([open]) > summary > svg { transform: rotate(-90deg); }
 .diff-stat-totals {
+  gap: 4px;
   margin-inline-start: auto;
   white-space: nowrap;
 }
-.diff-stat[open] > summary > .diff-stat-totals { display: none; }
-.diff-stat > .raw-pre {
+.diff-stat .raw-pre {
   padding: 8px 10px;
   border: 0;
   border-top: 1px solid var(--hairline);
   border-radius: 0 0 8px 8px;
   white-space: pre;
 }
+
+.diff-stat-list {
+  margin: 0;
+  padding: 4px 6px;
+  border-top: 1px solid var(--hairline);
+  list-style: none;
+}
+
+.diff-stat-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto clamp(32px, 9vw, 56px);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: start;
+}
+
+button.diff-stat-row { cursor: pointer; }
+button.diff-stat-row:hover { background: var(--surface-hover); }
+.diff-stat-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-stat-count { color: var(--secondary-text); font-variant-numeric: tabular-nums; }
+.diff-stat-bar {
+  display: flex;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+}
+.diff-stat-add { background: var(--ok-border); }
+.diff-stat-del { background: var(--danger-border); }
 
 .diff-toolbar, .diff-toolbar-group, .diff-file-chips {
   display: flex;
@@ -1678,6 +1721,8 @@ button, input, textarea, select {
 .diff-picker { max-width: 100%; color: var(--secondary-text); }
 .diff-picker .select-input { min-width: 0; border-color: var(--hairline-strong); }
 .diff-toolbar .btn { border-color: var(--hairline-strong); }
+.diff-mode-tabs { flex-wrap: nowrap; }
+.diff-mode-tabs .seg-tab { white-space: nowrap; }
 
 .diff-file-chips {
   padding: 0 0 8px;
@@ -1747,7 +1792,7 @@ button, input, textarea, select {
   border: 1px solid var(--hairline);
   border-radius: 4px;
   background: var(--surface);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
 }
 
@@ -1806,7 +1851,15 @@ button, input, textarea, select {
   vertical-align: top;
 }
 
-.split .diff-code { width: 50%; }
+.diff-table.diff-split {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.diff-split .diff-ln-col { width: 42px; }
+.diff-split .diff-ln { padding-inline: 2px; white-space: normal; }
+.diff-split :is(.diff-code, .diff-hunk-row td) { white-space: pre-wrap; }
+.diff-split td { overflow-wrap: anywhere; }
 .split-div { border-left: 1px solid var(--border); }
 .split-empty { background: var(--panel); }
 
@@ -1839,6 +1892,15 @@ button, input, textarea, select {
 
 .diff-line:is(.add, .del) .diff-sign, .diff-code:is(.split-add, .split-del) {
   box-shadow: inset 2px 0 var(--diff-change-line);
+}
+
+@media (width >= 640px) {
+  .event-item { grid-template-columns: 8ch minmax(156px, auto) minmax(0, 1fr); }
+  .event-item > .pill {
+    justify-self: start;
+    max-width: 156px;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (width < 480px) {

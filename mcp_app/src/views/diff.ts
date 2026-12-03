@@ -4,14 +4,91 @@ import { el, type FileClickHandler } from "../markdown";
 import type { HarnessRpc } from "../rpc";
 import type { DiffLine, DiffPayload, ParsedDiffFile } from "../types";
 
+const DIFF_STAT_TOTALS = /^\d+ files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$/;
+const GIT_PATH_ESCAPES: Record<string, string> = {
+  '"': '"', "\\": "\\", a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v",
+};
+
 export function renderDiffStatSummary(stat: string): HTMLSpanElement | null {
   const lastLine = stat.slice(stat.lastIndexOf("\n") + 1).trim();
-  const totals = lastLine.match(/^\d+ files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$/);
+  const totals = lastLine.match(DIFF_STAT_TOTALS);
   if (!totals) return null;
 
   const [, additions, deletions] = totals;
   if (!additions && !deletions) return null;
-  return el("span", "pill muted mono diff-stat-totals", `+${additions ?? "0"} / -${deletions ?? "0"}`);
+  const badge = el("span", "pill muted mono diff-stat-totals");
+  badge.append(
+    el("span", "stat-add", `+${additions ?? "0"}`),
+    document.createTextNode(" / "),
+    el("span", "stat-del", `-${deletions ?? "0"}`),
+  );
+  return badge;
+}
+
+function resolveDiffStatPath(path: string, files: string[]): string | undefined {
+  if (files.includes(path)) return path;
+
+  // Git may abbreviate renames as src/{old => new}.ts or elide a long path's prefix.
+  const quotedPath = /^"((?:[^"\\]|\\.)*)"$/;
+  const rename = path.match(/^(.*)\{[^{}]* => ([^{}]*)\}(.*)$/);
+  const arrow = path.lastIndexOf(" => ");
+  const destination = rename ? rename[1] + rename[2] + rename[3]
+    : arrow >= 0 && !quotedPath.test(path) ? path.slice(arrow + 4) : path;
+  const shortened = destination.startsWith("...");
+  const quoted = destination.match(quotedPath)?.[1];
+  const escaped = shortened && destination.endsWith('"') ? destination.slice(3, -1) : quoted;
+  const visible = escaped === undefined ? (shortened ? destination.slice(3) : destination)
+    : escaped.replace(/(?:\\[0-7]{3})+|\\(["\\abfnrtv])/g, (escape, char?: string) => {
+      if (char) return GIT_PATH_ESCAPES[char];
+      return new TextDecoder().decode(Uint8Array.from(escape.slice(1).split("\\"), (octal) => parseInt(octal, 8)));
+    });
+  if (!shortened) return visible;
+  const matches = files.filter((file) => file.endsWith(visible));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function renderDiffStatBody(
+  statText: string, onSelectFile: (path: string) => void, files: string[] = [],
+): HTMLElement {
+  const lines = statText.split(/\r?\n/);
+  const firstFile = lines[0].startsWith("Commits on branch ") ? lines.indexOf("") + 1 : 0;
+  const lastLine = lines.at(-1)?.trim() ?? "";
+  const fileLines = lines.slice(firstFile, DIFF_STAT_TOTALS.test(lastLine) ? -1 : undefined);
+  if (!fileLines.length) return el("pre", "raw-pre", statText);
+
+  const list = el("ul", "diff-stat-list");
+  for (const [index, line] of fileLines.entries()) {
+    const entry = line.match(/^(.+)\s+\|\s+(?:(\d+)(?:\s+([+-]+))?|(Bin\s+.+))\s*$/);
+    if (!entry) return el("pre", "raw-pre", statText);
+    const [, name, count, marks, binary] = entry;
+    const displayPath = name.trim();
+    const path = resolveDiffStatPath(displayPath, files);
+    const item = list.appendChild(el("li"));
+    const button = path ? el("button", "diff-stat-row mono") : null;
+    if (button && path) {
+      button.type = "button";
+      button.id = `diff-stat-file-${index}`;
+      button.addEventListener("click", () => onSelectFile(path));
+    }
+    const row = item.appendChild(button ?? el("span", "diff-stat-row mono"));
+    const label = row.appendChild(el("span", "diff-stat-path", path ?? displayPath));
+    label.title = displayPath;
+    row.appendChild(el("span", "diff-stat-count", binary?.trimEnd() ?? count));
+    if (marks) {
+      const bar = row.appendChild(el("span", "diff-stat-bar"));
+      bar.setAttribute("aria-hidden", "true");
+      const added = marks.replaceAll("-", "").length;
+      if (added) bar.appendChild(el("span", "diff-stat-add")).style.flexGrow = String(added);
+      if (added < marks.length) {
+        bar.appendChild(el("span", "diff-stat-del")).style.flexGrow = String(marks.length - added);
+      }
+    }
+  }
+
+  if (!firstFile) return list;
+  const body = el("div");
+  body.append(el("pre", "raw-pre", lines.slice(0, firstFile - 1).join("\n")), list);
+  return body;
 }
 
 function statusBadgeLetter(status: string): string {
@@ -80,7 +157,9 @@ function buildUnifiedTable(file: ParsedDiffFile): HTMLTableElement {
 }
 
 function buildSplitTable(file: ParsedDiffFile): HTMLTableElement {
-  const table = el("table", "diff-table split");
+  const table = el("table", "diff-table diff-split");
+  const columns = table.appendChild(el("colgroup"));
+  columns.append(el("col", "diff-ln-col"), el("col"), el("col", "diff-ln-col"), el("col"));
   const tbody = document.createElement("tbody");
   for (const hunk of file.hunks || []) {
     const hRow = el("tr", "diff-hunk-row");
@@ -239,14 +318,20 @@ export function renderLazyDiffPanel(
   refreshBtn.disabled = diffState.loading.has(selectedFile);
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", reload);
-  const modeBtn = el("button", "btn btn-sm icon-label");
-  modeBtn.append(icons.code(), document.createTextNode(diffState.viewMode === "unified" ? "单栏视图" : "双栏视图"));
-  modeBtn.type = "button";
-  modeBtn.addEventListener("click", () => {
-    diffState.viewMode = diffState.viewMode === "unified" ? "split" : "unified";
-    onRerender();
-  });
-  rightControls.appendChild(modeBtn);
+  const modeTabs = rightControls.appendChild(el("div", "diff-mode-tabs seg-tabs"));
+  modeTabs.setAttribute("role", "group");
+  modeTabs.setAttribute("aria-label", "切换代码视图");
+  for (const [mode, label] of [["unified", "单栏"], ["split", "双栏"]] as const) {
+    const button = modeTabs.appendChild(el("button", "seg-tab", label));
+    button.type = "button";
+    button.id = `diff-mode-${mode}`;
+    button.setAttribute("aria-pressed", String(diffState.viewMode === mode));
+    button.addEventListener("click", () => {
+      if (diffState.viewMode === mode) return;
+      diffState.viewMode = mode;
+      onRerender();
+    });
+  }
 
   const copyBtn = el("button", "btn btn-sm", "复制 Diff");
   copyBtn.type = "button";

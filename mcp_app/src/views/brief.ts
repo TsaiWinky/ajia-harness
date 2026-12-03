@@ -28,7 +28,7 @@ import type {
   TaskRecord,
   TaskRound,
 } from "../types";
-import { createLazyDiffState, renderDiffStatSummary, renderLazyDiffPanel, type LazyDiffState } from "./diff";
+import { createLazyDiffState, renderDiffStatBody, renderDiffStatSummary, renderLazyDiffPanel, type LazyDiffState } from "./diff";
 import {
   renderPhaseClock,
   renderUsageLedger,
@@ -290,7 +290,8 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
     const kind = Object.hasOwn(ACTIVITY_LABELS, item.kind) ? item.kind : null;
     const label = kind ? ACTIVITY_LABELS[kind] : "活动";
     const source = Object.hasOwn(ACTIVITY_SOURCES, item.source) ? ACTIVITY_SOURCES[item.source] : item.source;
-    const row = list.appendChild(el("li", "live-event"));
+    const commandStart = item.kind === "command" && item.summary.startsWith("执行命令 ");
+    const row = list.appendChild(el("li", `live-event${commandStart ? " is-command-start" : ""}`));
     const rail = row.appendChild(el("span", "live-event-rail"));
     const icon = rail.appendChild(el("span", `live-event-icon kind-${item.kind}`));
     icon.title = `${label} · ${source}`;
@@ -337,7 +338,9 @@ function renderPipeline(
     if (renderIcon) icon.appendChild(renderIcon());
     const text = item.appendChild(el("span", "pipeline-text"));
     text.appendChild(el("strong", "", label));
-    text.appendChild(el("span", "pipeline-detail mono", shortTime ? `${detail} · ${shortTime}` : detail));
+    const description = text.appendChild(el("span", "pipeline-detail mono"));
+    description.appendChild(el("span", "pipeline-status", detail.replaceAll(" · ", " ·\u00a0")));
+    if (shortTime) description.appendChild(el("time", "pipeline-time", shortTime));
   };
 
   const outcome = isCurrent ? task.status : active.outcome;
@@ -1309,6 +1312,7 @@ export function renderBriefView(
 ): void {
   const focused = document.activeElement;
   const focusedTab = focused?.classList.contains("pr-tab") ? focused.id : null;
+  const focusedDiffControl = focused?.closest(".diff-mode-tabs, .diff-stat-list") ? focused.id : null;
   root.replaceChildren();
   const payload = state.payload;
 
@@ -1466,11 +1470,16 @@ export function renderBriefView(
       label.append(icons.chevronDown(), document.createTextNode("变更统计"));
       const totals = renderDiffStatSummary(statText);
       if (totals) label.appendChild(totals);
-      stat.appendChild(el("pre", "raw-pre", statText));
+      stat.appendChild(renderDiffStatBody(statText, (file) => {
+        state.diffStatOpen = stat.open;
+        diffState.selectedFile = file;
+        cb.onRerender();
+      }, files));
     }
     renderLazyDiffPanel(panel.appendChild(el("div", "diff-panel")), diffState, files, cb.rpc, cb.onRerender, {
       host: cb.host, onOpenFile: handleOpenFile, onNotice: setNotice,
     });
+    if (focusedDiffControl) document.getElementById(focusedDiffControl)?.focus({ preventScroll: true });
     return;
   }
 
