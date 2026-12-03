@@ -241,12 +241,10 @@ function resolveRound(task: TaskRecord, approval: ApprovalRecord | null, selecte
 }
 
 type PipelineState = "done" | "current" | "warn" | "stopped" | "idle";
-const PIPELINE_ICONS: Record<PipelineState, string> = {
-  done: "✓",
-  warn: "!",
-  current: "●",
-  stopped: "✕",
-  idle: "○",
+const PIPELINE_ICONS: Partial<Record<PipelineState, () => SVGSVGElement>> = {
+  done: icons.check,
+  warn: icons.alertTriangle,
+  stopped: icons.x,
 };
 
 function renderActivityIcon(kind: LiveActivityItem["kind"]): SVGSVGElement {
@@ -333,7 +331,10 @@ function renderPipeline(
         item.title = `${label} · ${detail}（完成于 ${exactTime}）`;
       }
     }
-    item.appendChild(el("span", "pipeline-icon", PIPELINE_ICONS[state])).setAttribute("aria-hidden", "true");
+    const icon = item.appendChild(el("span", "pipeline-icon"));
+    icon.setAttribute("aria-hidden", "true");
+    const renderIcon = PIPELINE_ICONS[state];
+    if (renderIcon) icon.appendChild(renderIcon());
     const text = item.appendChild(el("span", "pipeline-text"));
     text.appendChild(el("strong", "", label));
     text.appendChild(el("span", "pipeline-detail mono", shortTime ? `${detail} · ${shortTime}` : detail));
@@ -624,8 +625,8 @@ function renderChecksCard(
   if (!prechecks && !preflight && !verification && !hasReview) return;
 
   const card = container.appendChild(el("section", "brief-section checks-card"));
-  const header = card.appendChild(el("div", "checks-head"));
-  header.appendChild(el("h3", "brief-section-title", "自动化检查"));
+  card.appendChild(el("h3", "brief-section-title", "自动化检查"));
+  const list = card.appendChild(el("div", "check-list"));
 
   const attachButton = (label: string, getText: () => string) => {
     const button = el("button", "btn btn-xs", "附带给对话");
@@ -652,7 +653,7 @@ function renderChecksCard(
     duration?: number;
     getText: () => string;
   }): HTMLElement => {
-    const row = card.appendChild(el("details", `check-row tone-${options.tone}`));
+    const row = list.appendChild(el("details", `check-row tone-${options.tone}`));
     row.open = openRows[key] ?? options.defaultOpen;
     let lastOpen = row.open;
     row.addEventListener("toggle", () => {
@@ -950,7 +951,8 @@ function renderPendingApproval(
   const mergeError = task.merge_error?.trim();
   const skipArmed = state.skipReviewApprovalId === approval.approval_id;
   const spot = root.appendChild(el("section", "card spotlight tone-warn is-pending"));
-  const titleGroup = spot.appendChild(el("div", "pill-row spotlight-head"));
+  const toolbar = spot.appendChild(el("div", "row-between spotlight-toolbar"));
+  const titleGroup = toolbar.appendChild(el("div", "pill-row spotlight-head"));
   titleGroup.appendChild(el("h2", "card-title", "待定夺焦点"));
   titleGroup.appendChild(el("span", "pill status-pill warn", DECISION_LABELS[approval.status] || approval.status));
   if (typeof approval.remaining_sec === "number") {
@@ -1058,7 +1060,7 @@ function renderPendingApproval(
     button.addEventListener("click", () => void submitDecision("rework", `请修复合入失败的原因。\n${mergeError}`));
   }
 
-  const actions = spot.appendChild(el("div", "action-row decision-actions"));
+  const actions = toolbar.appendChild(el("div", "action-row decision-actions"));
   if (reviewBypassed && approval.can_continue_review) {
     const continueBtn = actions.appendChild(iconButton("btn btn-success", "放行并继续验证/审查", icons.shieldCheck()));
     continueBtn.disabled = state.submitting;
@@ -1277,8 +1279,7 @@ function renderChangedFiles(
 ): void {
   if (!files.length) return;
   const section = container.appendChild(el("section", "brief-section"));
-  const title = section.appendChild(el("h3", "brief-section-title", "变更文件"));
-  title.appendChild(el("span", "count-badge", files.length));
+  section.appendChild(el("h3", "brief-section-title", `变更文件 · ${files.length}`));
   const list = section.appendChild(el("ul", "brief-file-list"));
   for (const path of files) {
     const row = list.appendChild(el("li", "brief-file-row"));
@@ -1375,7 +1376,8 @@ export function renderBriefView(
     badge.setAttribute("aria-hidden", "true");
     if (commit.scope) badge.title = `${commit.type}(${commit.scope})`;
   }
-  titleRow.appendChild(el("h1", "top-title title", title));
+  const heading = titleRow.appendChild(el("h1", "top-title title", commit?.subject ?? title));
+  heading.title = title;
   const subPills = titleWrap.appendChild(el("div", "pill-row brief-meta"));
   subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
   subPills.appendChild(el("span", "pill mono muted", task.task_id));
@@ -1409,7 +1411,11 @@ export function renderBriefView(
     });
     headerRight.appendChild(expandBtn);
   }
-  const refreshBtn = iconButton("btn btn-sm dashboard-action refresh-action", "刷新", icons.refresh());
+  const refreshBtn = el("button", "btn btn-sm dashboard-action refresh-action");
+  refreshBtn.type = "button";
+  refreshBtn.title = "刷新";
+  refreshBtn.setAttribute("aria-label", "刷新");
+  refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
   headerRight.appendChild(refreshBtn);
 
@@ -1469,7 +1475,7 @@ export function renderBriefView(
   if (isLive) panel.appendChild(renderLiveActivity(task, true));
 
   const summaryCard = panel.appendChild(el("section", "card brief-overview"));
-  const sumTop = summaryCard.appendChild(el("div", "row-between"));
+  const sumTop = summaryCard.appendChild(el("div", "row-between brief-overview-head"));
   sumTop.appendChild(el("h2", "card-title", "执行概览"));
   if (hasOtherRounds) {
     const switcher = sumTop.appendChild(el("div", "pill-row brief-rounds"));
@@ -1492,19 +1498,19 @@ export function renderBriefView(
       switcher.appendChild(btn);
     }
   }
+  const roundLedger = renderUsageLedger(active.usage, active.duration_sec);
+  if (roundLedger) sumTop.appendChild(roundLedger);
+
   if (active.checkpoint_ref && task.worktree_path && task.worktree_exists &&
       ["waiting_for_approval", "failed", "cancelled"].includes(task.status) &&
       (!isCurrent || task.status !== "waiting_for_approval")) {
     summaryCard.appendChild(renderRollbackActions(task, active.round, isPending, state, cb));
   }
-  const roundLedger = renderUsageLedger(active.usage, active.duration_sec);
-  if (roundLedger) summaryCard.appendChild(roundLedger);
   const flow = summaryCard.appendChild(el("div", "brief-section brief-flow"));
   flow.appendChild(renderPipeline(task, approval, round));
   if (isCurrent && isLive && task.kind !== "cli_exec") {
     flow.appendChild(renderTaskProgress(task.status, task.progress));
   }
-
 
   const conclusion = summaryCard.appendChild(el("section", "brief-section brief-conclusion"));
   conclusion.appendChild(el("h3", "brief-section-title", "执行结论"));

@@ -173,7 +173,8 @@ function toggleCheck(row, open) {
 }
 
 test('Brief PR tabs precede the content, expose selection, and support keyboard navigation', async () => {
-  const label = 'feat(mcp-app): keep the full task title';
+  const subject = 'Show the clean task title';
+  const label = `feat(mcp-app): ${subject}`;
   const task = {
     task_id: 'pr-tabs', label, status: 'completed',
     approval: { status: 'approved', changed_files: ['src/a.ts'], diff_stat: 'src/a.ts | 2 +-\n1 file changed' },
@@ -203,10 +204,13 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
     assert.equal(node.getAttribute('aria-controls'), 'brief-panel');
     assertLineIcon(node.firstChild);
   }
-  const [title] = byClass(app.root, 'title');
+  const [titleRow] = byClass(app.root, 'brief-title-row');
+  const [badge, title] = titleRow.children;
+  assert.ok(badge.classList.contains('ctype'));
+  assert.equal(badge.textContent, 'feat');
   assert.equal(title.tag, 'h1');
-  assert.equal(title.textContent, label);
-  assert.equal(byClass(app.root, 'ctype')[0].textContent, 'feat');
+  assert.equal(title.textContent, subject);
+  assert.equal(title.title, label);
   assertSelected('overview');
   assert.match(panel().textContent, /执行说明.*任务目标/);
   assert.deepEqual(app.outgoing, []);
@@ -233,6 +237,20 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   tab('diff').fire('keydown', { key: 'Home' });
   assertSelected('overview');
   assert.deepEqual(app.outgoing, ['app_get_task_diff']);
+});
+
+test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping approval toolbar', () => {
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
+  assert.match(css, /\.pipeline\s*\{[^}]*display: grid;[^}]*grid-auto-flow: column;[^}]*overflow-x: auto;/);
+  assert.match(css, /\.pipeline-step:not\(:last-child\)::after\s*\{[^}]*top: 11px;[^}]*height: 1\.5px;/);
+  assert.match(css, /:is\(\.step-current, \.step-idle\) \.pipeline-icon::before\s*\{[^}]*border-radius: 50%;/);
+  assert.match(css, /\.step-current \.pipeline-icon::before\s*\{[^}]*background: currentColor;/);
+  assert.match(css, /\.dashboard-action\.refresh-action\s*\{[^}]*width: 32px;[^}]*height: 32px;/);
+  assert.match(css, /\.pr-tab\[aria-selected="true"\]\s*\{[^}]*border-bottom-color: var\(--text\);/);
+  assert.match(css, /\.pr-tab \.count-badge\s*\{[^}]*border: 0;[^}]*background: var\(--tertiary\);/);
+  assert.match(css, /\.row-between[^{}]*\{[^}]*flex-wrap: wrap;/);
+  assert.doesNotMatch(css, /\.decision-actions\s*\{[^}]*border-top:/);
+  assert.match(css, /\.rework-drawer\s*\{[^}]*border-top: 1px solid var\(--hairline\);[^}]*background: transparent;/);
 });
 
 test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
@@ -266,6 +284,13 @@ test('Brief changed-file rows open the matching lazy Diff, while the source butt
   app.result({ view: 'brief', task });
   await app.flush();
 
+  const [titleRow] = byClass(app.root, 'brief-title-row');
+  assert.equal(titleRow.children.length, 1);
+  assert.equal(titleRow.firstChild.textContent, task.task_id);
+  const [filesList] = byClass(app.root, 'brief-file-list');
+  const [sectionTitle] = byClass(filesList.parent, 'brief-section-title');
+  assert.equal(sectionTitle.textContent, '变更文件 · 2');
+  assert.equal(sectionTitle.childElementCount, 0);
   const rows = () => byClass(app.root, 'brief-file-row');
   assert.equal(rows().length, 2);
   const [, second] = rows();
@@ -399,7 +424,7 @@ test('Brief keeps the live stream above running and queued overviews and moves f
 
 test('Inline Brief shows the decision without PR tabs and expands directly to Diff', async () => {
   const approval = {
-    approval_id: 'inline-pr', status: 'pending', is_pending: true, changed_files: ['src/main.ts'],
+    approval_id: 'inline-pr', status: 'pending', is_pending: true, remaining_sec: 65, changed_files: ['src/main.ts'],
   };
   const task = { task_id: 'inline-pr', status: 'waiting_for_approval', approval };
   const app = mcpHarness(bundle, task);
@@ -408,9 +433,24 @@ test('Inline Brief shows the decision without PR tabs and expands directly to Di
   await app.flush();
   assert.ok(app.button('控制塔'));
   assert.equal(byClass(app.root, 'pr-tabs').length, 0);
-  assert.equal(byClass(app.root, 'spotlight').length, 1);
+  const [spotlight] = byClass(app.root, 'spotlight');
+  assert.ok(spotlight.classList.contains('is-pending'));
+  const [toolbar] = byClass(spotlight, 'spotlight-toolbar');
+  assert.ok(toolbar.classList.contains('row-between'));
+  const [head, decisionActions] = toolbar.children;
+  assert.ok(head.classList.contains('spotlight-head'));
+  assert.equal(byClass(head, 'countdown-pill')[0].textContent, '剩余 01:05');
+  assert.ok(decisionActions.classList.contains('decision-actions'));
   const actions = ['批准并合并', '打回返工', '否定并丢弃'];
-  assert.equal(new Set(actions.map(label => assertLineIcon(app.button(label).firstChild))).size, 3);
+  assert.deepEqual(decisionActions.children.map(button => button.textContent.trim()), actions);
+  assert.equal(new Set(decisionActions.children.map(button => assertLineIcon(button.firstChild))).size, 3);
+  app.button('打回返工').fire('click');
+  const [openSpotlight] = byClass(app.root, 'spotlight');
+  const [drawer] = byClass(openSpotlight, 'rework-drawer');
+  assert.equal(drawer.parent, openSpotlight);
+  assert.equal(app.button('收起返工指引').getAttribute('aria-expanded'), 'true');
+  app.button('收起返工指引').fire('click');
+  assert.equal(byClass(app.root, 'rework-drawer').length, 0);
   assert.deepEqual(app.outgoing, []);
   app.button('展开代码 Diff（1 文件）').fire('click');
   await app.flush();
@@ -452,7 +492,7 @@ test('Brief toast shows status or alert and dismisses without replacing the acti
     dismiss.fire('click');
     assert.equal(byClass(app.root, 'toast-banner').length, 0);
     assert.equal(app.document.getElementById('brief-panel'), panel);
-    assert.equal(app.document.activeElement, app.button('刷新'));
+    assert.equal(app.document.activeElement, byClass(app.root, 'refresh-action')[0]);
   }
   assert.notEqual(icons[0], icons[1]);
 });
@@ -548,10 +588,20 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
   ]);
   assert.equal(byClass(header(), 'usage-ledger').length, 0);
   assertLineIcon(app.button('返回控制塔').firstChild);
-  assertLineIcon(app.button('刷新').firstChild);
+  const [refresh] = byClass(header(), 'refresh-action');
+  assert.equal(refresh.title, '刷新');
+  assert.equal(refresh.getAttribute('aria-label'), '刷新');
+  assert.equal(refresh.textContent, '');
+  assert.equal(refresh.children.length, 1);
+  assertLineIcon(refresh.firstChild);
   const [summary] = byClass(app.root, 'brief-overview');
-  assert.equal(byClass(summary, 'card-title')[0].textContent, '执行概览');
   const [roundLedger] = byClass(summary, 'usage-ledger');
+  const [overviewHead] = byClass(summary, 'brief-overview-head');
+  const [overviewTitle, roundsControl, ledger] = overviewHead.children;
+  assert.equal(overviewTitle.textContent, '执行概览');
+  assert.ok(overviewTitle.classList.contains('card-title'));
+  assert.deepEqual(roundsControl.children.map(button => button.textContent), ['最新', 'R1', 'R2', 'R3']);
+  assert.equal(ledger, roundLedger);
   assert.deepEqual(byClass(roundLedger, 'usage-entry').map(entry => entry.textContent), [
     'Coder 100 in · 20 out', 'Reviewer 50 in · 10 out',
   ]);
@@ -682,7 +732,7 @@ test('Brief live activity formats local midnight and Unix epoch, with a dash for
   }
 });
 
-test('Brief pipeline uses semantic glyphs and labeled steps on one rail', async () => {
+test('Brief pipeline uses line icons and dots with labeled steps', async () => {
   const task = {
     task_id: 'pipeline-task', kind: 'cli_exec', status: 'running',
     events: [{ event_type: 'host_verify_started' }],
@@ -694,30 +744,38 @@ test('Brief pipeline uses semantic glyphs and labeled steps on one rail', async 
   await app.flush();
 
   const [rail] = byClass(app.root, 'pipeline');
+  const [checkRow] = byClass(app.root, 'check-row');
+  const warnPath = assertLineIcon(byClass(checkRow, 'check-icon')[0].firstChild);
+  const checkPath = 'm3.25 8 3.1 3.1 6.4-6.2';
   assert.equal(rail.tag, 'ol');
   assert.equal(rail.getAttribute('aria-label'), '执行阶段');
   assert.deepEqual(rail.children.map(step => {
     assert.equal(step.tag, 'li');
-    const [icon] = byClass(step, 'pipeline-icon');
+    const [icon, text] = step.children;
+    assert.ok(icon.classList.contains('pipeline-icon'));
     assert.equal(icon.getAttribute('aria-hidden'), 'true');
-    const [text] = byClass(step, 'pipeline-text');
+    assert.equal(icon.textContent, '');
+    assert.ok(text.classList.contains('pipeline-text'));
+    const state = step.className.split(' ').find(name => name.startsWith('step-'));
     const [label, detail] = text.children;
     assert.equal(label.tag, 'strong');
     assert.ok(detail.classList.contains('pipeline-detail'));
     assert.ok(detail.classList.contains('mono'));
-    return [icon.textContent, label.textContent, detail.textContent, step.getAttribute('aria-current')];
+    const iconPath = icon.firstChild ? assertLineIcon(icon.firstChild) : null;
+    return [state, iconPath, label.textContent, detail.textContent, step.getAttribute('aria-current')];
   }), [
-    ['✓', '派单', '已派单', undefined],
-    ['✓', 'Coder', '已结束', undefined],
-    ['!', '增量静态预检', '1 通过 · 1 失败', undefined],
-    ['●', '验证', '验证中', 'step'],
-    ['○', '人工定夺', '待处理', undefined],
+    ['step-done', checkPath, '派单', '已派单', undefined],
+    ['step-done', checkPath, 'Coder', '已结束', undefined],
+    ['step-warn', warnPath, '增量静态预检', '1 通过 · 1 失败', undefined],
+    ['step-current', null, '验证', '验证中', 'step'],
+    ['step-idle', null, '人工定夺', '待处理', undefined],
   ]);
-  assert.equal(byClass(app.root, 'check-row')[0].open, true);
+  assert.equal(checkRow.open, true);
 
   app.result({ view: 'brief', task: { ...task, status: 'cancelled', events: [], active_round_prechecks: null } });
   await app.flush();
-  assert.equal(byClass(app.root, 'step-stopped')[0].firstChild.textContent, '✕');
+  const [stopped] = byClass(app.root, 'step-stopped');
+  assert.equal(assertLineIcon(stopped.firstChild.firstChild), 'm4 4 8 8m0-8-8 8');
   assert.equal(byClass(app.root, 'checks-card').length, 0);
 });
 
@@ -1277,8 +1335,12 @@ test('Brief groups all check evidence below the execution conclusion', async () 
   assert.equal(card.parent, coder.parent);
   assert.equal(card.parent.children.at(-2), coder);
   assert.match(coder.textContent, /执行结论.*Coder 原始交付说明/);
-  assert.equal(byClass(card, 'checks-head')[0].textContent, '自动化检查');
+  const [checkTitle, checkList] = card.children;
+  assert.equal(checkTitle.textContent, '自动化检查');
+  assert.ok(checkTitle.classList.contains('brief-section-title'));
+  assert.ok(checkList.classList.contains('check-list'));
   const rows = () => byClass(app.root, 'check-row');
+  assert.deepEqual(checkList.children, rows());
   const [precheck, preflight, host, reviewer] = rows();
   assert.deepEqual(rows().map(row => [row.tag, row.open, byClass(row, 'check-title')[0].textContent]), [
     ['details', false, '增量静态预检'], ['details', false, '提交预检'],
@@ -1400,7 +1462,7 @@ test('Brief check disclosure choices persist through polling and reset for anoth
   toggleCheck(rows()[0], false);
   app.button('最新').fire('click');
   assert.deepEqual(open(), [false, false]);
-  assert.equal(byClass(app.root, 'checks-head')[0].textContent, '自动化检查');
+  assert.equal(byClass(app.root, 'checks-card')[0].firstChild.textContent, '自动化检查');
   assert.equal(rows().length, 2);
 
   toggleCheck(rows()[0], true);
@@ -2865,7 +2927,7 @@ test('Returning to the dashboard while a brief is refreshing ignores the late br
   await app.flush();
   app.result({ view: 'brief', task });
   await app.flush();
-  app.button('刷新').fire('click');
+  byClass(app.root, 'refresh-action')[0].fire('click');
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_get_task_brief']);
   app.button('返回控制塔').fire('click');

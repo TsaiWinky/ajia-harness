@@ -506,18 +506,16 @@ button, input, textarea, select {
 }
 
 .dashboard-action.refresh-action {
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border-color: var(--hairline);
   background: var(--surface);
   color: var(--text);
 }
 
-.dashboard-header .refresh-action {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-}
-
-.dashboard-header :is(.prune-action, .refresh-action):hover:not(:disabled),
+.dashboard-header .prune-action:hover:not(:disabled),
+.dashboard-action.refresh-action:hover:not(:disabled),
 .auto-refresh[aria-pressed="false"]:hover {
   background: var(--surface-hover);
 }
@@ -1105,8 +1103,8 @@ button, input, textarea, select {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--warn-text) 18%, transparent);
 }
 
-.spotlight-head .card-title {
-  font-size: 17.5px;
+.spotlight-toolbar {
+  gap: 8px 16px;
 }
 
 .spotlight-head {
@@ -1135,8 +1133,6 @@ button, input, textarea, select {
 
 .decision-actions {
   gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid color-mix(in srgb, var(--warn-border) 38%, var(--divider));
 }
 
 .decision-actions .checkbox-label {
@@ -1174,6 +1170,9 @@ button, input, textarea, select {
   min-width: 0;
   flex-direction: column;
   gap: 8px;
+}
+
+.sub-box {
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -1182,7 +1181,9 @@ button, input, textarea, select {
 }
 
 .rework-drawer {
-  border-color: color-mix(in srgb, var(--warn-border) 64%, var(--border));
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+  background: transparent;
 }
 
 .rework-drawer .label {
@@ -1205,35 +1206,40 @@ button, input, textarea, select {
 .select-input { width: auto; }
 
 .pipeline {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(76px, 1fr);
+  gap: 4px;
   overflow-x: auto;
-  gap: 0;
   margin: 0;
   padding: 4px 2px;
   list-style: none;
 }
 
 .pipeline-step {
-  display: flex;
-  align-items: center;
+  position: relative;
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  min-width: 0;
+  gap: 6px;
+  text-align: center;
   color: var(--tone-text);
 }
 
-.pipeline-step:not(:last-child) { flex: 1 0 auto; }
-.pipeline-step:last-child { flex: 0 0 auto; }
-
 .pipeline-step:not(:last-child)::after {
   content: "";
-  flex: 1;
-  min-width: 16px;
-  height: 1px;
-  margin: 0 10px;
-  background: var(--divider);
+  position: absolute;
+  top: 11px;
+  left: calc(50% + 14px);
+  right: calc(-50% + 14px);
+  height: 1.5px;
+  transform: translateY(-50%);
+  background: var(--hairline-strong);
 }
 
 .pipeline-step.step-done:not(:last-child)::after {
-  background: color-mix(in srgb, var(--ok-border) 42%, var(--divider));
+  background: color-mix(in srgb, var(--ok-border) 42%, var(--hairline));
 }
 
 .pipeline-icon {
@@ -1243,11 +1249,25 @@ button, input, textarea, select {
   border-radius: 999px;
   display: inline-grid;
   place-items: center;
-  flex: none;
   background: color-mix(in srgb, var(--tone-bg) 66%, var(--surface));
   color: var(--tone-text);
-  font-size: 11.5px;
-  font-weight: 700;
+}
+
+.pipeline-icon > svg {
+  width: 13px;
+  height: 13px;
+}
+
+:is(.step-current, .step-idle) .pipeline-icon::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+
+.step-current .pipeline-icon::before {
+  background: currentColor;
 }
 
 .pipeline-step[aria-current="step"] .pipeline-icon {
@@ -1255,10 +1275,9 @@ button, input, textarea, select {
 }
 
 .pipeline-text {
-  display: flex;
-  flex-direction: column;
-  margin-inline-start: 7px;
-  white-space: nowrap;
+  display: grid;
+  gap: 2px;
+  line-height: 1.3;
 }
 
 .pipeline-step strong {
@@ -1271,8 +1290,8 @@ button, input, textarea, select {
 }
 
 .pipeline-detail {
-  font-size: 11.5px;
-  color: var(--secondary-text);
+  font-size: 11px;
+  color: var(--meta-text);
 }
 
 .brief-panel {
@@ -1281,27 +1300,37 @@ button, input, textarea, select {
   gap: 14px;
 }
 
-.brief-overview, .brief-activity-card { gap: 0; }
+.card.brief-overview {
+  gap: 0;
+  padding: 20px 22px;
+}
 
-.brief-overview > .row-between { padding-bottom: 10px; }
-.brief-overview > .usage-ledger { padding-bottom: 12px; }
+.brief-activity-card { gap: 0; }
+
+.brief-overview-head { padding-bottom: 14px; }
+.brief-overview-head .card-title {
+  margin-inline-end: auto;
+  font-size: 14px;
+}
+.brief-overview-head .usage-entry {
+  padding: 2px 6px;
+  font-size: 11px;
+}
 .brief-flow { display: grid; gap: 8px; }
 
 .brief-section {
   min-width: 0;
-  padding: 12px 0;
+  padding: 16px 0;
   border-top: 1px solid var(--hairline);
 }
 
 .brief-section:last-child { padding-bottom: 0; }
 .brief-section-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  margin: 0 0 7px;
-  font-size: 14px;
+  margin: 0 0 10px;
+  font-size: 12px;
   font-weight: 650;
+  letter-spacing: 0.03em;
+  color: var(--meta-text);
 }
 
 .brief-file-list {
@@ -1314,20 +1343,21 @@ button, input, textarea, select {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding-inline-end: 4px;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: 8px;
   cursor: pointer;
 }
 
-.brief-file-row + .brief-file-row { border-top: 1px solid var(--hairline); }
 .brief-file-row:is(:hover, :focus-within) {
-  background: color-mix(in srgb, var(--panel-head) 45%, var(--surface));
+  background: var(--surface-hover);
 }
 
 .brief-file-link {
   flex: 1;
   min-width: 0;
   min-height: 34px;
-  padding: 4px 7px;
+  padding: 4px 0;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -1351,13 +1381,13 @@ button, input, textarea, select {
   .brief-file-row:not(:hover, :focus-within) .brief-file-open { opacity: 0; }
 }
 
+.rich-text { line-height: 1.65; }
 .rich-text .md-p { margin: 0 0 6px; }
 .rich-text .md-p:last-child { margin-bottom: 0; }
 .rich-text .md-heading { margin: 8px 0 4px; font-size: 14.5px; }
 .rich-text .md-list { margin: 4px 0 6px; padding-left: 18px; }
 
 .rich-text code, .raw-pre {
-  background: var(--panel);
   font-family: var(--mono);
   font-size: 12.5px;
 }
@@ -1365,6 +1395,7 @@ button, input, textarea, select {
 .rich-text code {
   padding: 1px 4px;
   border-radius: 4px;
+  background: var(--tertiary);
 }
 
 .raw-pre {
@@ -1375,11 +1406,15 @@ button, input, textarea, select {
   white-space: pre-wrap;
   border: 1px solid var(--divider);
   border-radius: 6px;
+  background: var(--panel);
 }
 
-.check-row {
-  border-top: 1px solid var(--hairline);
+.check-list {
+  display: grid;
+  gap: 4px;
 }
+
+.check-row { min-width: 0; }
 
 .check-summary, .check-main, .check-meta, .check-result-head {
   display: flex;
@@ -1392,10 +1427,10 @@ button, input, textarea, select {
   padding: 7px 12px;
   list-style: none;
   cursor: pointer;
-  border-radius: 5px;
+  border-radius: 8px;
 }
 
-.check-summary:hover { background: color-mix(in srgb, var(--canvas) 50%, var(--surface)); }
+.check-summary:hover, .check-summary:focus-visible { background: var(--surface-hover); }
 .check-summary:focus-visible { outline-offset: -2px; }
 .check-summary::-webkit-details-marker { display: none; }
 
@@ -1420,7 +1455,7 @@ button, input, textarea, select {
 .check-body {
   display: grid;
   gap: 8px;
-  padding: 0 14px 12px 34px;
+  padding: 6px 12px 12px 34px;
 }
 
 .check-body .raw-pre {
@@ -1469,17 +1504,17 @@ button, input, textarea, select {
 .pr-tab:hover { background: var(--panel-head); }
 .pr-tab:focus-visible { outline-offset: -3px; }
 .pr-tab[aria-selected="true"] {
-  border-bottom-color: var(--info-text);
+  border-bottom-color: var(--text);
   color: var(--text);
   font-weight: 650;
 }
 
-.pr-tab .count-badge, .brief-section-title .count-badge {
+.pr-tab .count-badge {
   justify-content: center;
   min-width: 21px;
   padding: 0 5px;
-  border-color: var(--hairline);
-  background: var(--panel-head);
+  border: 0;
+  background: var(--tertiary);
   color: var(--secondary-text);
   font-size: 11px;
 }
@@ -1780,7 +1815,6 @@ button, input, textarea, select {
   .top-bar-left { flex-basis: 100%; }
   .decision-actions .checkbox-label { margin-inline-start: 0; }
   .check-summary { flex-wrap: wrap; gap: 4px 7px; }
-  .check-body { padding-inline-start: 12px; }
   .history-row {
     gap: 8px;
     padding-inline: 10px;
