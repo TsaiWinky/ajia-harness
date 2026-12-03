@@ -394,8 +394,11 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.diff-mode-tabs\s*\{[^}]*padding: 2px;[^}]*border-radius: 8px;[^}]*background: var\(--panel\);/);
   assert.match(css, /\.is-clamped::after\s*\{[^}]*linear-gradient\(transparent, var\(--surface\)\);[^}]*pointer-events: none;/);
   assert.match(css, /\.step-current \.pipeline-icon\s*\{\s*animation: pipeline-halo[^}]+infinite;/);
-  assert.match(css.split('@media (prefers-reduced-motion: reduce)').at(-1),
-    /\.step-current \.pipeline-icon\s*\{\s*animation: none;/);
+  assert.match(css, /\.approval-stamp\.is-stamping\s*\{\s*animation: approval-stamp-slam 380ms/);
+  assert.match(css, /@media \(width <= 540px\)\s*\{[^}]*min-height: 64px;[^}]*\}\s*\.approval-stamp svg\s*\{ width: 62px; height: 62px;/);
+  const reducedMotion = css.split('@media (prefers-reduced-motion: reduce)').at(-1);
+  assert.match(reducedMotion, /\.step-current \.pipeline-icon\s*\{\s*animation: none;/);
+  assert.match(reducedMotion, /\.approval-stamp\.is-stamping,[^{]*\{\s*animation: none;/);
   assert.doesNotMatch(css, /font(?:-size)?:[^;]*\b11\.5px/);
 });
 
@@ -632,6 +635,92 @@ test('A late Diff error stays with its file after switching to a different file'
   assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[0]);
 });
 
+test('Brief renders one circular approval stamp in the header for each resolved verdict', async () => {
+  const resolvedAt = new Date(2026, 10, 27, 16, 4, 5).getTime() / 1000;
+  const roundFinishedAt = new Date(2026, 10, 26, 15, 3, 4).getTime() / 1000;
+  const finishedAt = new Date(2026, 10, 25, 14, 2, 3).getTime() / 1000;
+  const cases = [
+    ['approved', '已批准', 'APPROVED', 'ok', { resolved_at: resolvedAt }, '2026-11-27 16:04:05'],
+    ['approved', '自动批准', 'AUTO PASS', 'ok', { resolved_at: null }, '2026-11-26 15:03:04',
+      { rounds: [{ round: 1, finished_at: roundFinishedAt, ai_review: { decision: 'auto_approved' } }] }],
+    ['approved', '自动批准', 'AUTO PASS', 'ok', {}, '2026-11-25 14:02:03',
+      { ai_review: { decision: 'auto_approved' }, rounds: [{ round: 1 }] }],
+    ['continued', '已放行', 'CONTINUED', 'ok', {}, '2026-11-25 14:02:03'],
+    ['rework', '已转返工', 'REWORK', 'warn', {}, '2026-11-25 14:02:03'],
+    ['rejected', '已否定', 'REJECTED', 'danger', {}, '2026-11-25 14:02:03'],
+    ['expired', '已过期', 'EXPIRED', 'muted', {}, '2026-11-25 14:02:03'],
+    ['pending', '已过期', 'EXPIRED', 'muted', {}, '2026-11-25 14:02:03'],
+    ['escalated', '升级人工定夺', 'ESCALATED', 'muted', {}, '', { finished_at: null }],
+    ['future_verdict', 'future_verdict', 'FUTURE_VER', 'muted', { resolved_at: 1e20 }, ''],
+  ];
+  const base = { task_id: 'stamp-task', status: 'completed', finished_at: finishedAt };
+  const app = mcpHarness(bundle, base);
+  await app.flush();
+  for (const [status, label, subtitle, tone, fields, fullTime, taskFields] of cases) {
+    const approval = { approval_id: 'stamp', status, is_pending: false, resolution_source: 'mcp_app_ui', ...fields };
+    app.result({ view: 'brief', task: { ...base, ...taskFields, approval } });
+    await app.flush();
+    const stamps = byClass(app.root, 'approval-stamp');
+    assert.equal(stamps.length, 1);
+    const [stamp] = stamps;
+    assert.ok(stamp.parent.classList.contains('has-approval-stamp'));
+    assert.ok(stamp.parent.parent.classList.contains('brief-header'));
+    assert.ok(stamp.classList.contains(`tone-${tone}`));
+    assert.equal(stamp.classList.contains('is-stamping'), false);
+    assert.equal(stamp.getAttribute('role'), 'img');
+    assert.equal(stamp.getAttribute('aria-label'), `审批结论：${label}`);
+    assert.equal(stamp.title, [`审批结论：${label}`, fullTime, 'mcp_app_ui'].filter(Boolean).join(' · '));
+    assert.doesNotMatch(app.root.textContent, /来源[:：]|mcp_app_ui/);
+    assert.equal(byClass(app.root, 'approval-resolved-strip').length, 0);
+    assert.ok(app.document.getElementById('brief-panel').firstChild.classList.contains('brief-overview'));
+
+    const [svg] = stamp.children;
+    assert.equal(svg.tag, 'svg');
+    assert.ok(descendants(svg).every(node => node.namespaceURI === 'http://www.w3.org/2000/svg'));
+    assert.deepEqual(['viewBox', 'width', 'height'].map(name => svg.getAttribute(name)), ['0 0 88 88', '76', '76']);
+    const [defs, ink] = svg.children;
+    const [filter] = defs.children;
+    assert.equal(filter.getAttribute('id'), 'approval-stamp-ink');
+    assert.equal(ink.getAttribute('filter'), 'url(#approval-stamp-ink)');
+    assert.deepEqual(filter.children.map(node => node.tag), ['feTurbulence', 'feDisplacementMap']);
+    assert.equal(filter.children[1].getAttribute('scale'), '0.85');
+    const [rings, text] = ink.children;
+    assert.deepEqual(rings.children.map(node => node.tag), ['circle', 'circle', 'path']);
+    assert.deepEqual(rings.children.slice(0, 2).map(ring => ring.getAttribute('r')), ['40', '35.5']);
+    assert.equal(rings.children[1].getAttribute('stroke-dasharray'), '2.2 2.2');
+    assert.equal(rings.children[2].getAttribute('d'), 'M12 33h64M12 55h64');
+    assert.deepEqual(text.children.map(node => [node.getAttribute('y'), node.textContent]), [
+      ['25.5', subtitle], ['49', label], ['67.5', fullTime.slice(-14, -3) || '★ ★ ★'],
+    ]);
+  }
+});
+
+test('Brief keeps the approval stamp visible across tabs and in inline mode', async () => {
+  const approval = { approval_id: 'stamp-tabs', status: 'approved', is_pending: false };
+  const task = { task_id: 'stamp-tabs', status: 'completed', approval };
+  const app = mcpHarness(bundle, task);
+  const assertHeaderStamp = () => {
+    const [header] = byClass(app.root, 'brief-header');
+    const [stamp] = byClass(header, 'approval-stamp');
+    assert.equal(stamp.getAttribute('aria-label'), '审批结论：已批准');
+    assert.equal(stamp.title, '审批结论：已批准');
+    assert.equal(byClass(app.root, 'approval-stamp').length, 1);
+    assert.equal(byClass(app.root, 'approval-resolved-strip').length, 0);
+  };
+  await app.flush();
+  app.result({ view: 'inline', task });
+  await app.flush();
+  assert.equal(byClass(app.root, 'pr-tabs').length, 0);
+  assertHeaderStamp();
+  app.button('展开完整简报').fire('click');
+  for (const tab of ['diff', 'activity', 'overview']) {
+    app.document.getElementById(`brief-tab-${tab}`).fire('click');
+    await app.flush();
+    assert.equal(app.document.getElementById(`brief-tab-${tab}`).getAttribute('aria-selected'), 'true');
+    assertHeaderStamp();
+  }
+});
+
 test('Brief keeps the live stream above running and queued overviews and moves finished activity into its tab', async () => {
   const timestamp = new Date(2026, 10, 27, 16, 4, 5).getTime() / 1000;
   const midnight = new Date(2026, 10, 28, 0, 1, 2).getTime() / 1000;
@@ -661,15 +750,16 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.equal(byClass(panel, 'live-activity').length, Number(live));
     assert.equal(panel.classList.contains('brief-activity-tab'), false);
     if (live) assert.equal(panel.firstChild.className, 'card live-activity');
-    if (pending || status === 'completed') {
+    if (pending) {
       assert.equal(byClass(panel.firstChild, 'status-pill')[0].title, 'mcp_app_ui');
-      assert.doesNotMatch(panel.firstChild.textContent, /来源:|mcp_app_ui/);
+      assert.ok(panel.firstChild.classList.contains('is-pending'));
     }
-    if (pending) assert.ok(panel.firstChild.classList.contains('is-pending'));
+    assert.equal(byClass(app.root, 'approval-stamp').length, status === 'completed' ? 1 : 0);
     if (status === 'completed') {
       assert.ok(panel.firstChild.classList.contains('approval-resolved-strip'));
-      assert.match(panel.firstChild.textContent, /已批准.*需人工核对/);
+      assert.equal(panel.firstChild.textContent, '升级人工原因：需人工核对');
     }
+    assert.doesNotMatch(panel.firstChild.textContent, /来源:|mcp_app_ui/);
     assert.equal(byClass(panel, 'brief-overview').length, 1);
 
     app.document.getElementById('brief-tab-activity').fire('click');
@@ -896,12 +986,19 @@ test('Brief unifies matching approval cancellations and translates known task er
   await app.flush();
   for (const [status, approvalStatus, error, expected, unified] of cases) {
     const approval = approvalStatus ? { approval_id: 'approval-cancelled', status: approvalStatus, is_pending: false } : null;
+    if (unified && approvalStatus === 'rejected') approval.escalation_reason = '需人工核对';
     app.result({ view: 'brief', task: { ...base, status, error, approval } });
     await app.flush();
-    const [strip] = byClass(app.root, 'approval-resolved-strip');
+    const strips = byClass(app.root, 'approval-resolved-strip');
+    const [strip] = strips;
     const alerts = byClass(app.root, 'alert').filter(alert => alert.classList.contains('danger'));
-    assert.equal(Boolean(strip), Boolean(approvalStatus));
+    assert.equal(strips.length, Number(unified));
     assert.equal(alerts.length, unified ? 0 : 1);
+    const stamps = byClass(app.root, 'approval-stamp');
+    assert.equal(stamps.length, Number(Boolean(approvalStatus)));
+    if (approvalStatus) {
+      assert.equal(stamps[0].getAttribute('aria-label'), approvalStatus === 'rejected' ? '审批结论：已否定' : '审批结论：已过期');
+    }
     const message = unified ? strip : alerts[0];
     assert.ok(message.textContent.includes(expected));
     if (expected !== error) assert.ok(!message.textContent.includes(error));
@@ -910,6 +1007,9 @@ test('Brief unifies matching approval cancellations and translates known task er
       assert.ok(descendants(unified ? strip : alerts[0].parent).includes(button));
     }
     if (unified) {
+      assert.doesNotMatch(strip.textContent, /审批结论/);
+      assert.equal(byClass(strip, 'status-pill').length, 0);
+      if (approval.escalation_reason) assert.match(strip.textContent, /升级人工原因：需人工核对/);
       app.button(approvalStatus === 'rejected' ? '重新执行' : '继续执行').fire('click');
       await app.flush();
     }
@@ -2419,7 +2519,8 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   const [strip] = byClass(app.root, 'approval-resolved-strip');
   assert.equal(byClass(app.root, 'spotlight').length, 0);
   assert.equal(byClass(strip, 'approval-evidence')[0].textContent, `升级人工原因：${reason}`);
-  assertLineIcon(strip.firstChild);
+  assert.equal(strip.textContent, `升级人工原因：${reason}`);
+  assert.equal(byClass(app.root, 'approval-stamp').length, 1);
 
   app.result({ view: 'dashboard', tasks: [task, completed] });
   await app.flush();
@@ -3586,6 +3687,7 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
     const resolved = {
       ...task, status: taskStatus,
       approval: approvalStatus ? { ...approval, status: approvalStatus, is_pending: false } : undefined,
+      error: decision === 'reject' ? 'approval_rejected' : undefined,
     };
     let finishDecision, finishNotification, finishRefresh, finishStaleRefresh;
     const decisionResponse = new Promise(resolve => { finishDecision = resolve; });
@@ -3684,13 +3786,22 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
     assert.equal(renderCount, beforeSubmit + 3);
     assert.equal(byClass(app.root, 'is-settled').length, 0);
     if (approvalStatus) {
+      const [stamp] = byClass(app.root, 'approval-stamp');
+      assert.ok(stamp.classList.contains('is-stamping'));
+      assert.match(stamp.textContent, decision === 'approve' ? /已批准/ : /已否定/);
       const [strip] = byClass(app.root, 'approval-resolved-strip');
-      assert.ok(strip.classList.contains('is-entering'));
-      assert.match(strip.textContent, decision === 'approve' ? /已批准/ : /已否定/);
+      assert.equal(Boolean(strip), decision === 'reject');
+      if (strip) {
+        assert.ok(strip.classList.contains('is-entering'));
+        assert.match(strip.textContent, /已否定并丢弃/);
+      }
       checkNoSubjectField();
       byClass(app.root, 'refresh-action')[0].fire('click');
       await app.flush();
-      assert.equal(byClass(app.root, 'approval-resolved-strip')[0].classList.contains('is-entering'), false);
+      assert.equal(byClass(app.root, 'approval-stamp')[0].classList.contains('is-stamping'), false);
+      if (strip) assert.equal(byClass(app.root, 'approval-resolved-strip')[0].classList.contains('is-entering'), false);
+    } else {
+      assert.equal(byClass(app.root, 'approval-stamp').length, 0);
     }
     assert.equal(byClass(app.root, 'decision-actions').length, 0);
   });

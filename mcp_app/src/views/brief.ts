@@ -110,6 +110,14 @@ const DECISION_LABELS: Record<string, string> = {
   expired: "已过期",
 };
 
+const APPROVAL_STAMP_VERDICTS = new Map([
+  ["approved", { label: "已批准", subtitle: "APPROVED", tone: "ok" }],
+  ["continued", { label: "已放行", subtitle: "CONTINUED", tone: "ok" }],
+  ["rework", { label: "已转返工", subtitle: "REWORK", tone: "warn" }],
+  ["rejected", { label: "已否定", subtitle: "REJECTED", tone: "danger" }],
+  ["expired", { label: "已过期", subtitle: "EXPIRED", tone: "muted" }],
+]);
+
 const APPROVAL_STEPS: Record<ApprovalDecision, { button: string; active: string; outcome: string }> = {
   approve: { button: "正在合并…", active: "正在批准并合并变更到目标分支…", outcome: "已批准并合并变更到目标分支。" },
   rework: { button: "正在打回返工…", active: "正在提交返工指引…", outcome: "已打回返工，工作树与 CLI 会话已保留。" },
@@ -1245,19 +1253,60 @@ function renderPendingApproval(
   }
 }
 
-function renderResolvedApproval(
-  root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, status: string, review: AiReview | null | undefined,
-  animate: boolean
-): HTMLElement {
-  const tone = ["approved", "continued"].includes(status) ? "ok" : status === "rework" ? "warn" : "danger";
-  const strip = root.appendChild(el("div", `approval-resolved-strip${animate ? " is-entering" : ""}`));
-  strip.appendChild(icons.shieldCheck());
-  strip.appendChild(el("span", "approval-label", "审批结论"));
-  const pill = strip.appendChild(el("span", `pill status-pill ${tone}`, DECISION_LABELS[status] || status));
-  if (approval.resolution_source) pill.title = approval.resolution_source;
-  const reason = resolveExplicitEscalationReason(task, approval, review);
-  if (reason) strip.appendChild(el("span", "approval-evidence", `升级人工原因：${reason}`));
-  return strip;
+function renderApprovalStamp(
+  task: TaskRecord & { finished_at?: number | null }, active: TaskRound, approval: ApprovalRecord,
+  status: string, animate: boolean
+): HTMLSpanElement {
+  const autoApproved = status === "approved" &&
+    (active.ai_review?.decision === "auto_approved" || task.ai_review?.decision === "auto_approved");
+  const { label, subtitle, tone } = autoApproved
+    ? { label: "自动批准", subtitle: "AUTO PASS", tone: "ok" }
+    : APPROVAL_STAMP_VERDICTS.get(status) ?? {
+      label: Object.hasOwn(DECISION_LABELS, status) ? DECISION_LABELS[status] : status,
+      subtitle: status.toUpperCase().slice(0, 10),
+      tone: "muted",
+    };
+  const verdict = `审批结论：${label}`;
+  const fullTime = formatFullDateTime(approval.resolved_at ?? active.finished_at ?? task.finished_at);
+  const stamp = el("span", `approval-stamp tone-${tone}${animate ? " is-stamping" : ""}`);
+  stamp.setAttribute("role", "img");
+  stamp.setAttribute("aria-label", verdict);
+  stamp.title = [verdict, fullTime, approval.resolution_source].filter(Boolean).join(" · ");
+
+  function appendSvg<K extends keyof SVGElementTagNameMap>(parent: Node, tag: K, attributes: Record<string, string>) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    return parent.appendChild(node);
+  }
+
+  const svg = appendSvg(stamp, "svg", { viewBox: "0 0 88 88", width: "76", height: "76", "aria-hidden": "true" });
+  const defs = appendSvg(svg, "defs", {});
+  const filterId = "approval-stamp-ink";
+  const filter = appendSvg(defs, "filter", { id: filterId });
+  appendSvg(filter, "feTurbulence", { type: "fractalNoise", baseFrequency: "0.55", numOctaves: "2", result: "grain" });
+  appendSvg(filter, "feDisplacementMap", {
+    in: "SourceGraphic", in2: "grain", scale: "0.85", xChannelSelector: "R", yChannelSelector: "G",
+  });
+  const ink = appendSvg(svg, "g", { filter: `url(#${filterId})` });
+  const rings = appendSvg(ink, "g", { fill: "none", stroke: "currentColor" });
+  appendSvg(rings, "circle", { cx: "44", cy: "44", r: "40", "stroke-width": "2.4" });
+  appendSvg(rings, "circle", {
+    cx: "44", cy: "44", r: "35.5", "stroke-width": "1", "stroke-dasharray": "2.2 2.2", opacity: "0.72",
+  });
+  appendSvg(rings, "path", { d: "M12 33h64M12 55h64", "stroke-width": "1.2", opacity: "0.82" });
+
+  const text = appendSvg(ink, "g", { fill: "currentColor", "text-anchor": "middle" });
+  appendSvg(text, "text", { class: "approval-stamp-subtitle", x: "44", y: "25.5" }).textContent = subtitle;
+  const verdictText = appendSvg(text, "text", { class: "approval-stamp-verdict", x: "44", y: "49" });
+  verdictText.textContent = label;
+  if (label.length > 5) {
+    verdictText.setAttribute("textLength", "60");
+    verdictText.setAttribute("lengthAdjust", "spacingAndGlyphs");
+  }
+  // Drop the year and seconds to fit the date inside the inner ring.
+  appendSvg(text, "text", { class: "approval-stamp-time", x: "44", y: "67.5" }).textContent =
+    fullTime.slice(-14, -3) || "★ ★ ★";
+  return stamp;
 }
 
 function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
@@ -1495,6 +1544,8 @@ export function renderBriefView(
   }
   const approval = payload.approval ?? task.approval ?? null;
   const isPending = Boolean(approval && approval.is_pending);
+  const resolvedStatus = approval?.status && !isPending ? visibleApprovalStatus(approval) : null;
+  const animateResolved = state.animateResolved;
   const tone = statusTone(task.status);
   const isLive = task.status === "running" || task.status === "queued";
   const spec = task.cli_spec || {};
@@ -1576,6 +1627,11 @@ export function renderBriefView(
     }
   }
   if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));
+  if (approval && resolvedStatus !== null) {
+    titleWrap.classList.add("has-approval-stamp");
+    titleWrap.appendChild(renderApprovalStamp(task, active, approval, resolvedStatus, animateResolved));
+  }
+  state.animateResolved = false;
 
   if (state.inlineMode) {
     const expandBtn = el("button", "btn btn-sm", "展开完整简报");
@@ -1653,18 +1709,22 @@ export function renderBriefView(
   let recoveryMessage: string | undefined;
   if (approval && isPending) {
     renderPendingApproval(panel, task, approval, active.ai_review, state, cb);
-  } else if (approval) {
-    const status = visibleApprovalStatus(approval);
-    const strip = renderResolvedApproval(panel, task, approval, status, active.ai_review, state.animateResolved);
+  } else if (approval && resolvedStatus !== null) {
+    const reason = resolveExplicitEscalationReason(task, approval, active.ai_review);
     const error = task.error?.trim();
-    if (task.status === "cancelled" && ((status === "rejected" && error === "approval_rejected") ||
-        (status === "expired" && error === "approval_expired"))) {
+    if (task.status === "cancelled" && ((resolvedStatus === "rejected" && error === "approval_rejected") ||
+        (resolvedStatus === "expired" && error === "approval_expired"))) {
       recoveryMessage = TASK_ERROR_LABELS.get(error);
-      strip.appendChild(el("span", "", recoveryMessage));
-      renderRecoveryActions(strip, task, state, cb);
+    }
+    if (reason || recoveryMessage) {
+      const strip = panel.appendChild(el("div", `approval-resolved-strip${animateResolved ? " is-entering" : ""}`));
+      if (reason) strip.appendChild(el("span", "approval-evidence", `升级人工原因：${reason}`));
+      if (recoveryMessage) {
+        strip.appendChild(el("span", "", recoveryMessage));
+        renderRecoveryActions(strip, task, state, cb);
+      }
     }
   }
-  state.animateResolved = false;
   if (!recoveryMessage && (task.status === "failed" || task.status === "cancelled")) {
     renderFailedTask(panel, task, state, cb);
   }
