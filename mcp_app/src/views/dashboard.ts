@@ -205,17 +205,7 @@ export function renderDashboardView(
   if (daemonMeta) titleWrap.appendChild(el("span", "muted small mono", daemonMeta));
 
   const right = header.appendChild(el("div", "top-bar-right"));
-  const autoBtn = el("button", `btn btn-sm ${state.autoRefresh ? "active" : ""}`, state.autoRefresh ? "自动刷新: 开" : "自动刷新: 关");
-  autoBtn.type = "button";
-  autoBtn.setAttribute("aria-pressed", String(state.autoRefresh));
-  autoBtn.addEventListener("click", () => {
-    state.autoRefresh = !state.autoRefresh;
-    cb.onRerender();
-    if (state.autoRefresh) void cb.onRefresh();
-  });
-  right.appendChild(autoBtn);
-
-  const pruneBtn = el("button", "btn btn-sm", "清理已结束");
+  const pruneBtn = el("button", "btn btn-sm", "清除历史任务");
   pruneBtn.type = "button";
   pruneBtn.disabled = state.busy || Boolean(payload?.daemon_unreachable);
   pruneBtn.addEventListener("click", async () => {
@@ -233,6 +223,16 @@ export function renderDashboardView(
     }
   });
   right.appendChild(pruneBtn);
+
+  const autoBtn = el("button", `btn btn-sm ${state.autoRefresh ? "active" : ""}`, state.autoRefresh ? "自动刷新: 开" : "自动刷新: 关");
+  autoBtn.type = "button";
+  autoBtn.setAttribute("aria-pressed", String(state.autoRefresh));
+  autoBtn.addEventListener("click", () => {
+    state.autoRefresh = !state.autoRefresh;
+    cb.onRerender();
+    if (state.autoRefresh) void cb.onRefresh();
+  });
+  right.appendChild(autoBtn);
 
   const refreshBtn = el("button", "btn btn-sm", "刷新");
   refreshBtn.type = "button";

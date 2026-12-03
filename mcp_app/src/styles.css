@@ -115,6 +115,10 @@ button, input, textarea, select {
   flex-wrap: nowrap;
 }
 
+.brief-header .top-bar-left {
+  gap: 12px;
+}
+
 .top-bar-left > .btn {
   flex: none;
 }
@@ -297,6 +301,25 @@ button, input, textarea, select {
   font-weight: 650;
 }
 
+.brief-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--rim);
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.brief-back-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--surface) 90%, light-dark(var(--info-border), white));
+  border-color: color-mix(in srgb, var(--border) 75%, var(--text));
+}
+
 .btn-success, .btn-danger.is-armed {
   border-color: transparent;
   box-shadow: var(--rim), var(--shadow);
@@ -311,14 +334,20 @@ button, input, textarea, select {
 .btn-danger.is-armed:hover:not(:disabled) { background: #8e222f; }
 
 .btn-warn {
-  background: color-mix(in srgb, var(--warn-bg) 88%, var(--surface));
-  border-color: var(--warn-border);
-  color: var(--warn-text);
+  background: light-dark(#fff3e6, #38291f);
+  border-color: light-dark(#ea8c30, #d97724);
+  color: light-dark(#b45309, #fb923c);
   font-weight: 700;
 }
 
 .btn-warn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--warn-bg) 86%, var(--warn-border));
+  background: light-dark(#ffe7cb, #493120);
+}
+
+.btn-warn.active, .btn-warn.active:hover:not(:disabled) {
+  background: light-dark(#ffdab0, #56351e);
+  border-color: light-dark(#c26919, #ed8e3e);
+  color: light-dark(#894008, #ffb375);
 }
 
 .btn-danger:not(.is-armed) {
@@ -1388,8 +1417,6 @@ button, input, textarea, select {
   .app-root { gap: 10px; }
   .card:where(:not(.task-card)) { padding: 10px; }
   .top-bar-left { flex-basis: 100%; }
-  .top-bar-left > .btn { padding-inline: 6px; }
-  .top-bar-left:has(> .btn) .header-mark { display: none; }
   .decision-actions .checkbox-label { margin-inline-start: 0; }
   .check-summary { flex-wrap: wrap; gap: 4px 7px; }
   .check-body { padding-inline-start: 12px; }

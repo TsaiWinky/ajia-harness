@@ -919,13 +919,14 @@ export function renderBriefView(
   root.replaceChildren();
   const payload = state.payload;
 
+  const header = root.appendChild(el("header", "top-bar brief-header"));
+  const headerLeft = header.appendChild(el("div", "top-bar-left"));
+  const backBtn = headerLeft.appendChild(el("button", "btn brief-back-btn", state.inlineMode ? "控制塔" : "← 控制塔"));
+  backBtn.type = "button";
+  backBtn.addEventListener("click", cb.onBackToDashboard);
+
   if (!payload || payload.error || !payload.task) {
-    const bar = root.appendChild(el("header", "top-bar"));
-    const backBtn = el("button", "btn btn-sm", "← 控制塔");
-    backBtn.type = "button";
-    backBtn.addEventListener("click", cb.onBackToDashboard);
-    bar.appendChild(backBtn);
-    bar.appendChild(el("h1", "top-title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
+    headerLeft.appendChild(el("h1", "top-title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
     root.appendChild(
       el(
         "div",
@@ -978,16 +979,6 @@ export function renderBriefView(
     state.diffState.selectedFile = changedFiles[0];
   }
 
-  // Header
-  const header = root.appendChild(el("header", "top-bar"));
-  const headerLeft = header.appendChild(el("div", "top-bar-left"));
-  const backBtn = el("button", "btn btn-sm", state.inlineMode ? "控制塔" : "← 控制塔");
-  backBtn.type = "button";
-  backBtn.addEventListener("click", cb.onBackToDashboard);
-  headerLeft.appendChild(backBtn);
-
-  const mark = headerLeft.appendChild(el("span", `header-mark tone-${tone}`));
-  mark.setAttribute("aria-hidden", "true");
   const titleWrap = headerLeft.appendChild(el("div", "title-wrap"));
   titleWrap.appendChild(el("h1", "top-title", task.label || task.task_id));
   const subPills = titleWrap.appendChild(el("div", "pill-row"));
@@ -1195,7 +1186,7 @@ export function renderBriefView(
       });
       actions.appendChild(approveBtn);
 
-      const reworkBtn = el("button", `btn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? "收起返工指引" : "打回返工");
+      const reworkBtn = el("button", `btn btn-warn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? "收起返工指引" : "打回返工");
       reworkBtn.type = "button";
       reworkBtn.disabled = state.submitting;
       reworkBtn.setAttribute("aria-expanded", String(state.reworkOpen));

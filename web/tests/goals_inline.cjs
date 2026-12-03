@@ -157,6 +157,8 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
 
   app.result({ view: 'brief', task });
   await app.flush();
+  assert.equal(byClass(header(), 'header-mark').length, 0);
+  assert.ok(app.button('← 控制塔').classList.contains('brief-back-btn'));
   assert.deepEqual(pills(), [
     '已完成', 'header-pills', 'coder · example-coder · high', 'reviewer · example-reviewer · xhigh', '返工 #2',
   ]);
@@ -1209,8 +1211,12 @@ test('Turning dashboard auto-refresh back on refreshes immediately and resumes p
   app.result({ view: 'dashboard', tasks: [task] });
   await app.flush();
 
+  const toolbarLabels = () => byClass(app.root, 'top-bar-right')[0].children.map(button => button.textContent);
+  assert.equal(byClass(byClass(app.root, 'top-bar')[0], 'header-mark').length, 1);
+  assert.deepEqual(toolbarLabels(), ['清除历史任务', '自动刷新: 开', '刷新']);
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
   app.button('自动刷新: 开').fire('click');
+  assert.deepEqual(toolbarLabels(), ['清除历史任务', '自动刷新: 关', '刷新']);
   assert.equal(app.intervals.size, 0);
   assert.deepEqual(app.outgoing, []);
 
@@ -2156,6 +2162,7 @@ test('A queued taskless 404 survives its same-call input arriving after the resu
   await app.flush();
   await app.afterFallbackDelay();
   assert.match(app.root.textContent, /任务 early-error-b.*加载任务简报失败：404 找不到任务/);
+  assert.ok(app.button('← 控制塔').classList.contains('brief-back-btn'));
   assert.doesNotMatch(app.root.textContent, /正在等待/);
   assert.deepEqual(app.outgoing, []);
 
@@ -2263,7 +2270,12 @@ for (const [decision, taskStatus, approvalStatus] of [
     if (decision === 'approve') {
       app.button('批准并合并').fire('click');
     } else if (decision === 'rework') {
-      app.button('打回返工').fire('click');
+      const rework = app.button('打回返工');
+      assert.ok(rework.classList.contains('btn-warn'));
+      rework.fire('click');
+      const expanded = app.button('收起返工指引');
+      assert.ok(expanded.classList.contains('btn-warn'));
+      assert.ok(expanded.classList.contains('active'));
       app.button('发送返工指令').fire('click');
       assert.match(app.root.textContent, /请输入具体的返工指引/);
       assert.deepEqual(submitted, []);
@@ -2468,7 +2480,7 @@ test('Standalone web dashboard boots from bootstrap, navigates via history, and 
   assert.deepEqual(web.requests, []);
 
   // Prune works via POST /tasks/prune and refreshes /api/tasks.
-  web.button('清理已结束').fire('click');
+  web.button('清除历史任务').fire('click');
   await web.flush();
   await web.flush();
   assert.equal(web.requests[0].url, '/tasks/prune');
