@@ -1,26 +1,29 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="Ajia Harness Logo" width="80" height="80" />
-</p>
-
-<h1 align="center">Ajia Harness</h1>
+<h1 align="center">
+  <img src="assets/logo.svg" alt="Ajia Harness" width="56" valign="middle" /> Ajia Harness
+</h1>
 
 <p align="center">
-  简体中文 | <a href="README.en.md">English</a>
-</p>
-<p align="center">
-  <strong>在 Antigravity 里，让本地 Codex / Claude 替你调研、写代码、跑测试、做审查——<br/>独立工作树隔离，PR 级决策简报，AI 自主 review，风险可控。</strong>
-</p>
-
-<p align="center">
-  <img src="assets/control-tower.png" alt="Ajia Harness 控制塔：按日期分组的任务历史、快捷搜索与状态筛选" width="100%" />
+  <a href="https://github.com/TsaiWinky/ajia-harness"><img src="https://img.shields.io/github/stars/TsaiWinky/ajia-harness?style=flat&amp;label=%E2%98%85&amp;color=08C" alt="GitHub stars" /></a>
+  <a href="https://github.com/TsaiWinky/ajia-harness/releases"><img src="https://img.shields.io/github/v/release/TsaiWinky/ajia-harness?style=flat&amp;color=08C" alt="Latest release" /></a>
+  <img src="https://img.shields.io/badge/license-MIT-08C?style=flat" alt="License: MIT" />
+  <img src="https://img.shields.io/badge/Antigravity-Plugin-4493F8?style=flat" alt="Antigravity Plugin" />
+  <img src="https://img.shields.io/badge/Codex%20%7C%20Claude-CLI-10B981?style=flat" alt="Codex and Claude CLI" />
 </p>
 
 <p align="center">
-  <img src="assets/decision-brief.png" alt="Ajia Harness PR 风格决策简报：叠层审批印章、执行阶段轴、Token 账本与文件改动统计" width="100%" />
+  <sub>简体中文 · <a href="README.en.md">English</a></sub>
 </p>
 
+<h2 align="center">Antigravity 里的本地多 Agent 工程治理插件。</h2>
+
 <p align="center">
-  <img src="assets/code-diff.png" alt="Ajia Harness 代码变更视图：单行文件切换条、双栏 50/50 对比与词级差异高亮" width="100%" />
+  开源、零中转、自带官方订阅。在 Antigravity 里用 Gemini 规划方案，把调研、编码与审查交给本机官方 <code>codex</code> / <code>claude</code> CLI——<br/>独立 Git Worktree 隔离、AI 自主审查、进度可盯，需要拍板时就在侧边栏一键定夺。
+</p>
+
+<h3 align="center"><a href="#快速开始"><ins>快速安装</ins></a> &nbsp;·&nbsp; <a href="#核心特性"><ins>查看特性 →</ins></a></h3>
+
+<p align="center">
+  <img src="assets/control-tower-overview.png" alt="Ajia Harness 深色模式控制塔总览：待你定夺、Coder 与 Reviewer 并行执行中、以及按日期分组的任务历史" width="960" />
 </p>
 
 > [!NOTE]
@@ -28,15 +31,41 @@
 
 ---
 
-## 为什么用 Ajia Harness？
+## 核心特性
 
-作为 Antigravity 原生插件，与 Gemini 探讨方案，按需调度内置三角色——只读 **`researcher`** 摸清代码边界、隔离 **`coder`** 动手实现、只读 **`reviewer`** 客观审查——人工定夺结果可自动同步回 Antigravity 对话继续推进。
+<table>
+<tr>
+<td width="44%" valign="middle">
 
-- **干活不碰主分支**：每个写代码任务都在独立的 Git Worktree 副本里跑，多任务并行互不打架，没过检查前主分支纹丝不动。
-- **给 AI 划清红线**：派活时定好「只准改哪些目录、禁止碰哪些文件」，改越界了自动打回重做，碰到敏感路径自动拦下交给你决定。
-- **PR 级透明简报与词级 Diff**：原生嵌入 Antigravity 侧边栏与本地控制塔——支持按日期分组与 `/` 快捷检索；详情页采用 `概览 / 代码变更 / 活动轨迹` 顶置标签，提供单栏/双栏词级差异高亮、命令配对耗时、Token/缓存账本与平滑盖章式审批反馈。
-- **改坏了一键反悔**：每一轮自动留好 Git 快照（`R1` / `R2`），返工改歪了点一下就能退回上一轮继续。
-- **放权与把关自由切换**：默认 `coder` 通过本地验证和只读 AI 审查后，低风险改动可直接自动合并；涉及受保护路径、高风险改动或显式关闭自动审查时，会在控制塔等你亲自点「批准并合并」或「打回返工」（审批按钮对模型不可见）。
+### 侧边栏一键定夺，合入即续推对话
+
+在 Antigravity 侧边栏直接查看待定夺任务、验证结果与 Coder / Reviewer 账本。勾选「合入后通知主对话继续」并点击 **批准并合并**，代码合入目标分支并落章留痕，同时自动把结论回传给主会话继续推进后续步骤。
+
+</td>
+<td width="56%">
+  <img src="assets/antigravity-approval-demo.gif" alt="Antigravity 主对话与 Ajia Harness 侧边栏协同演示：查看待定夺焦点、点击批准并合并并自动通知主会话继续" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="44%" valign="middle">
+
+### 控制塔快搜、PR 级简报与词级双栏 Diff
+
+按状态分段筛选或按 `/` 秒搜任务标题、ID 与摘要；点进任务即可在 `概览 / 代码变更 / 活动轨迹` 间切换，单行文件条快速切文件，支持单栏与 50/50 双栏词级高亮对比，每一轮变更都清清楚楚。
+
+</td>
+<td width="56%">
+  <img src="assets/control-tower-demo.gif" alt="控制塔快捷搜索任务、打开带叠层审批印章的 PR 风格简报并切换双栏词级 Diff 对比演示" width="100%" />
+</td>
+</tr>
+</table>
+
+### 更多工程护栏
+
+- **三角色按需协作**：内置只读 **`researcher`** 摸清代码边界、隔离 **`coder`** 在独立 Git Worktree 中实现、只读 **`reviewer`** 客观审查——多任务并行互不打架，没过检查前主分支纹丝不动。
+- **给 AI 划清红线**：派单时约定 `allowed_paths` / `forbidden_paths`，改越界自动打回重做，碰到受保护路径自动拦下交给你决定（审批按钮对模型不可见）。
+- **改坏了一键反悔**：每一轮自动保留 Git 检查点快照（`R1` / `R2`），返工改歪了点一下即可回退到上一轮继续。
+- **放权与把关自由切换**：默认 `coder` 通过本地验证与只读 AI 审查后，低风险改动可直接自动合并；高风险改动、受保护路径或显式传 `auto_review: false` 时暂停等你人工定夺。
 
 ### 设计克制
 
