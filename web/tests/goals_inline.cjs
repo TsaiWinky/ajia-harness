@@ -16,6 +16,7 @@ function mcpHarness(bundle, task, {
   resolveApproval = () => ({ ok: true }),
   recoverTask = () => ({ ok: true }),
   openSource = () => ({}),
+  sendMessage = () => ({}),
 } = {}) {
   const app = harness();
   const { window, document, context, timers, intervals } = app;
@@ -68,10 +69,13 @@ function mcpHarness(bundle, task, {
     setTimeout: context.setTimeout, clearTimeout: context.clearTimeout,
     setInterval: context.setInterval, clearInterval: context.clearInterval,
     getComputedStyle: element => ({ visibility: element.style.visibility ?? 'visible' }),
+    innerWidth: 540,
     removeEventListener(name) { delete this[name]; },
   });
+  document.documentElement.getBoundingClientRect = () => ({ height: 480 });
+  const frames = [];
   Object.assign(context, {
-    URL, AbortController, TextDecoder, requestAnimationFrame() {},
+    URL, AbortController, TextDecoder, requestAnimationFrame(callback) { frames.push(callback); },
     ResizeObserver: class { observe() {} },
     navigator: { clipboard },
     console: { ...console, debug() {} },
@@ -106,7 +110,7 @@ function mcpHarness(bundle, task, {
         receive({ id, result: {} });
       } else if (method === 'ui/message') {
         messages.push(params.content[0]?.text);
-        receive({ id, result: {} });
+        Promise.resolve(sendMessage()).then(result => receive({ id, result }));
       } else if (method === 'com.google.antigravity/toggle-aux-pane') {
         receive({ id, result: openSource(params) });
       }
@@ -116,6 +120,7 @@ function mcpHarness(bundle, task, {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {
     root, document, window, outgoing, attachments, messages, intervals, flush, listenerRegistrations,
+    runFrame: () => frames.splice(0).forEach(callback => callback()),
     input: (args, params) => notify('tool-input', { arguments: args, ...params }),
     partialInput: (args, params) => notify('tool-input-partial', { arguments: args, ...params }),
     result: (structuredContent, params) => notify('tool-result', { content: [], structuredContent, ...params }),
@@ -561,12 +566,15 @@ test('Diff uses chips for two to eight files and a select for nine or more', asy
     const [toolbar] = byClass(app.root, 'diff-toolbar');
     const selects = descendants(toolbar).filter(node => node.tag === 'select');
     assert.equal(selects.length, count > 8 ? 1 : 0);
-    const [chips] = byClass(app.root, 'diff-file-chips');
+    const [chips] = byClass(toolbar, 'diff-file-chips');
     assert.equal(Boolean(chips), count >= 2 && count <= 8);
+    assert.equal(byClass(app.root, 'diff-file-chips').length, Number(Boolean(chips)));
     assert.equal(byClass(toolbar, 'diff-single-path')[0]?.textContent, count === 1 ? files[0] : undefined);
     assert.deepEqual(requested, [files[0]]);
 
     if (chips) {
+      assert.equal(toolbar.firstChild, chips);
+      assert.equal(toolbar.children[1].className, 'diff-toolbar-group');
       assert.equal(chips.children.length, count + 1);
       assert.equal(activeDiffChip(app.root).title, files[0]);
       chips.children.at(-1).fire('click');
@@ -653,10 +661,14 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.equal(byClass(panel, 'live-activity').length, Number(live));
     assert.equal(panel.classList.contains('brief-activity-tab'), false);
     if (live) assert.equal(panel.firstChild.className, 'card live-activity');
+    if (pending || status === 'completed') {
+      assert.equal(byClass(panel.firstChild, 'status-pill')[0].title, 'mcp_app_ui');
+      assert.doesNotMatch(panel.firstChild.textContent, /来源:|mcp_app_ui/);
+    }
     if (pending) assert.ok(panel.firstChild.classList.contains('is-pending'));
     if (status === 'completed') {
       assert.ok(panel.firstChild.classList.contains('approval-resolved-strip'));
-      assert.match(panel.firstChild.textContent, /已批准.*来源: mcp_app_ui.*需人工核对/);
+      assert.match(panel.firstChild.textContent, /已批准.*需人工核对/);
     }
     assert.equal(byClass(panel, 'brief-overview').length, 1);
 
@@ -855,12 +867,54 @@ test('Brief merge failure can send its evidence straight to rework', async () =>
   await app.flush();
   const [failure] = byClass(app.root, 'merge-failure');
   assert.equal(failure.getAttribute('role'), 'alert');
+  app.button('打回返工').fire('click');
   app.button('带失败原因打回返工').fire('click');
+  assert.equal(app.button('正在打回返工…').firstChild.classList.contains('is-spinning'), true);
+  assert.equal(app.button('发送返工指令').firstChild.classList.contains('is-spinning'), false);
+  assert.equal(app.button('批准并合并').disabled, true);
   await app.flush();
   assert.deepEqual(submitted, [{
     task_id: task.task_id, approval_id: approval.approval_id, decision: 'rework',
     steer_note: '请修复合入失败的原因。\n合并冲突\nsrc/main.ts',
   }]);
+});
+
+test('Brief unifies matching approval cancellations and translates known task errors', async () => {
+  const cases = [
+    ['cancelled', 'rejected', 'approval_rejected', '已否定并丢弃该任务工作树变更', true],
+    ['cancelled', 'pending', 'approval_expired', '审批已过期', true],
+    ['failed', 'expired', 'approval_expired', '审批已过期', false],
+    ['cancelled', null, 'cancelled_by_user', '任务已手动取消', false],
+    ['cancelled', 'rejected', 'approval_rejected: backend unavailable', 'approval_rejected: backend unavailable', false],
+    ['cancelled', 'expired', 'approval_rejected', '已否定并丢弃该任务工作树变更', false],
+  ];
+  const base = { task_id: 'pr-cancelled', kind: 'cli_exec', thread_id: 'existing-session' };
+  const recovered = [];
+  const app = mcpHarness(bundle, base, {
+    recoverTask(name, args) { recovered.push([name, args.task_id]); return { ok: true }; },
+  });
+  await app.flush();
+  for (const [status, approvalStatus, error, expected, unified] of cases) {
+    const approval = approvalStatus ? { approval_id: 'approval-cancelled', status: approvalStatus, is_pending: false } : null;
+    app.result({ view: 'brief', task: { ...base, status, error, approval } });
+    await app.flush();
+    const [strip] = byClass(app.root, 'approval-resolved-strip');
+    const alerts = byClass(app.root, 'alert').filter(alert => alert.classList.contains('danger'));
+    assert.equal(Boolean(strip), Boolean(approvalStatus));
+    assert.equal(alerts.length, unified ? 0 : 1);
+    const message = unified ? strip : alerts[0];
+    assert.ok(message.textContent.includes(expected));
+    if (expected !== error) assert.ok(!message.textContent.includes(error));
+    for (const label of ['重新执行', '继续执行']) {
+      const button = app.button(label);
+      assert.ok(descendants(unified ? strip : alerts[0].parent).includes(button));
+    }
+    if (unified) {
+      app.button(approvalStatus === 'rejected' ? '重新执行' : '继续执行').fire('click');
+      await app.flush();
+    }
+  }
+  assert.deepEqual(recovered, [['app_retry_task', base.task_id], ['app_resume_task', base.task_id]]);
 });
 
 test('Brief header shows coder and reviewer pills in order and keeps usage in the round summary', async () => {
@@ -1733,7 +1787,9 @@ test('Brief groups all check evidence below the execution conclusion', async () 
   const [coder] = byClass(app.root, 'brief-conclusion');
   assert.equal(card.parent, coder.parent);
   assert.equal(card.parent.children.at(-2), coder);
-  assert.match(coder.textContent, /执行结论.*Coder 原始交付说明/);
+  assert.equal(coder.firstChild.className, 'rich-text');
+  assert.match(coder.textContent, /Coder 原始交付说明/);
+  assert.doesNotMatch(coder.textContent, /执行结论/);
   const [checkTitle, checkList] = card.children;
   assert.equal(checkTitle.textContent, '自动化检查');
   assert.ok(checkTitle.classList.contains('brief-section-title'));
@@ -1932,14 +1988,25 @@ async function testMcpApp() {
   assert.match(app.root.textContent, /任务目标/);
   assert.match(app.root.textContent, new RegExp(shortGoal + '…', 'u'));
   assert.doesNotMatch(app.root.textContent, /完整目标结尾|请在隔离工作区中清晰地实现需求/);
-  const toggle = app.button('展开完整目标');
-  const goal = () => app.document.getElementById(toggle.getAttribute('aria-controls'));
-  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(goal().classList.contains('is-clamped'));
-  toggle.fire('click');
-  assert.equal(toggle.textContent, '收起目标');
-  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(goal().classList.contains('is-clamped'), false);
+  const toggle = () => byClass(app.root, 'goal-toggle')[0];
+  const assertToggle = expanded => {
+    const button = toggle();
+    const label = expanded ? '收起目标' : '展开完整目标';
+    assert.equal(button.title, label);
+    assert.equal(button.getAttribute('aria-label'), label);
+    assert.equal(button.getAttribute('aria-expanded'), String(expanded));
+    const goal = app.document.getElementById(button.getAttribute('aria-controls'));
+    assert.equal(goal.id, 'brief-goal-body');
+    assert.equal(goal.classList.contains('is-clamped'), !expanded);
+    assert.equal(button.textContent, '');
+    assert.equal(button.children.length, 1);
+    assert.equal(assertLineIcon(button.firstChild), 'm3.75 6 4.25 4.25L12.25 6');
+  };
+  assertToggle(false);
+  const chevron = toggle().firstChild;
+  toggle().fire('click');
+  assertToggle(true);
+  assert.equal(toggle().firstChild, chevron);
   assert.match(app.root.textContent, /完整目标结尾/);
   const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
   assert.ok(poll);
@@ -1947,19 +2014,19 @@ async function testMcpApp() {
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_get_task_brief']);
   assert.match(app.root.textContent, /完整目标结尾/);
-  app.button('收起目标').fire('click');
+  assertToggle(true);
+  toggle().fire('click');
   assert.doesNotMatch(app.root.textContent, /完整目标结尾/);
-  assert.equal(app.button('展开完整目标').getAttribute('aria-expanded'), 'false');
-  assert.ok(goal().classList.contains('is-clamped'));
-  app.button('展开完整目标').fire('click');
+  assertToggle(false);
+  toggle().fire('click');
 
   app.result({ view: 'brief', task: { ...task, task_id: 'next-task' } });
   await app.flush();
-  assert.equal(app.button('展开完整目标').getAttribute('aria-expanded'), 'false');
+  assertToggle(false);
   app.result({ view: 'brief', task: { ...task, cli_spec: { prompt: shortGoal } } });
   await app.flush();
   assert.ok(app.root.textContent.includes(shortGoal));
-  assert.equal(app.button('展开完整目标'), undefined);
+  assert.equal(toggle(), undefined);
   assert.equal(byClass(app.root, 'is-clamped').length, 0);
 
   const approval = { approval_id: 'approval', status: 'pending', is_pending: true, remaining_sec: 60 };
@@ -1969,7 +2036,7 @@ async function testMcpApp() {
   assert.ok(app.button('展开完整简报'));
   assert.ok(![...app.intervals.values()].some(timer => timer.ms === 3000));
   app.button('展开完整简报').fire('click');
-  assert.ok(app.button('展开完整目标'));
+  assertToggle(false);
 
   app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'completed' } });
   await app.flush();
@@ -2739,7 +2806,21 @@ test('Dashboard slash focuses visible search and Escape clears or blurs it', asy
   input().style.visibility = 'visible';
   assert.equal(slash(), true);
   assert.equal(app.document.activeElement, input());
+  const focused = input();
+  focused.value = '/';
+  focused.fire('input', { inputType: 'insertText' });
+  assert.equal(input(), focused);
+  assert.equal(input().value, '');
+  assert.equal(byClass(app.root, 'history-row').length, 2);
   assert.equal(slash(), undefined);
+
+  refresh.focus();
+  assert.equal(slash(), true);
+  app.runFrame();
+  input().value = '/';
+  input().fire('input', { inputType: 'insertText' });
+  assert.equal(input().value, '/');
+  assert.equal(byClass(app.root, 'history-row').length, 0);
 
   input().value = '超时';
   input().fire('input');
@@ -3492,12 +3573,12 @@ test('An inline timeout while waiting for completed keeps approval actions visib
   assert.deepEqual(app.outgoing, []);
 });
 
-for (const [decision, taskStatus, approvalStatus] of [
-  ['approve', 'completed', 'approved'],
-  ['rework', 'queued', null],
-  ['reject', 'cancelled', 'rejected'],
+for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outcome] of [
+  ['approve', 'completed', 'approved', '正在合并…', /正在批准并合并变更/, /已批准并合并变更/],
+  ['rework', 'queued', null, '正在发送返工…', /正在提交返工指引/, /已打回返工/],
+  ['reject', 'cancelled', 'rejected', '正在丢弃…', /正在否定审批/, /已否定并丢弃/],
 ]) {
-  test(`Brief can submit ${decision} without a Squash subject field`, async () => {
+  test(`Brief renders resolving, settled, and refreshed states once for ${decision}`, async () => {
     const label = 'fix: update brief';
     const approval = { approval_id: 'subject-approval', status: 'pending', is_pending: true, commit_subject: label };
     const task = { task_id: 'subject-task', label, kind: 'cli_exec', status: 'waiting_for_approval', approval };
@@ -3506,9 +3587,17 @@ for (const [decision, taskStatus, approvalStatus] of [
       ...task, status: taskStatus,
       approval: approvalStatus ? { ...approval, status: approvalStatus, is_pending: false } : undefined,
     };
+    let finishDecision, finishNotification, finishRefresh, finishStaleRefresh;
+    const decisionResponse = new Promise(resolve => { finishDecision = resolve; });
+    const notification = new Promise(resolve => { finishNotification = resolve; });
+    const briefResponse = new Promise(resolve => { finishRefresh = resolve; });
+    const staleBrief = new Promise(resolve => { finishStaleRefresh = resolve; });
+    let briefRequests = 0;
     const app = mcpHarness(bundle, task, {
-      getBrief: () => ({ view: 'brief', task: resolved }),
-      resolveApproval(args) { submitted.push({ ...args }); return { ok: true }; },
+      hostCapabilities: { message: {} },
+      sendMessage: () => notification,
+      getBrief: () => ++briefRequests === 1 && decision === 'approve' ? staleBrief : briefResponse,
+      resolveApproval(args) { submitted.push({ ...args }); return decisionResponse; },
     });
     await app.flush();
     app.result({ view: 'brief', task });
@@ -3523,8 +3612,17 @@ for (const [decision, taskStatus, approvalStatus] of [
     assert.equal(byClass(byClass(app.root, 'spotlight')[0], 'card-title')[0].textContent, '待定夺焦点');
     checkNoSubjectField();
 
+    let renderCount = 0;
+    const replaceChildren = app.root.replaceChildren.bind(app.root);
+    app.root.replaceChildren = (...nodes) => {
+      renderCount++;
+      replaceChildren(...nodes);
+    };
+    let trigger;
     if (decision === 'approve') {
-      app.button('批准并合并').fire('click');
+      // A refresh started before the decision must not block or overwrite the completion refresh.
+      byClass(app.root, 'refresh-action')[0].fire('click');
+      trigger = app.button('批准并合并');
     } else if (decision === 'rework') {
       const rework = app.button('打回返工');
       assert.ok(rework.classList.contains('btn-warn'));
@@ -3541,20 +3639,58 @@ for (const [decision, taskStatus, approvalStatus] of [
       assert.equal(note.value, preset);
       note.value = '  补齐验证结果  ';
       note.fire('input');
-      app.button('发送返工指令').fire('click');
+      trigger = app.button('发送返工指令');
     } else {
       app.button('否定并丢弃').fire('click');
       assert.deepEqual(submitted, []);
-      app.button('确认否定并丢弃').fire('click');
+      trigger = app.button('确认否定并丢弃');
     }
+    const beforeSubmit = renderCount;
+    trigger.fire('click');
+    const [resolving] = byClass(app.root, 'is-submitting');
+    assert.ok(resolving.classList.contains('is-pending'));
+    const [spinner] = byClass(resolving, 'is-spinning');
+    assert.equal(byClass(resolving, 'is-spinning').length, 1);
+    assertLineIcon(spinner);
+    assert.equal(spinner.parent, app.button(loadingLabel));
+    assert.equal(spinner.parent.disabled, true);
+    assert.match(byClass(resolving, 'approval-step')[0].textContent, activeText);
+    if (decision !== 'approve') assert.equal(app.button('批准并合并').disabled, true);
+    assert.equal(renderCount, beforeSubmit + 1);
     await app.flush();
     assert.deepEqual(submitted, [{
       task_id: task.task_id, approval_id: approval.approval_id, decision,
       steer_note: decision === 'rework' ? '补齐验证结果' : null,
     }]);
+
+    finishDecision({ ok: true });
+    await app.flush();
+    const [settled] = byClass(app.root, 'is-settled');
+    assert.equal(settled.getAttribute('role'), 'status');
+    assert.match(settled.textContent, outcome);
+    assert.match(settled.textContent, /正在同步最新状态…/);
+    assert.equal(byClass(settled, 'is-spinning').length, 0);
+    assert.equal(app.messages.length, 1);
+    assert.equal(briefRequests, decision === 'approve' ? 1 : 0);
+    assert.equal(renderCount, beforeSubmit + 2);
+
+    finishNotification({});
+    await app.flush();
+    assert.equal(briefRequests, decision === 'approve' ? 2 : 1);
+    assert.equal(byClass(app.root, 'is-settled')[0], settled);
+    finishRefresh({ view: 'brief', task: resolved });
+    finishStaleRefresh({ view: 'brief', task });
+    await app.flush();
+    assert.equal(renderCount, beforeSubmit + 3);
+    assert.equal(byClass(app.root, 'is-settled').length, 0);
     if (approvalStatus) {
-      assert.match(byClass(app.root, 'approval-resolved-strip')[0].textContent, decision === 'approve' ? /已批准/ : /已否定/);
+      const [strip] = byClass(app.root, 'approval-resolved-strip');
+      assert.ok(strip.classList.contains('is-entering'));
+      assert.match(strip.textContent, decision === 'approve' ? /已批准/ : /已否定/);
       checkNoSubjectField();
+      byClass(app.root, 'refresh-action')[0].fire('click');
+      await app.flush();
+      assert.equal(byClass(app.root, 'approval-resolved-strip')[0].classList.contains('is-entering'), false);
     }
     assert.equal(byClass(app.root, 'decision-actions').length, 0);
   });
@@ -3589,6 +3725,8 @@ for (const decision of ['continue_review', 'approve', 'regular']) {
     }
     if (decision === 'continue_review') {
       app.button('放行并继续验证/审查').fire('click', { detail: 1 });
+      assert.equal(app.button('正在放行…').firstChild.classList.contains('is-spinning'), true);
+      assert.equal(app.button('跳过审查直接合并').disabled, true);
     } else if (decision === 'approve') {
       app.button('跳过审查直接合并').fire('click', { detail: 1 });
       assert.match(app.root.textContent, /警告：.*再次点击确认/);

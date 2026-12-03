@@ -53,6 +53,7 @@ const STATUS_FILTERS = [
 type DashboardTask = TaskRecord & { title?: string };
 
 let searchShortcutBound = false;
+let shortcutSearchInput: HTMLInputElement | null = null;
 
 function bindSearchShortcut(): void {
   if (searchShortcutBound) return;
@@ -64,6 +65,12 @@ function bindSearchShortcut(): void {
     const input = document.querySelector<HTMLInputElement>(".search-input");
     if (!input?.getClientRects().length || window.getComputedStyle(input).visibility !== "visible") return;
     event.preventDefault();
+    if (!input.value) {
+      shortcutSearchInput = input;
+      requestAnimationFrame(() => {
+        if (shortcutSearchInput === input) shortcutSearchInput = null;
+      });
+    }
     input.focus();
   });
 }
@@ -453,9 +460,18 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     cb.onRerender();
   };
   searchInput.addEventListener("input", (event) => {
-    if (!(event as InputEvent).isComposing && searchInput.dataset.composing !== "true") updateSearch();
+    const { isComposing, inputType } = event as InputEvent;
+    const fromShortcut = shortcutSearchInput === searchInput;
+    if (fromShortcut) shortcutSearchInput = null;
+    if (isComposing || searchInput.dataset.composing === "true") return;
+    if (fromShortcut && searchInput.value === "/" && (!inputType || inputType === "insertText")) {
+      searchInput.value = "";
+      return;
+    }
+    updateSearch();
   });
   searchInput.addEventListener("keydown", (event) => {
+    if (shortcutSearchInput === searchInput) shortcutSearchInput = null;
     if (event.key !== "Escape" || event.isComposing || searchInput.dataset.composing === "true") return;
     event.preventDefault();
     if (searchInput.value) {

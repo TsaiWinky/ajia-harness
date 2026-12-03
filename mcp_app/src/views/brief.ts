@@ -110,6 +110,19 @@ const DECISION_LABELS: Record<string, string> = {
   expired: "已过期",
 };
 
+const APPROVAL_STEPS: Record<ApprovalDecision, { button: string; active: string; outcome: string }> = {
+  approve: { button: "正在合并…", active: "正在批准并合并变更到目标分支…", outcome: "已批准并合并变更到目标分支。" },
+  rework: { button: "正在打回返工…", active: "正在提交返工指引…", outcome: "已打回返工，工作树与 CLI 会话已保留。" },
+  reject: { button: "正在丢弃…", active: "正在否定审批并丢弃工作树变更…", outcome: "已否定并丢弃该任务工作树。" },
+  continue_review: { button: "正在放行…", active: "正在放行以继续后台验证与审查…", outcome: "已放行，后台将继续验证与审查。" },
+};
+
+const TASK_ERROR_LABELS = new Map([
+  ["approval_rejected", "已否定并丢弃该任务工作树变更"],
+  ["approval_expired", "审批已过期"],
+  ["cancelled_by_user", "任务已手动取消"],
+]);
+
 function visibleApprovalStatus(approval: ApprovalRecord): string {
   return approval.is_pending === false && approval.status === "pending" ? "expired" : approval.status;
 }
@@ -134,6 +147,11 @@ export interface BriefViewState {
   rollbackDraft: string;
   rollbackRequest: RollbackRoundParams | null;
   submitting: boolean;
+  submittingAction: ApprovalDecision | null;
+  submittingFromDrawer: boolean;
+  submittingPhase: "resolving" | "settled" | null;
+  settledFeedback: { tone: "ok" | "warn"; text: string } | null;
+  animateResolved: boolean;
   feedback: { tone: "ok" | "danger" | "warn"; text: string } | null;
   diffState: LazyDiffState | null;
 }
@@ -164,6 +182,11 @@ export function createBriefViewState(
     rollbackDraft: "",
     rollbackRequest: null,
     submitting: false,
+    submittingAction: null,
+    submittingFromDrawer: false,
+    submittingPhase: null,
+    settledFeedback: null,
+    animateResolved: false,
     feedback: null,
     diffState: createLazyDiffState(taskId, changed),
   };
@@ -207,14 +230,17 @@ function renderGoal(
   }
 
   body.id = "brief-goal-body";
-  const toggle = card.appendChild(el("button", "btn btn-sm goal-toggle"));
+  const toggle = card.appendChild(el("button", "goal-toggle"));
   toggle.type = "button";
   toggle.setAttribute("aria-controls", body.id);
+  toggle.appendChild(icons.chevronDown());
   const preview = summarizePrompt(prompt);
   const update = () => {
     renderRichSummary(body, state.goalExpanded ? full : preview, onFileClick);
     body.classList.toggle("is-clamped", !state.goalExpanded);
-    toggle.textContent = state.goalExpanded ? "收起目标" : "展开完整目标";
+    const label = state.goalExpanded ? "收起目标" : "展开完整目标";
+    toggle.title = label;
+    toggle.setAttribute("aria-label", label);
     toggle.setAttribute("aria-expanded", String(state.goalExpanded));
   };
   toggle.addEventListener("click", () => {
@@ -837,7 +863,7 @@ export interface BriefCallbacks {
   rpc: HarnessRpc;
   host: HostBridge;
   onBackToDashboard: () => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: (afterDecision?: boolean) => Promise<void>;
   onRerender: () => void;
 }
 
@@ -1000,18 +1026,31 @@ function renderPendingApproval(
   const reviewBypassed = approval.review_bypassed === true;
   const mergeError = task.merge_error?.trim();
   const skipArmed = state.skipReviewApprovalId === approval.approval_id;
-  const spot = root.appendChild(el("section", "card spotlight tone-warn is-pending"));
+  if (state.submittingPhase === "settled" && state.settledFeedback) {
+    const { tone, text } = state.settledFeedback;
+    const settled = root.appendChild(el("section", `card spotlight is-settled tone-${tone}`));
+    settled.setAttribute("role", "status");
+    const status = settled.appendChild(el("div", "approval-step icon-label"));
+    status.append(tone === "ok" ? icons.checkCircle() : icons.infoCircle(), el("strong", "", text));
+    status.appendChild(el("span", "muted approval-sync", "正在同步最新状态…"));
+    return;
+  }
+
+  const activeAction = state.submittingPhase === "resolving" ? state.submittingAction : null;
+  const spot = root.appendChild(el("section", `card spotlight tone-warn is-pending${activeAction ? " is-submitting" : ""}`));
   const toolbar = spot.appendChild(el("div", "row-between spotlight-toolbar"));
   const titleGroup = toolbar.appendChild(el("div", "pill-row spotlight-head"));
   titleGroup.appendChild(el("h2", "card-title", "待定夺焦点"));
-  titleGroup.appendChild(el("span", "pill status-pill warn", DECISION_LABELS[approval.status] || approval.status));
+  const status = titleGroup.appendChild(el("span", "pill status-pill warn", DECISION_LABELS[approval.status] || approval.status));
+  if (approval.resolution_source) status.title = approval.resolution_source;
   if (typeof approval.remaining_sec === "number") {
     const countdown = el("span", "pill countdown-pill warn", `剩余 ${formatDuration(approval.remaining_sec)}`);
     countdown.id = "brief-countdown";
     titleGroup.appendChild(countdown);
   }
-  if (approval.resolution_source) {
-    titleGroup.appendChild(el("span", "pill mono muted", `来源: ${approval.resolution_source}`));
+  if (activeAction) {
+    const step = spot.appendChild(el("div", "approval-step muted", APPROVAL_STEPS[activeAction].active));
+    step.setAttribute("role", "status");
   }
   if (reviewBypassed) {
     const warning = spot.appendChild(el("div", "alert warn review-gate-warning",
@@ -1023,7 +1062,28 @@ function renderPendingApproval(
   const coveredByWarning = (reviewBypassed || mergeError) && !resolveExplicitEscalationReason(task, approval, review);
   if (reason && !coveredByWarning) renderApprovalReason(spot, reason, true);
 
-  const submitDecision = async (decision: ApprovalDecision, note?: string) => {
+  const decisionButton = (
+    decision: ApprovalDecision, className: string, label: string, icon: () => SVGSVGElement, fromDrawer = false
+  ) => {
+    const isActive = activeAction === decision && state.submittingFromDrawer === fromDrawer;
+    const spinner = isActive ? icons.loader() : icon();
+    if (isActive) spinner.classList.add("is-spinning");
+    const button = iconButton(className, isActive
+      ? (fromDrawer ? "正在发送返工…" : APPROVAL_STEPS[decision].button) : label, spinner);
+    button.disabled = state.submitting;
+    if (isActive) button.classList.add("approval-action-active");
+    return button;
+  };
+
+  const clearSubmission = () => {
+    state.submitting = false;
+    state.submittingAction = null;
+    state.submittingFromDrawer = false;
+    state.submittingPhase = null;
+    state.settledFeedback = null;
+  };
+
+  const submitDecision = async (decision: ApprovalDecision, note?: string, fromDrawer = false) => {
     if (state.submitting) return;
     if (decision === "approve" && reviewBypassed && !skipArmed) {
       state.skipReviewApprovalId = approval.approval_id;
@@ -1045,10 +1105,14 @@ function renderPendingApproval(
       return;
     }
     state.submitting = true;
+    state.submittingAction = decision;
+    state.submittingFromDrawer = fromDrawer;
+    state.submittingPhase = "resolving";
     state.rejectArmed = false;
     state.skipReviewApprovalId = null;
     state.feedback = null;
     cb.onRerender();
+    let refreshed = false;
     try {
       const cleanNote = (note || "").trim();
       const res = await cb.rpc.resolveApproval({
@@ -1058,18 +1122,17 @@ function renderPendingApproval(
         steer_note: decision === "rework" ? cleanNote : null,
         ...(decision === "approve" && reviewBypassed ? { confirm_skip_review: true } : {}),
       });
-      if (res.error || !res.ok) {
+      const settled = res.ok === true && !res.error;
+      if (!settled) {
         state.feedback = { tone: "danger", text: `提交失败：${res.error || "未知错误"}` };
-        if (decision === "approve") await cb.onRefresh();
+        if (decision !== "approve") return;
       } else {
-        const msgMap = {
-          approve: "已批准并合并变更到目标分支。",
-          rework: "已打回返工，工作树与 CLI 会话已保留。",
-          reject: "已否定并丢弃该任务工作树。",
-          continue_review: "已放行，后台将继续验证与审查。",
-        };
+        const outcome = APPROVAL_STEPS[decision].outcome;
         state.reworkOpen = false;
         state.steerDraft = "";
+        state.submittingPhase = "settled";
+        state.settledFeedback = { tone: decision === "reject" ? "warn" : "ok", text: outcome };
+        cb.onRerender();
         let notified = false;
         if (state.notifyConversation && cb.host.canMessage()) {
           const taskLabel = `任务 ${task.task_id}（${task.label}）`;
@@ -1087,16 +1150,20 @@ function renderPendingApproval(
         }
         state.feedback = {
           tone: "ok",
-          text: msgMap[decision] + (notified ? " 已通知主对话继续。" : ""),
+          text: outcome + (notified ? " 已通知主对话继续。" : ""),
         };
-        await cb.onRefresh();
-        return;
       }
+      clearSubmission();
+      state.animateResolved = settled;
+      await cb.onRefresh(true);
+      refreshed = true;
     } catch (err) {
       state.feedback = { tone: "danger", text: `调用异常：${String(err)}` };
     } finally {
-      state.submitting = false;
-      cb.onRerender();
+      if (!refreshed) {
+        clearSubmission();
+        cb.onRerender();
+      }
     }
   };
 
@@ -1105,21 +1172,17 @@ function renderPendingApproval(
     failure.setAttribute("role", "alert");
     failure.appendChild(el("strong", "", "合入失败"));
     failure.appendChild(el("pre", "raw-pre", mergeError));
-    const button = failure.appendChild(iconButton("btn", "带失败原因打回返工", icons.rotateCcw()));
-    button.disabled = state.submitting;
+    const button = failure.appendChild(decisionButton("rework", "btn", "带失败原因打回返工", icons.rotateCcw));
     button.addEventListener("click", () => void submitDecision("rework", `请修复合入失败的原因。\n${mergeError}`));
   }
 
   const actions = toolbar.appendChild(el("div", "action-row decision-actions"));
   if (reviewBypassed && approval.can_continue_review) {
-    const continueBtn = actions.appendChild(iconButton("btn btn-success", "放行并继续验证/审查", icons.shieldCheck()));
-    continueBtn.disabled = state.submitting;
+    const continueBtn = actions.appendChild(decisionButton("continue_review", "btn btn-success", "放行并继续验证/审查", icons.shieldCheck));
     continueBtn.addEventListener("click", () => void submitDecision("continue_review"));
   }
-  const approveBtn = iconButton(reviewBypassed ? "btn btn-warn" : "btn btn-success",
-    state.submitting ? "处理中..." : reviewBypassed
-      ? (skipArmed ? "确认跳过审查直接合并" : "跳过审查直接合并") : "批准并合并", icons.check());
-  approveBtn.disabled = state.submitting;
+  const approveBtn = decisionButton("approve", reviewBypassed ? "btn btn-warn" : "btn btn-success", reviewBypassed
+    ? (skipArmed ? "确认跳过审查直接合并" : "跳过审查直接合并") : "批准并合并", icons.check);
   approveBtn.addEventListener("keydown", (event) => {
     if (reviewBypassed && event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   });
@@ -1139,11 +1202,8 @@ function renderPendingApproval(
   });
   actions.appendChild(reworkBtn);
 
-  const rejectBtn = iconButton(
-    `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
-    state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃", icons.x()
-  );
-  rejectBtn.disabled = state.submitting;
+  const rejectBtn = decisionButton("reject", `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
+    state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃", icons.x);
   rejectBtn.addEventListener("click", () => void submitDecision("reject"));
   actions.appendChild(rejectBtn);
 
@@ -1160,6 +1220,7 @@ function renderPendingApproval(
     textarea.rows = 3;
     textarea.placeholder = "输入返工指引，CLI Worker 将在原工作树继续修改...";
     textarea.value = state.steerDraft;
+    textarea.disabled = state.submitting;
     textarea.addEventListener("input", () => {
       state.steerDraft = textarea.value;
     });
@@ -1169,6 +1230,7 @@ function renderPendingApproval(
     for (const preset of QUICK_STEERS) {
       const qBtn = el("button", "chip-btn", preset);
       qBtn.type = "button";
+      qBtn.disabled = state.submitting;
       qBtn.addEventListener("click", () => {
         state.steerDraft = state.steerDraft ? `${state.steerDraft}\n${preset}` : preset;
         cb.onRerender();
@@ -1177,56 +1239,58 @@ function renderPendingApproval(
     }
 
     const rwActions = drawer.appendChild(el("div", "action-row"));
-    const sendRw = iconButton("btn btn-warn", "发送返工指令", icons.rotateCcw());
-    sendRw.disabled = state.submitting;
-    sendRw.addEventListener("click", () => void submitDecision("rework", state.steerDraft));
+    const sendRw = decisionButton("rework", "btn btn-warn", "发送返工指令", icons.rotateCcw, true);
+    sendRw.addEventListener("click", () => void submitDecision("rework", state.steerDraft, true));
     rwActions.appendChild(sendRw);
   }
 }
 
 function renderResolvedApproval(
-  root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, review?: AiReview | null
-): void {
-  const status = visibleApprovalStatus(approval);
+  root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, status: string, review: AiReview | null | undefined,
+  animate: boolean
+): HTMLElement {
   const tone = ["approved", "continued"].includes(status) ? "ok" : status === "rework" ? "warn" : "danger";
-  const strip = root.appendChild(el("div", "approval-resolved-strip"));
+  const strip = root.appendChild(el("div", `approval-resolved-strip${animate ? " is-entering" : ""}`));
   strip.appendChild(icons.shieldCheck());
   strip.appendChild(el("span", "approval-label", "审批结论"));
-  strip.appendChild(el("span", `pill status-pill ${tone}`, DECISION_LABELS[status] || status));
-  if (approval.resolution_source) {
-    strip.appendChild(el("span", "pill muted mono", `来源: ${approval.resolution_source}`));
-  }
+  const pill = strip.appendChild(el("span", `pill status-pill ${tone}`, DECISION_LABELS[status] || status));
+  if (approval.resolution_source) pill.title = approval.resolution_source;
   const reason = resolveExplicitEscalationReason(task, approval, review);
   if (reason) strip.appendChild(el("span", "approval-evidence", `升级人工原因：${reason}`));
+  return strip;
 }
 
 function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
   const errCard = root.appendChild(el("section", "card spotlight tone-danger"));
-  errCard.appendChild(el("div", "alert danger", task.error || `任务状态：${taskStatusLabel(task.status)}`));
-  if (task.kind === "cli_exec") {
-    const actions = errCard.appendChild(el("div", "action-row"));
-    const retryBtn = iconButton("btn btn-sm", "重新执行", icons.rotateCcw());
-    retryBtn.disabled = state.submitting;
-    retryBtn.addEventListener("click", async () => {
-      const res = await cb.rpc.retryTask(task.task_id);
+  const errorLabel = TASK_ERROR_LABELS.get(task.error?.trim() ?? "");
+  errCard.appendChild(el("div", "alert danger", errorLabel || task.error || `任务状态：${taskStatusLabel(task.status)}`));
+  renderRecoveryActions(errCard, task, state, cb);
+}
+
+function renderRecoveryActions(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
+  if (task.kind !== "cli_exec") return;
+  const actions = root.appendChild(el("div", "action-row"));
+  const retryBtn = iconButton("btn btn-sm", "重新执行", icons.rotateCcw());
+  retryBtn.disabled = state.submitting;
+  retryBtn.addEventListener("click", async () => {
+    const res = await cb.rpc.retryTask(task.task_id);
+    state.feedback = res.error
+      ? { tone: "danger", text: res.error }
+      : { tone: "ok", text: "已重新排队执行。" };
+    await cb.onRefresh();
+  });
+  actions.appendChild(retryBtn);
+  if (task.worktree_path || task.thread_id) {
+    const resumeBtn = iconButton("btn btn-sm", "继续执行", icons.play());
+    resumeBtn.disabled = state.submitting;
+    resumeBtn.addEventListener("click", async () => {
+      const res = await cb.rpc.resumeTask(task.task_id);
       state.feedback = res.error
         ? { tone: "danger", text: res.error }
-        : { tone: "ok", text: "已重新排队执行。" };
+        : { tone: "ok", text: "已在原工作树恢复执行。" };
       await cb.onRefresh();
     });
-    actions.appendChild(retryBtn);
-    if (task.worktree_path || task.thread_id) {
-      const resumeBtn = iconButton("btn btn-sm", "继续执行", icons.play());
-      resumeBtn.disabled = state.submitting;
-      resumeBtn.addEventListener("click", async () => {
-        const res = await cb.rpc.resumeTask(task.task_id);
-        state.feedback = res.error
-          ? { tone: "danger", text: res.error }
-          : { tone: "ok", text: "已在原工作树恢复执行。" };
-        await cb.onRefresh();
-      });
-      actions.appendChild(resumeBtn);
-    }
+    actions.appendChild(resumeBtn);
   }
 }
 
@@ -1586,9 +1650,24 @@ export function renderBriefView(
     return;
   }
 
-  if (approval && isPending) renderPendingApproval(panel, task, approval, active.ai_review, state, cb);
-  if (approval && !isPending) renderResolvedApproval(panel, task, approval, active.ai_review);
-  if (task.status === "failed" || task.status === "cancelled") renderFailedTask(panel, task, state, cb);
+  let recoveryMessage: string | undefined;
+  if (approval && isPending) {
+    renderPendingApproval(panel, task, approval, active.ai_review, state, cb);
+  } else if (approval) {
+    const status = visibleApprovalStatus(approval);
+    const strip = renderResolvedApproval(panel, task, approval, status, active.ai_review, state.animateResolved);
+    const error = task.error?.trim();
+    if (task.status === "cancelled" && ((status === "rejected" && error === "approval_rejected") ||
+        (status === "expired" && error === "approval_expired"))) {
+      recoveryMessage = TASK_ERROR_LABELS.get(error);
+      strip.appendChild(el("span", "", recoveryMessage));
+      renderRecoveryActions(strip, task, state, cb);
+    }
+  }
+  state.animateResolved = false;
+  if (!recoveryMessage && (task.status === "failed" || task.status === "cancelled")) {
+    renderFailedTask(panel, task, state, cb);
+  }
   if (isLive) panel.appendChild(renderLiveActivity(task, true));
 
   const summaryCard = panel.appendChild(el("section", "card brief-overview"));
@@ -1629,8 +1708,7 @@ export function renderBriefView(
     flow.appendChild(renderTaskProgress(task.status, task.progress));
   }
 
-  const conclusion = summaryCard.appendChild(el("section", "brief-section brief-conclusion"));
-  conclusion.appendChild(el("h3", "brief-section-title", "执行结论"));
+  const conclusion = summaryCard.appendChild(el("div", "brief-section brief-conclusion"));
   renderRichSummary(
     conclusion.appendChild(el("div", "rich-text")),
     active.coder_summary || (isCurrent && !approval?.checkpoint_round && task.status !== "queued" && task.final_message) ||

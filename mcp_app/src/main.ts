@@ -319,8 +319,8 @@ function render() {
         if (dashboardState.payload) render();
         void refreshDashboard(false);
       },
-      onRefresh: async () => {
-        if (isCurrent()) await refreshBrief(false);
+      onRefresh: async (afterDecision) => {
+        if (isCurrent()) await refreshBrief(false, undefined, afterDecision);
       },
       onRerender: () => {
         if (isCurrent()) render();
@@ -363,16 +363,17 @@ async function refreshDashboard(silent: boolean): Promise<void> {
   }
 }
 
-async function refreshBrief(silent: boolean, approvalId?: string | null): Promise<void> {
-  if (mode !== "brief" || !briefState || refreshRequest) return;
+async function refreshBrief(silent: boolean, approvalId?: string | null, afterDecision = false): Promise<void> {
+  if (mode !== "brief" || !briefState || (!afterDecision && (refreshRequest || briefState.submittingPhase))) return;
   const cur = briefState;
+  // A decision needs a fresh brief even if a pre-decision refresh is still in flight.
   const request = refreshRequest = Symbol();
   if (!silent && !cur.payload) {
     root.replaceChildren(el("div", "loading-shell", "正在刷新任务简报..."));
   }
   try {
     const data = await rpc.getTaskBrief(cur.taskId, approvalId);
-    if (refreshRequest !== request) return;
+    if (refreshRequest !== request || cur.submittingPhase) return;
     const files = data.approval?.changed_files || data.task?.approval?.changed_files || [];
     if (cur.diffState && files.length) {
       if (!cur.payload) cur.diffState.selectedFile = files[0];
@@ -386,13 +387,13 @@ async function refreshBrief(silent: boolean, approvalId?: string | null): Promis
       syncWebUrl(buildWebBriefUrl(data.task.task_id, pendingAid), true);
     }
   } catch (err) {
-    if (refreshRequest !== request) return;
+    if (refreshRequest !== request || cur.submittingPhase) return;
     if (cur.payload) cur.feedback = { tone: "danger", text: String(err) };
     else cur.payload = { error: String(err) };
   } finally {
     if (refreshRequest === request) {
       refreshRequest = null;
-      render();
+      if (!cur.submittingPhase) render();
     }
   }
 }

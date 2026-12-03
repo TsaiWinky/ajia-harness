@@ -14,7 +14,7 @@
   --panel: color-mix(in srgb, var(--canvas) 68%, var(--tertiary));
   --panel-head: color-mix(in srgb, var(--tertiary) 55%, var(--surface));
   --rim: inset 0 1px 0 light-dark(#ffffffd9, #ffffff12);
-  --shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+  --shadow: 0 1px 3px light-dark(rgba(0, 0, 0, 0.09), rgba(0, 0, 0, 0.48));
   --radius: 12px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -569,6 +569,8 @@ button, input, textarea, select {
   align-items: center;
   gap: 4px;
   max-width: 100%;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px light-dark(#1018280a, #ffffff12);
 }
 
 .seg-tab {
@@ -597,7 +599,7 @@ button, input, textarea, select {
 }
 
 .seg-tab[aria-pressed="true"], .brief-rounds .chip-btn.active {
-  box-shadow: var(--rim), 0 1px 2px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.35));
+  box-shadow: var(--rim), 0 1px 2px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.5));
 }
 
 .seg-count {
@@ -1000,7 +1002,8 @@ button, input, textarea, select {
 }
 
 .live-event-source {
-  margin-inline-end: 6px;
+  display: inline-block;
+  margin-inline-end: 8px;
   color: var(--secondary-text);
   font-size: 13px;
 }
@@ -1016,7 +1019,7 @@ button, input, textarea, select {
 
 .live-event-duration {
   display: inline-block;
-  margin-inline-start: 6px;
+  margin-inline-start: 8px;
   padding: 0 5px;
   border-radius: 4px;
   background: var(--panel);
@@ -1205,6 +1208,45 @@ button, input, textarea, select {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--warn-text) 18%, transparent);
 }
 
+.is-spinning {
+  animation: spin 750ms linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(1turn); }
+}
+
+.spotlight.is-submitting .btn:disabled {
+  opacity: 0.68;
+}
+
+.spotlight.is-submitting .btn.approval-action-active {
+  opacity: 1;
+  cursor: wait;
+}
+
+.approval-step {
+  font-size: 13px;
+}
+
+.spotlight.is-settled .approval-step {
+  flex-wrap: wrap;
+  color: var(--tone-text);
+}
+
+.approval-sync {
+  font-size: 12px;
+}
+
+.approval-resolved-strip.is-entering, .spotlight.is-settled, .toast-banner {
+  animation: approval-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes approval-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 .spotlight-toolbar {
   gap: 8px 16px;
 }
@@ -1228,6 +1270,7 @@ button, input, textarea, select {
 
 .approval-label { color: var(--text); font-weight: 650; }
 .approval-evidence { white-space: pre-wrap; }
+.approval-resolved-strip > .action-row { margin-inline-start: auto; }
 
 .countdown-pill {
   font-family: var(--mono);
@@ -1729,8 +1772,31 @@ button, input, textarea, select {
 }
 
 .goal-toggle {
-  align-self: flex-start;
-  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--meta-text);
+  cursor: pointer;
+}
+
+.goal-toggle:is(:hover, :focus-visible) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.goal-toggle svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 180ms ease;
+}
+
+.goal-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
 }
 
 .inline-task-bar, .inline-task-status {
@@ -1869,13 +1935,20 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
 .diff-mode-tabs .seg-tab { white-space: nowrap; }
 
 .diff-file-chips {
-  padding: 0 0 8px;
+  flex: 1;
+  min-width: 0;
 }
 
 .diff-file-chips .chip-btn {
   border-color: var(--hairline);
   border-radius: 6px;
   color: var(--secondary-text);
+}
+.diff-file-chips .chip-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .diff-file-chips .chip-btn.active {
   border-color: color-mix(in srgb, var(--info-border) 38%, var(--hairline));
@@ -2080,8 +2153,12 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
   .task-card-actions svg { display: none; }
 }
 
+@media (width <= 540px) {
+  .diff-file-chips { flex-basis: 100%; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .btn, .chip-btn, .seg-tab, .task-card, .task-title-chevron, .search-kbd { transition: none; }
+  .btn, .chip-btn, .seg-tab, .task-card, .task-title-chevron, .search-kbd, .goal-toggle svg { transition: none; }
 
   :is(.btn, .chip-btn, .file-ref, .seg-tab):active:not(:disabled) {
     transform: none;
@@ -2093,4 +2170,7 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
   }
 
   .pipeline-step.step-current .pipeline-icon { animation: none; }
+  .is-spinning, .approval-resolved-strip.is-entering, .spotlight.is-settled, .toast-banner {
+    animation: none;
+  }
 }

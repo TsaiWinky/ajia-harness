@@ -386,6 +386,24 @@ export function renderLazyDiffPanel(
   } else if (paths.length === 1) {
     const pathLabel = toolbar.appendChild(el("span", "diff-picker diff-single-path mono", paths[0]));
     pathLabel.title = paths[0];
+  } else if (paths.length >= 2) {
+    const fileBar = toolbar.appendChild(el("div", "diff-file-chips"));
+    const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, "全部");
+    allChip.type = "button";
+    allChip.setAttribute("aria-pressed", String(diffState.selectedFile === null));
+    allChip.addEventListener("click", () => selectFile(null));
+    fileBar.appendChild(allChip);
+
+    for (const fp of paths) {
+      const shortName = fp.split("/").pop() || fp;
+      const chip = el("button", `chip-btn icon-label ${diffState.selectedFile === fp ? "active" : ""}`);
+      chip.append(icons.fileText(), el("span", "", shortName));
+      chip.type = "button";
+      chip.setAttribute("aria-pressed", String(diffState.selectedFile === fp));
+      chip.title = fp;
+      chip.addEventListener("click", () => selectFile(fp));
+      fileBar.appendChild(chip);
+    }
   }
 
   const rightControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
@@ -427,26 +445,6 @@ export function renderLazyDiffPanel(
     }, 1200);
   });
   rightControls.appendChild(copyBtn);
-
-  if (paths.length >= 2 && paths.length <= 8) {
-    const fileBar = container.appendChild(el("div", "diff-file-chips"));
-    const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, "全部");
-    allChip.type = "button";
-    allChip.setAttribute("aria-pressed", String(diffState.selectedFile === null));
-    allChip.addEventListener("click", () => selectFile(null));
-    fileBar.appendChild(allChip);
-
-    for (const fp of paths) {
-      const shortName = fp.split("/").pop() || fp;
-      const chip = el("button", `chip-btn icon-label ${diffState.selectedFile === fp ? "active" : ""}`);
-      chip.append(icons.fileText(), el("span", "", shortName));
-      chip.type = "button";
-      chip.setAttribute("aria-pressed", String(diffState.selectedFile === fp));
-      chip.title = fp;
-      chip.addEventListener("click", () => selectFile(fp));
-      fileBar.appendChild(chip);
-    }
-  }
 
   if (diffState.loading.has(selectedFile)) {
     container.appendChild(el("div", "empty-box", "正在加载代码变更…")).setAttribute("role", "status");
