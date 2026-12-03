@@ -406,13 +406,13 @@ test('Brief CSS layers the approval stamp over the full-width title with theme-a
   assert.doesNotMatch(css, /\.brief-header \.title-wrap[^{}]*\{[^}]*\b(?:padding-inline-end|min-height):/);
 
   const stamp = css.match(/^\.approval-stamp\s*\{([^}]+)\}/m)[1];
-  assert.match(stamp, /position: absolute;[^}]*z-index: 2;[^}]*inset-inline-end: 18px;[^}]*top: 44%;/);
+  assert.match(stamp, /position: absolute;[^}]*z-index: 2;[^}]*inset-inline-end: calc\(10% \+ 18px\);[^}]*top: 44%;/);
   assert.match(stamp, /transform: translateY\(-50%\) rotate\(-14deg\);/);
   assert.match(stamp, /pointer-events: none;[^}]*user-select: none;/);
   assert.match(stamp, /--stamp-opacity: 0\.72;[^}]*opacity: var\(--stamp-opacity\);[^}]*mix-blend-mode: multiply;/);
   assert.match(css, /:root\[data-theme="dark"\] \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
   assert.match(css, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-theme\]\) \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
-  assert.match(css, /@media \(width <= 540px\)\s*\{\s*\.approval-stamp\s*\{\s*inset-inline-end: 6px;\s*\}\s*\.approval-stamp svg\s*\{\s*width: 80px;\s*height: 80px;/);
+  assert.match(css, /@media \(width <= 540px\)\s*\{\s*\.approval-stamp\s*\{\s*inset-inline-end: calc\(10% \+ 6px\);\s*\}\s*\.approval-stamp svg\s*\{\s*width: 80px;\s*height: 80px;/);
 
   assert.match(css, /\.title-wrap:has\(\.approval-stamp\.is-stamping\)\s*\{\s*overflow-x: clip;\s*overflow-y: visible;/);
   assert.match(css, /\.approval-stamp\.is-stamping\s*\{\s*animation: approval-stamp-slam 380ms/);

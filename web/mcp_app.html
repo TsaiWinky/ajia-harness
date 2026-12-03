@@ -155,7 +155,7 @@ button, input, textarea, select {
   --stamp-opacity: 0.72;
   position: absolute;
   z-index: 2;
-  inset-inline-end: 18px;
+  inset-inline-end: calc(10% + 18px);
   top: 44%;
   transform: translateY(-50%) rotate(-14deg);
   pointer-events: none;
@@ -2233,7 +2233,7 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
 }
 
 @media (width <= 540px) {
-  .approval-stamp { inset-inline-end: 6px; }
+  .approval-stamp { inset-inline-end: calc(10% + 6px); }
   .approval-stamp svg { width: 80px; height: 80px; }
   .diff-file-chips { flex-basis: 100%; }
 }
