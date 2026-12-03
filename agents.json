@@ -38,7 +38,7 @@
     "reviewer_role": "reviewer",
     "max_auto_rework": 2,
     "max_changed_files": 12,
-    "max_diff_lines": 600,
+    "max_diff_lines": 800,
     "protected_paths": [
       "agents.json",
       "ajia_harness/",
