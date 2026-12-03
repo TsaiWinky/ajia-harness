@@ -100,6 +100,7 @@ const VERDICT_LABELS: Record<string, string> = {
 
 const DECISION_LABELS: Record<string, string> = {
   auto_approved: "AI 自动批准",
+  awaiting_human_merge: "审查通过，待人工合入",
   auto_rework: "自动返工",
   escalated: "升级人工定夺",
   pending: "待定夺",
@@ -148,7 +149,8 @@ export interface BriefViewState {
   showRawEvents: boolean;
   reworkOpen: boolean;
   steerDraft: string;
-  notifyConversation: boolean;
+  notifyAfterMerge: boolean;
+  notifyAfterIntervention: boolean;
   rejectArmed: boolean;
   skipReviewApprovalId: string | null;
   rollbackAction: "rework" | "prepare_approval" | null;
@@ -164,12 +166,20 @@ export interface BriefViewState {
   diffState: LazyDiffState | null;
 }
 
+type NotifyPrefs = Pick<BriefViewState, "notifyAfterMerge" | "notifyAfterIntervention">;
+const paneNotifyPrefs = new Map<string, Partial<NotifyPrefs>>();
+
 export function createBriefViewState(
   taskId: string,
   payload: BriefPayload | null,
   inlineMode: boolean
 ): BriefViewState {
   const changed = payload?.approval?.changed_files || payload?.task?.approval?.changed_files || [];
+  const prefs = paneNotifyPrefs.get(taskId) ?? {};
+  if (payload?.notify_after_merge && prefs.notifyAfterMerge === undefined) {
+    prefs.notifyAfterMerge = true;
+    paneNotifyPrefs.set(taskId, prefs);
+  }
   return {
     taskId,
     payload,
@@ -183,7 +193,8 @@ export function createBriefViewState(
     showRawEvents: false,
     reworkOpen: false,
     steerDraft: "",
-    notifyConversation: true,
+    notifyAfterMerge: prefs.notifyAfterMerge ?? false,
+    notifyAfterIntervention: prefs.notifyAfterIntervention ?? true,
     rejectArmed: false,
     skipReviewApprovalId: null,
     rollbackAction: null,
@@ -868,6 +879,8 @@ function renderChecksCard(
 }
 
 export interface BriefCallbacks {
+  watching: boolean;
+  onToggleWatch: () => void;
   rpc: HarnessRpc;
   host: HostBridge;
   onBackToDashboard: () => void;
@@ -875,15 +888,17 @@ export interface BriefCallbacks {
   onRerender: () => void;
 }
 
-function renderNotifyToggle(state: BriefViewState): HTMLElement {
+function renderNotifyToggle(state: BriefViewState, forIntervention = false): HTMLElement {
+  const field = forIntervention ? "notifyAfterIntervention" : "notifyAfterMerge";
   const label = el("label", "checkbox-label");
   const checkbox = el("input");
   checkbox.type = "checkbox";
-  checkbox.checked = state.notifyConversation;
+  checkbox.checked = state[field];
   checkbox.addEventListener("change", () => {
-    state.notifyConversation = checkbox.checked;
+    state[field] = checkbox.checked;
+    paneNotifyPrefs.set(state.taskId, { ...paneNotifyPrefs.get(state.taskId), [field]: checkbox.checked });
   });
-  label.append(checkbox, document.createTextNode("提交后通知主对话继续"));
+  label.append(checkbox, document.createTextNode(forIntervention ? "操作后通知主对话" : "合入后通知主对话继续"));
   return label;
 }
 
@@ -924,7 +939,7 @@ function renderRollbackActions(
         : `已恢复 R${round} 快照并生成新审批单。`;
       state.feedback = { tone: "ok", text: outcome };
       await cb.onRefresh();
-      if (state.notifyConversation && cb.host.canMessage()) {
+      if (state.notifyAfterIntervention && cb.host.canMessage()) {
         try {
           const followup = mode === "rework" ? "请使用 wait_cli_task 跟进新轮次。" : "请在任务简报中查看新审批单。";
           const notified = await cb.host.sendConversationMessage(
@@ -976,7 +991,7 @@ function renderRollbackActions(
     }
   });
   prepare.id = "checkpoint-prepare";
-  if (!isPending && cb.host.canMessage()) actions.appendChild(renderNotifyToggle(state));
+  if (!isPending && cb.host.canMessage()) actions.appendChild(renderNotifyToggle(state, true));
 
   if (reworkOpen) {
     const drawer = card.appendChild(el("div", "rework-drawer"));
@@ -1142,7 +1157,7 @@ function renderPendingApproval(
         state.settledFeedback = { tone: decision === "reject" ? "warn" : "ok", text: outcome };
         cb.onRerender();
         let notified = false;
-        if (state.notifyConversation && cb.host.canMessage()) {
+        if ((decision === "approve" ? state.notifyAfterMerge : state.notifyAfterIntervention) && cb.host.canMessage()) {
           const taskLabel = `任务 ${task.task_id}（${task.label}）`;
           const chatMsg = {
             approve: `已批准并合并${taskLabel}，请继续后续步骤。`,
@@ -1216,7 +1231,7 @@ function renderPendingApproval(
   actions.appendChild(rejectBtn);
 
   if (cb.host.canMessage()) {
-    actions.appendChild(renderNotifyToggle(state));
+    actions.appendChild(renderNotifyToggle(state, state.reworkOpen || state.rejectArmed));
   }
 
   if (state.reworkOpen) {
@@ -1649,6 +1664,14 @@ export function renderBriefView(
   refreshBtn.setAttribute("aria-label", "刷新");
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
+  if (isLive && cb.host.canMessage()) {
+    const watch = el("button", "btn btn-sm", cb.watching ? "停止后台等待" : "后台等待");
+    watch.type = "button";
+    watch.title = "保持控制塔打开，任务待审批或结束时通知主对话";
+    watch.setAttribute("aria-pressed", String(cb.watching));
+    watch.addEventListener("click", cb.onToggleWatch);
+    headerRight.appendChild(watch);
+  }
   headerRight.appendChild(refreshBtn);
 
   // Active model context attachment banner

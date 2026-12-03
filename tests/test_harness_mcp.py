@@ -229,6 +229,7 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                 tools_by_name = {t.name: t for t in tools_res.tools}
                 tool_names = set(tools_by_name)
                 expected_app_only = {
+                    "app_watch_task",
                     "app_list_tasks",
                     "app_get_task_brief",
                     "app_get_task_diff",

@@ -727,6 +727,37 @@ def test_wait_for_task_wakes_on_background_transition(monkeypatch):
             engine.cancel_task(tid)
 
 
+def test_watch_notice_is_atomic_and_scoped_to_each_approval(api):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    state, _, request = api
+    task = state.engine.start_cli_task("watch", ".")
+    tid = task["task_id"]
+    path = f"/tasks/{tid}/watch-notice"
+    assert request("POST", path, b'{"client_id":"other"}', headers={})[0] == 403
+    assert request("POST", path, b"[]")[0] == 400
+    assert "notify" not in state.engine.claim_watch_notice(tid, "early")
+    state.engine.set_cli_waiting_approval(tid, "edit", ["a"], "", "")
+    barrier = Barrier(2)
+
+    def claim(client):
+        barrier.wait(timeout=2)
+        code, _, data = request("POST", path, json.dumps({"client_id": client}).encode())
+        assert code == 200
+        return json.loads(data)["notify"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(claim, ("first", "second")))
+    assert sorted(claims) == [False, True]
+    losing_client = ("first", "second")[claims.index(False)]
+    # Late log events do not reset the claim. A replacement approval does.
+    state.engine.record_cli_event(tid, "output", "late event")
+    assert not state.engine.claim_watch_notice(tid, losing_client)["notify"]
+    state.engine.set_cli_waiting_approval(tid, "edit", ["b"], "", "")
+    assert state.engine.claim_watch_notice(tid, losing_client)["notify"]
+
+
 def test_wait_for_task_timeout():
     import time
 
@@ -779,10 +810,12 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
     monkeypatch.setattr(server, "CliTaskDispatcher", Mock())
     monkeypatch.setattr(server.signal, "signal", Mock())
 
-    def http(method, url, payload=None, timeout=15):
+    monkeypatch.setattr(server, "_approval_headers", lambda: {"X-Approval-Token": state.approval_token})
+
+    def http(method, url, payload=None, timeout=15, *, headers=None):
         calls.append((method, url, timeout))
         parsed = urlparse(url)
-        code, _, raw = request(method, f"{parsed.path}?{parsed.query}")
+        code, _, raw = request(method, f"{parsed.path}?{parsed.query}", json.dumps(payload).encode() if payload else b"", headers or {})
         return code, json.loads(raw)
 
     monkeypatch.setattr(server, "_http_json", http)
@@ -822,7 +855,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             schema = tool.input_schema
             assert schema["required"] == ["task_id"]
             props = schema["properties"]
-            assert props["timeout_sec"] == {"type": "number", "default": 120, "minimum": 1, "maximum": 300}
+            assert props["timeout_sec"] == {"type": "number", "default": 150, "minimum": 1, "maximum": 300}
             assert props["after_seq"]["default"] == 0
             assert props["statuses"]["default"] == ["waiting_for_approval", "completed", "failed", "cancelled"]
             assert "get_cli_task" in tool.description
@@ -831,7 +864,57 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
                 return await self.call(ctx, types.CallToolRequestParams(
                     name="wait_cli_task", arguments={"task_id": tid, **options}))
 
+            async def ui(name, **kwargs):
+                return await self.call(ctx, types.CallToolRequestParams(name=name, arguments={"task_id": tid, **kwargs}))
+
+            opened = await ui("open_harness_ui", watch=True, notify_after_merge=True)
+            assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
+            assert opened.structured_content["load_brief"] is True
+            receipt = opened.structured_content["watch_id"]
+            assert opened.structured_content["notify_after_merge"]
+            async def poll(receipt, client):
+                return (await ui("app_watch_task", watch_id=receipt, client_id=client)).structured_content
+
+            assert (await poll(receipt, "pane-A"))["accepted"]
+            assert not (await poll(receipt, "pane-B"))["accepted"]
+            await ui("app_watch_task", watch_id=receipt, client_id="pane-B", release=True)
+            assert json.loads((await call(watch_id=receipt)).content[0].text)["background_wait"]
+            # An ACK reply lost after the coordinator has left is safe to replay.
+            assert (await poll(receipt, "pane-A"))["accepted"]
+            assert not (await poll(receipt, "pane-B"))["accepted"]
+            second = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
+            assert (await poll(second, "pane-B"))["accepted"]
+            reversed_targets = list(reversed(props["statuses"]["default"]))
+            assert json.loads((await call(watch_id=second, statuses=reversed_targets)).content[0].text)["background_wait"]
+            custom = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
+            assert (await poll(custom, "pane-C"))["accepted"]
+            matched = json.loads((await call(watch_id=custom, statuses=["queued"])).content[0].text)
+            assert matched["task"]["status"] == "queued" and not matched["timed_out"]
+            assert not (await poll(custom, "pane-C"))["accepted"]
+            filtered = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
+            assert (await poll(filtered, "pane-C"))["accepted"]
+            timed = json.loads((await call(watch_id=filtered, statuses=["completed"], timeout_sec=1)).content[0].text)
+            assert timed["timed_out"] and timed["task"]["status"] == "queued"
+            unclaimed = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
+            already_ready = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
+            assert (await poll(already_ready, "pane-D"))["accepted"]
             engine.set_cli_waiting_approval(tid, "edit", ["file"], "stat", DIFF)
+            # Both tickets were handed off, but only the winning pane may send.
+            assert (await poll(second, "pane-B"))["notify"]
+            assert not (await poll(receipt, "pane-A"))["notify"]
+            assert (await poll(second, "pane-B"))["notify"]
+            assert (await poll(already_ready, "pane-D"))["pending_confirmation"]
+            ready = json.loads((await call(watch_id=already_ready)).content[0].text)
+            assert ready["task"]["status"] == "waiting_for_approval" and not ready["timed_out"]
+            assert not (await poll(already_ready, "pane-D"))["accepted"]
+            await ui("app_watch_task", watch_id=second, client_id="pane-B", release=True)
+            assert not (await poll(second, "pane-B"))["accepted"]
+            fallback = await call(watch_id=unclaimed, timeout_sec=1)
+            assert json.loads(fallback.content[0].text)["task"]["status"] == "waiting_for_approval"
+            assert not (await ui("app_watch_task", watch_id=unclaimed)).structured_content["accepted"]
+            assert "watch_id" not in (await ui("open_harness_ui", watch=True)).structured_content
+            worker_calls.clear()
+            calls.clear()
             task = engine.get_task(tid)
             aid = task["approval"]["approval_id"]
             if mode == "b":
@@ -882,12 +965,12 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
     if mode == "a":
         assert len(worker_calls) == 4
         assert worker_calls[0].func == engine.wait_for_task
-        assert worker_calls[0].keywords["timeout_sec"] == 120
+        assert worker_calls[0].keywords["timeout_sec"] == 150
     if mode == "b":
         assert len(worker_calls) == 5
-        assert calls[0][0] == "GET" and calls[0][2] == 135
+        assert calls[0][0] == "GET" and calls[0][2] == 165
         query = parse_qs(urlparse(calls[0][1]).query)
-        assert float(query["wait_sec"][0]) == 120
+        assert float(query["wait_sec"][0]) == 150
         assert query["statuses"] == ["waiting_for_approval,completed,failed,cancelled"]
         assert calls[2][2] == 16
 

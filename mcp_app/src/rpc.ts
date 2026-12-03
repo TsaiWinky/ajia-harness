@@ -101,6 +101,14 @@ export class McpAppRpc implements HarnessRpc {
     }
   }
 
+  watchStatus(taskId: string, clientId: string, receipt?: string, release = false) {
+    return this.call<{ status?: string; accepted?: boolean; pending_confirmation?: boolean; notify?: boolean;
+                       human_merged?: boolean; missing?: boolean; error?: string }>(
+      "app_watch_task", { task_id: taskId, client_id: clientId, ...(receipt ? { watch_id: receipt } : {}),
+                          ...(release ? { release: true } : {}) }
+    );
+  }
+
   listTasks(status?: string | null): Promise<DashboardPayload> {
     const args: Record<string, unknown> = {};
     if (status && status !== "all") args.status = status;

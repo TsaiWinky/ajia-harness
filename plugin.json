@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ajia-harness",
   "displayName": "Ajia Harness",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Contract-enforced local CLI agent harness for Codex & Claude with git worktree isolation, read-only AI review, checkpoints, and an MCP App approval gate.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

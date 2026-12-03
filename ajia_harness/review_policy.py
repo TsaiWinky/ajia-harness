@@ -18,7 +18,7 @@ SENSITIVE_REVIEW_PATHS = (
 )
 
 DEFAULT_REVIEW_POLICY = {
-    "enabled": True, "reviewer_role": "reviewer", "max_auto_rework": 2,
+    "enabled": True, "auto_merge": True, "reviewer_role": "reviewer", "max_auto_rework": 2,
     "max_changed_files": 12, "max_diff_lines": 600,
     "protected_paths": [
         "review_policy.py", "cli_orchestrator.py", "task_engine.py", "daemon.py", "server.py",
@@ -74,7 +74,10 @@ def merge_review_policies(*layers: dict[str, Any] | None) -> dict[str, Any]:
     policy: dict[str, Any] = {}
     for layer in layers:
         for key, value in (layer or {}).items():
-            if key in {"protected_paths", "forbidden_paths"}:
+            if key == "auto_merge":
+                # A task can request human approval but cannot undo a trusted manual gate.
+                policy[key] = policy.get(key, True) is True and value is True
+            elif key in {"protected_paths", "forbidden_paths"}:
                 paths = policy.get(key, [])
                 additions = [item.strip() for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
                 policy[key] = list(dict.fromkeys([*paths, *additions]))
@@ -550,6 +553,8 @@ def build_reviewer_prompt(task: dict[str, Any], changes: dict[str, Any], policy:
         )
     return (
         "请在当前隔离工作区进行只读审查，不得修改文件。检查需求完成度、缺陷、风险及测试证据。"
+        "逐个核对变更文件，若 diff_preview 截断则在工作区读取缺失的差异（含新增文件）。"
+        "需人工判断时，在 summary 中写明文件、位置和具体问题。"
         "rework 仅用于真实阻断级缺陷或回归。"
         "低频展示瑕疵、非核心兼容边角、轻微风格建议或需多重罕见异常叠加的理论时序组合均为非阻断项，"
         "若仅有这些问题，应判 approve 并在 summary 中简要记录。"
@@ -714,4 +719,6 @@ def evaluate_review_policy(
             reasons.append("未确认测试通过")
     if reasons or protected_violations or manual_reasons:
         return decide("escalated", "；".join(reasons))
+    if not policy["auto_merge"]:
+        return decide("awaiting_human_merge")
     return decide("auto_approved")

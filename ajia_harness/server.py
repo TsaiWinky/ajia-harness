@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -40,6 +42,16 @@ from .task_engine import TaskEngine
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
+WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
+
+
+@dataclass
+class PaneReceipt:
+    task_id: str
+    expires: float
+    ready: anyio.Event = field(default_factory=anyio.Event)
+    client_id: str | None = None
+    confirmed: bool = False
 
 
 def _default_daemon_url() -> str:
@@ -76,6 +88,7 @@ MODEL_SUMMARY_TOOLS = {
 }
 APP_ONLY_TOOLS = {
     "app_list_tasks",
+    "app_watch_task",
     "app_get_task_brief",
     "app_get_task_diff",
     "app_resolve_approval",
@@ -383,7 +396,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             description=(
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
-                "get_cli_task with scheduled wakeups. In Antigravity use 120–150 seconds per call "
+                "get_cli_task with scheduled wakeups. In Antigravity use 150 seconds per call "
                 "and continue with after_seq=last_event_seq for longer jobs. "
                 "Returns status, decision and recent state changes."
             ),
@@ -391,10 +404,11 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string"},
-                    "timeout_sec": {"type": "number", "default": 120, "minimum": 1, "maximum": 300},
+                    "watch_id": {"type": "string", "description": "Confirm a pane watch for the default statuses. Custom targets, an already-ready task or an unavailable pane use ordinary wait."},
+                    "timeout_sec": {"type": "number", "default": 150, "minimum": 1, "maximum": 300},
                     "after_seq": {"type": "integer", "default": 0},
                     "statuses": {"type": "array", "items": {"type": "string"},
-                                 "default": ["waiting_for_approval", "completed", "failed", "cancelled"]},
+                                 "default": list(WATCH_STATUSES)},
                 },
                 "required": ["task_id"],
             },
@@ -445,7 +459,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Task prompt for the local CLI worker"},
+                    "prompt": {"type": "string", "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands."},
                     "role": {"type": ["string", "null"], "description": "Optional preset role from agents.json"},
                     "label": {"type": ["string", "null"], "description": (
                         "workspace-write 任务最终单笔 squash 提交的单行主题。"
@@ -458,7 +472,9 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
                     "timeout_sec": {"type": ["integer", "null"], "minimum": 5, "maximum": 1800},
                     "auto_review": {"type": ["boolean", "null"]},
-                    "review_policy": {"type": ["object", "null"]},
+                    "review_policy": {"type": ["object", "null"], "properties": {
+                        "auto_merge": {"type": "boolean", "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes)."},
+                    }},
                     "allowed_paths": {
                         "type": ["array", "null"],
                         "items": {"type": "string"},
@@ -551,9 +567,21 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "properties": {
                     "task_id": {"type": ["string", "null"], "description": "Optional task_id to open directly in Brief view"},
                     "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
+                    "watch": {"type": "boolean", "description": "For long jobs, let the open pane notify this chat at the next approval or terminal state. Confirm with the returned watch_id."},
+                    "notify_after_merge": {"type": "boolean", "description": "Enable only when the coordinator has a follow-up after human approval."},
                 },
             },
             meta=HARNESS_PANE_META,
+        ),
+        types.Tool(
+            name="app_watch_task",
+            description="App-only: read a watched task's status and acknowledge a message-capable pane.",
+            inputSchema={"type": "object", "properties": {
+                "task_id": {"type": "string"}, "watch_id": {"type": "string"},
+                "client_id": {"type": "string", "minLength": 1},
+                "release": {"type": "boolean"},
+            }, "required": ["task_id"]},
+            meta=APP_ONLY_META,
         ),
         types.Tool(
             name="app_list_tasks",
@@ -701,6 +729,18 @@ async def run_server(
     engine: TaskEngine | None = TaskEngine(mode="mode_a_inproc") if mode == "a" else None
     dispatcher: CliTaskDispatcher | None = CliTaskDispatcher(engine=engine) if engine is not None else None
 
+    # Each receipt connects one model call to a mounted pane in this MCP server.
+    # Unconfirmed receipts expire. A confirmed ticket survives transport retries
+    # and suspended browser timers until its watcher releases it.
+    receipts: dict[str, PaneReceipt] = {}
+
+    async def watch_status(tid: str) -> tuple[int, dict[str, Any]]:
+        if engine is None:
+            return await anyio.to_thread.run_sync(
+                _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/status")
+        state = engine.get_watch_status(tid)
+        return (200, state) if state else (404, {"error": "Task not found"})
+
     @asynccontextmanager
     async def lifespan(_srv: Server[Any]) -> AsyncIterator[dict[str, Any]]:
         if mode == "a" and engine is not None and dispatcher is not None:
@@ -785,11 +825,27 @@ async def run_server(
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
-            wait_sec = float(args.get("timeout_sec", 120))
+            wait_sec = float(args.get("timeout_sec", 150))
             if not 1 <= wait_sec <= 300:
                 return _text_result({"error": "timeout_sec must be between 1 and 300"}, is_error=True)
+            receipt_id = args.get("watch_id")
+            statuses = args.get("statuses", WATCH_STATUSES)
+            receipt = receipts.get(receipt_id) if isinstance(receipt_id, str) else None
+            if receipt and receipt.task_id == tid and receipt.expires > time.monotonic():
+                deadline = time.monotonic() + wait_sec
+                if set(statuses) == set(WATCH_STATUSES):
+                    with anyio.move_on_after(min(3.0, wait_sec)):
+                        await receipt.ready.wait()
+                    if receipt.ready.is_set():
+                        code, state = await watch_status(tid)
+                        if receipts.get(receipt_id) is receipt and code == 200 and state["status"] in ("queued", "running"):
+                            receipt.confirmed = True
+                            receipt.expires = float("inf")
+                            return _text_result({"task_id": tid, "background_wait": True,
+                                                 "message": "Pane is watching. End this turn; it will notify the conversation."})
+                receipts.pop(receipt_id, None)
+                wait_sec = max(0.001, deadline - time.monotonic())
             after_seq = int(args.get("after_seq", 0))
-            statuses = args.get("statuses", ["waiting_for_approval", "completed", "failed", "cancelled"])
             if engine is not None:
                 ok, result = await anyio.to_thread.run_sync(partial(
                     engine.wait_for_task, tid, target_statuses=set(statuses),
@@ -889,13 +945,37 @@ async def run_server(
             if name == "open_harness_ui":
                 tid_opt = args.get("task_id")
                 req_view = args.get("view")
+                if args.get("watch") and (not isinstance(tid_opt, str) or not tid_opt.strip() or req_view == "dashboard"):
+                    return _text_result({"error": "watch requires a task brief and task_id"}, is_error=True)
                 if isinstance(tid_opt, str) and tid_opt.strip() and req_view != "dashboard":
-                    code_u, payload_u = await _fetch_brief(tid_opt.strip())
+                    if args.get("watch") or args.get("notify_after_merge"):
+                        # The host may discard large UI tool results. Deliver the receipt
+                        # with just the status and let the pane load its brief separately.
+                        code_u, state = await watch_status(tid_opt.strip())
+                        payload_u = {"view": "brief", "task": state, "load_brief": True} if code_u == 200 else state
+                    else:
+                        code_u, payload_u = await _fetch_brief(tid_opt.strip())
                     summary = (
                         f"Opened Ajia Harness Brief for task {tid_opt.strip()}."
                         if code_u < 400
                         else f"Ajia Harness UI error ({code_u}): {payload_u.get('error', 'unknown')}"
                     )
+                    if code_u < 400:
+                        if args.get("notify_after_merge") is True:
+                            payload_u["notify_after_merge"] = True
+                        if args.get("watch") is True:
+                            status = payload_u["task"]["status"]
+                            summary += f" Status: {status}."
+                            if status in {"queued", "running"}:
+                                now = time.monotonic()
+                                for key, entry in list(receipts.items()):
+                                    if entry.expires <= now:
+                                        del receipts[key]
+                                watch_id = secrets.token_urlsafe(16)
+                                receipts[watch_id] = PaneReceipt(tid_opt.strip(), now + 180)
+                                payload_u["watch_id"] = watch_id
+                                summary += (f" Confirm pane handoff once with wait_cli_task(task_id={tid_opt.strip()!r}, "
+                                            f"watch_id={watch_id!r}).")
                 else:
                     code_u, payload_u = await _fetch_dashboard()
                     counts = payload_u.get("counts") or {}
@@ -910,6 +990,41 @@ async def run_server(
                     structured_content=payload_u,
                     isError=False if code_u == 503 else code_u >= 400,
                 )
+
+            if name == "app_watch_task":
+                tid = str(args["task_id"])
+                client_id = args.get("client_id")
+                receipt = None
+                if "watch_id" in args:
+                    receipt = receipts.get(args["watch_id"])
+                    if args.get("release"):
+                        if receipt and receipt.task_id == tid and receipt.client_id == client_id and client_id:
+                            receipts.pop(args["watch_id"])
+                            receipt.ready.set()
+                        return _text_result({})
+                    if (not client_id or not receipt or receipt.task_id != tid or receipt.expires <= time.monotonic()
+                            or receipt.client_id not in (None, client_id)):
+                        denied = {"task_id": tid, "accepted": False}
+                        return _text_result(denied, structured=denied)
+                    receipt.client_id = client_id
+                    receipt.ready.set()
+                    if not receipt.confirmed:
+                        ack = {"task_id": tid, "accepted": True, "pending_confirmation": True}
+                        return _text_result(ack, structured=ack)
+                code_w, body_w = await watch_status(tid)
+                if client_id and code_w == 200 and body_w.get("status") in WATCH_STATUSES:
+                    if engine is None:
+                        code_w, body_w = await anyio.to_thread.run_sync(partial(
+                            _http_json, "POST", f"{daemon_url}/tasks/{quote(tid, safe='')}/watch-notice",
+                            {"client_id": client_id}, headers=_approval_headers()))
+                    else:
+                        claimed = engine.claim_watch_notice(tid, client_id)
+                        code_w, body_w = (200, claimed) if claimed else (404, {"error": "Task not found"})
+                if receipt:
+                    body_w["accepted"] = True
+                if code_w == 404:
+                    body_w["missing"] = True
+                return _text_result(body_w, is_error=code_w >= 400, structured=body_w)
 
             if name == "app_list_tasks":
                 code_l, payload_l = await _fetch_dashboard(args.get("status"))

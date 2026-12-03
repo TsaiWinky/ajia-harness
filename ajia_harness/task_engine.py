@@ -265,6 +265,7 @@ class TaskEngine:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._tasks: dict[str, TaskRecord] = {}
+        self._watch_notices: dict[str, tuple[tuple[TaskStatus, float | None, str | None], str]] = {}
         self._pruned_dependency_statuses: dict[str, TaskStatus] = {}
         self._cli_process_started: dict[str, tuple[str, float]] = {}
         self._load_state()
@@ -1360,6 +1361,32 @@ class TaskEngine:
             self._save_state()
             return True, rec.to_dict()
 
+    def get_watch_status(self, task_id: str) -> dict[str, Any] | None:
+        """Read just the state needed by a mounted task watcher."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                return None
+            result: dict[str, Any] = {"task_id": task_id, "status": rec.status.value}
+            if (rec.status == TaskStatus.COMPLETED and rec.approval and rec.approval.status == "approved"
+                    and rec.approval.resolution_source != "ai_policy_gate"):
+                result["human_merged"] = True
+            return result
+
+    def claim_watch_notice(self, task_id: str, client_id: str) -> dict[str, Any] | None:
+        """One mounted watcher may deliver each decision or terminal transition."""
+        with self._lock:
+            state = self.get_watch_status(task_id)
+            if state is None or state["status"] in ("queued", "running"):
+                return state
+            rec = self._tasks[task_id]
+            transition = (rec.status, rec.live_activity.get("phase_started_at"),
+                          rec.approval.approval_id if rec.approval else None)
+            claim = self._watch_notices.get(task_id)
+            if claim is None or claim[0] != transition:
+                claim = self._watch_notices[task_id] = (transition, client_id)
+            return {**state, "notify": claim[1] == client_id}
+
     def get_task(self, task_id: str, after_seq: int = 0) -> dict[str, Any] | None:
         """Strictly read-only query."""
         with self._lock:
@@ -1430,6 +1457,7 @@ class TaskEngine:
                       if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup]
             for task in pruned:
                 del self._tasks[task["task_id"]]
+                self._watch_notices.pop(task["task_id"], None)
                 self._pruned_dependency_statuses[task["task_id"]] = TaskStatus(task["status"])
             # Keep only outcomes still needed by remaining tasks, without retaining
             # the pruned records or changing active tasks' dependency histories.

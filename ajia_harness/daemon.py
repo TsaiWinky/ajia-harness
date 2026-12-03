@@ -481,6 +481,11 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                 self._send_json(HTTPStatus.OK, {"tasks": state.engine.list_tasks(status=status)})
                 return
 
+            if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "status":
+                watch = state.engine.get_watch_status(unquote(parts[1]))
+                self._send_json(HTTPStatus.OK if watch else HTTPStatus.NOT_FOUND, watch or {"error": "Task not found"})
+                return
+
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "inspect":
                 task_id = unquote(parts[1])
                 rec = state.engine.get_task(task_id)
@@ -818,6 +823,21 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 return
 
             parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "watch-notice":
+                if not state.is_valid_token(self._header_token()):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing approval token"})
+                    return
+                try:
+                    body = self._read_json()
+                    client_id = body.get("client_id") if isinstance(body, dict) else None
+                    if not isinstance(client_id, str) or not client_id.strip():
+                        raise ValueError("client_id required")
+                except (ValueError, UnicodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                result = state.engine.claim_watch_notice(unquote(parts[1]), client_id)
+                self._send_json(HTTPStatus.OK if result else HTTPStatus.NOT_FOUND, result or {"error": "Task not found"})
+                return
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "rollback":
                 try:
                     body = self._read_json()

@@ -784,7 +784,19 @@ def test_load_and_resolve(tmp_path, monkeypatch):
     assert "coder总结" not in prompt and "总结" not in prompt
 
 
-@pytest.mark.parametrize("mode", ["approve", "rework", "limit", "escalate", "timeout", "invalid"])
+def test_task_cannot_relax_trusted_manual_merge_gate(tmp_path):
+    roles = tmp_path / "agents.json"
+    roles.write_text(json.dumps({"review_policy": {"auto_merge": False}, "roles": {
+        "coder": {"sandbox": "workspace-write", "auto_review": True}}}))
+    ok, spec = resolve_cli_spec("需求", str(tmp_path), role="coder", roles_file=roles,
+                                review_policy={"auto_merge": True})
+    assert ok and spec["review_policy"]["auto_merge"] is False
+    ok, error = resolve_cli_spec("需求", str(tmp_path), role="coder", roles_file=roles,
+                                 review_policy={"auto_merge": "false"})
+    assert not ok and "expected a boolean" in error
+
+
+@pytest.mark.parametrize("mode", ["approve", "human_merge", "rework", "limit", "escalate", "timeout", "invalid"])
 def test_dispatcher_loop(tmp_path, monkeypatch, mode):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -833,7 +845,7 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
     dispatcher = CliTaskDispatcher(engine, worktree_root=tmp_path / "worktrees", max_workers=1)
     try:
         task = engine.start_cli_task("实现需求", str(repo), sandbox="workspace-write", auto_review=True,
-                                     review_policy={"max_auto_rework": 1})
+                                     review_policy={"max_auto_rework": 1, "auto_merge": mode != "human_merge"})
         dispatcher.poll_and_dispatch()
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
@@ -894,6 +906,20 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
             events = [e["event_type"] for e in task["events"]]
             assert events[-2:] == ["ai_auto_approved", "completed"]
             if mode == "rework": assert "ai_auto_rework" in events
+        elif mode == "human_merge":
+            assert task["status"] == "waiting_for_approval"
+            assert task["ai_review"]["verdict"] == "approve"
+            assert task["ai_review"]["decision"] == "awaiting_human_merge"
+            assert not task["approval"]["review_bypassed"]
+            assert git("rev-parse", "HEAD").strip() == task["base_commit"]
+            assert not (repo / "result.txt").exists()
+            assert TaskEngine("test", state_file=engine.state_file).get_task(task["task_id"]) == task
+            ok, _ = dispatcher.resolve_approval(task["task_id"], task["approval"]["approval_id"], "approve",
+                                               source="mcp_app_ui", trusted=True)
+            assert ok and (repo / "result.txt").read_text() == "first\n"
+            task = engine.get_task(task["task_id"])
+            assert task["status"] == "completed"
+            assert engine.get_watch_status(task["task_id"])["human_merged"]
         else:
             assert task["status"] == "waiting_for_approval"
             assert checkpoint_refs == [entry["checkpoint_ref"] for entry in rounds]
@@ -1003,7 +1029,7 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
     from types import SimpleNamespace
     from mcp import types
 
-    policy = {"max_changed_files": 4}
+    policy = {"max_changed_files": 4, "auto_merge": False}
     contract = {"allowed_paths": ["src/"], "forbidden_paths": ["reports/"],
                 "verify_commands": [[sys.executable, "-V"]]}
     roles = tmp_path / "roles.json"
@@ -1075,6 +1101,7 @@ def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
         "list_cli_roles", "get_cli_task", "list_cli_tasks", "open_harness_ui",
     }
     assert app_only_cli == {
+        "app_watch_task",
         "app_list_tasks", "app_get_task_brief", "app_get_task_diff", "app_resolve_approval",
         "app_prune_tasks", "app_retry_task", "app_resume_task", "app_rollback_round",
     }

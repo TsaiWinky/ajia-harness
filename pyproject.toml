@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ajia-harness"
-version = "0.3.3"
+version = "0.3.4"
 description = "Plan/Build contract-enforced local CLI agent harness with git worktree isolation, host verification, adversarial read-only review, and native Antigravity MCP App Control Tower & Approval Gate."
 readme = "README.md"
 license = { text = "MIT" }

@@ -11,6 +11,7 @@ function mcpHarness(bundle, task, {
   clipboard,
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
   getBrief = () => ({ view: 'brief', task }),
+  watchTask = () => ({ task_id: task.task_id, status: task.status }),
   getDiff = () => ({}),
   rollbackRound = () => ({ ok: true, task }),
   resolveApproval = () => ({ ok: true }),
@@ -86,6 +87,7 @@ function mcpHarness(bundle, task, {
   const toolHandlers = {
     app_list_tasks: () => getDashboard(),
     app_get_task_diff: getDiff,
+    app_watch_task: args => args.release ? {} : watchTask(args),
     app_rollback_round: rollbackRound,
     app_resolve_approval: resolveApproval,
     app_retry_task: args => recoverTask('app_retry_task', args),
@@ -119,12 +121,13 @@ function mcpHarness(bundle, task, {
   bundle.runInContext(context, { displayErrors: false });
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {
-    root, document, window, outgoing, attachments, messages, intervals, flush, listenerRegistrations,
+    root, document, window, outgoing, attachments, messages, timers, intervals, flush, listenerRegistrations,
     runFrame: () => frames.splice(0).forEach(callback => callback()),
     input: (args, params) => notify('tool-input', { arguments: args, ...params }),
     partialInput: (args, params) => notify('tool-input-partial', { arguments: args, ...params }),
     result: (structuredContent, params) => notify('tool-result', { content: [], structuredContent, ...params }),
     cancel: params => notify('tool-cancelled', { reason: 'test cancellation', ...params }),
+    teardown: () => receive({ id: 23456, method: 'ui/resource-teardown', params: {} }),
     changeHostContext: context => notify('host-context-changed', context),
     button: text => descendants(root).find(node => node.tag === 'button' && node.textContent.trim() === text),
     setHidden(hidden) {
@@ -3730,6 +3733,12 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
     app.result({ view: 'brief', task });
     await app.flush();
 
+    if (decision === 'approve') {
+      const toggle = descendants(app.root).find(node => node.tag === 'input' && node.type === 'checkbox');
+      assert.equal(toggle.checked, false);
+      toggle.checked = true;
+      toggle.fire('change');
+    }
     const checkNoSubjectField = () => {
       assert.equal(byClass(app.root, 'commit-subject-field').length, 0);
       assert.equal(byClass(app.root, 'commit-subject-evidence').length, 0);
@@ -3878,6 +3887,7 @@ for (const decision of ['continue_review', 'approve', 'regular']) {
       steer_note: null, ...(decision === 'approve' ? { confirm_skip_review: true } : {}),
     }]);
     if (decision === 'continue_review') assert.match(app.messages[0], /wait_cli_task.*验证与 AI Reviewer 审查/);
+    else assert.deepEqual(app.messages, []);
   });
 }
 
@@ -4146,3 +4156,161 @@ test('Brief pipeline shows 跳过 when verification is not configured and 未执
 });
 
 test('MCP goals, inline waits, cancellation, and standalone dashboard', testMcpApp);
+
+test('A pane watch survives dashboard navigation and a hidden pane, sending one decision notice', async () => {
+  const task = { task_id: 'watched-task', status: 'running' };
+  const requests = [];
+  let status = 'running';
+  const app = mcpHarness(bundle, task, {
+    hostCapabilities: { message: {} },
+    watchTask(args) {
+      requests.push(args);
+      return { task_id: task.task_id, status, accepted: true, notify: true };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task, watch_id: 'receipt', notify_after_merge: true, load_brief: true });
+  await app.flush();
+  assert.ok(app.button('停止后台等待'));
+  assert.ok(app.outgoing.includes('app_get_task_brief'));
+  app.result({ view: 'brief', task, watch_id: 'receipt' });
+  await app.flush();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].watch_id, 'receipt');
+  app.button('返回控制塔').fire('click');
+  await app.flush();
+  app.setHidden(true);
+  status = 'waiting_for_approval';
+  const [id, timer] = [...app.timers].find(([, timer]) => timer.ms === 5000);
+  app.timers.delete(id);
+  timer.fn();
+  await app.flush();
+  assert.deepEqual(app.messages, ['[Ajia Harness] 任务 watched-task 待人工定夺，请查看任务简报。']);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].watch_id, 'receipt');
+  assert.ok(requests[0].client_id);
+  assert.equal(requests[1].client_id, requests[0].client_id);
+  assert.ok(![...app.timers.values()].some(timer => timer.ms === 5000));
+});
+
+test('Background waiting needs a messaging host; a stopped watch ignores late responses', async () => {
+  const task = { task_id: 'watch-cancel', status: 'queued' };
+  const plain = mcpHarness(bundle, task);
+  await plain.flush();
+  plain.result({ view: 'brief', task, watch_id: 'not-available' });
+  await plain.flush();
+  assert.equal(plain.button('后台等待'), undefined);
+  assert.deepEqual(plain.outgoing, []);
+
+  let finish;
+  const app = mcpHarness(bundle, task, {
+    hostCapabilities: { message: {} },
+    watchTask: () => new Promise(resolve => { finish = resolve; }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('后台等待').fire('click');
+  await app.flush();
+  app.button('停止后台等待').fire('click');
+  finish({ status: 'failed' });
+  await app.flush();
+  assert.deepEqual(app.messages, []);
+  assert.ok(app.button('后台等待'));
+});
+
+test('Closing a watching pane hands its task back to the conversation', async () => {
+  const task = { task_id: 'handoff-task', status: 'running' };
+  const app = mcpHarness(bundle, task, {
+    hostCapabilities: { message: {} },
+    watchTask: () => ({ status: 'running', accepted: true }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task, load_brief: true, watch_id: 'armed' });
+  await app.flush();
+  app.teardown();
+  await app.flush();
+  assert.match(app.messages.join(''), /wait_cli_task.*handoff-task/);
+  assert.ok(![...app.timers.values()].some(timer => timer.ms === 5000));
+});
+
+test('Two mounted panes retry a lost ACK and only the notification owner sends', async () => {
+  const task = { task_id: 'two-panes', status: 'queued' };
+  const clients = [];
+  let terminal = false, owner;
+  const watchTask = args => {
+    clients.push({ ...args });
+    if (clients.length === 1) return { error: 'ACK response lost' };
+    if (terminal) owner ??= args.client_id;
+    return { accepted: true, status: terminal ? 'completed' : 'queued', notify: owner === args.client_id };
+  };
+  const a = mcpHarness(bundle, task, { hostCapabilities: { message: {} }, watchTask });
+  const b = mcpHarness(bundle, task, { hostCapabilities: { message: {} }, watchTask });
+  async function tick(app, ms) {
+    const [id, timer] = [...app.timers].find(([, t]) => t.ms === ms);
+    app.timers.delete(id);
+    timer.fn();
+    await app.flush();
+  }
+  await a.flush();
+  a.result({ view: 'brief', task, watch_id: 'first' });
+  await a.flush();
+  await tick(a, 10000);
+  assert.ok(clients[0].client_id);
+  assert.equal(clients[1].client_id, clients[0].client_id);
+  assert.equal(clients[1].watch_id, 'first');
+  b.result({ view: 'brief', task, watch_id: 'second' });
+  await b.flush();
+  assert.notEqual(clients[2].client_id, clients[0].client_id);
+  terminal = true;
+  await Promise.all([tick(a, 5000), tick(b, 5000)]);
+  assert.deepEqual([...a.messages, ...b.messages], ['[Ajia Harness] 任务 two-panes 已完成，可读取任务摘要。']);
+});
+
+test('A rework notification preference leaves a later merge opt-in effective', async () => {
+  const task = { task_id: 'two-switches', label: 'UI change', status: 'waiting_for_approval',
+    approval: { approval_id: 'apr-switch', status: 'pending', is_pending: true } };
+  const app = mcpHarness(bundle, task, { hostCapabilities: { message: {} } });
+  await app.flush();
+  const open = async optIn => {
+    app.result({ view: 'brief', task, notify_after_merge: optIn });
+    await app.flush();
+  };
+  const toggle = () => descendants(app.root).find(n => n.tag === 'input' && n.type === 'checkbox');
+  const uncheck = () => { toggle().checked = false; toggle().fire('change'); };
+  await open(false);
+  app.button('打回返工').fire('click');
+  assert.equal(toggle().checked, true);
+  uncheck();
+  await open(true);
+  assert.equal(toggle().checked, true);
+  app.button('打回返工').fire('click');
+  assert.equal(toggle().checked, false);
+  app.button('收起返工指引').fire('click');
+  app.button('批准并合并').fire('click');
+  await app.flush();
+  assert.equal(app.messages.length, 1);
+  await open(true);
+  uncheck();
+  await open(true);
+  assert.equal(toggle().checked, false);
+});
+
+test('A pane does not notify for a receipt returned to an ordinary filtered wait', async () => {
+  const task = { task_id: 'filtered-wait', status: 'queued' };
+  const replies = [
+    { accepted: true, pending_confirmation: true, status: 'completed' },
+    { accepted: false },
+  ];
+  const app = mcpHarness(bundle, task, { hostCapabilities: { message: {} }, watchTask: () => replies.shift() });
+  await app.flush();
+  app.result({ view: 'brief', task, watch_id: 'filtered' });
+  await app.flush();
+  assert.ok(app.button('停止后台等待'));
+  const [id, timer] = [...app.timers].find(([, t]) => t.ms === 5000);
+  app.timers.delete(id);
+  timer.fn();
+  await app.flush();
+  assert.ok(app.button('后台等待'));
+  assert.deepEqual(app.messages, []);
+});

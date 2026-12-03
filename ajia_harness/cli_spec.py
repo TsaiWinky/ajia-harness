@@ -127,6 +127,8 @@ def resolve_cli_spec(
     if review_policy is not None and not isinstance(review_policy, dict):
         return False, "Invalid review_policy: must be an object"
     if isinstance(review_policy, dict):
+        if "auto_merge" in review_policy and type(review_policy["auto_merge"]) is not bool:
+            return False, "Invalid review_policy.auto_merge: expected a boolean"
         if "prechecks" in review_policy or "repo_prechecks" in review_policy:
             return False, "Invalid review_policy: prechecks and repo_prechecks can only be configured in trusted agents.json"
         if "hooks" in review_policy or "repo_hooks" in review_policy:

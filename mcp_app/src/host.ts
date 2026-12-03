@@ -67,11 +67,11 @@ export class HostBridge {
 
   async sendConversationMessage(text: string): Promise<boolean> {
     if (!this.app || !this.canMessage()) return false;
-    await this.app.sendMessage({
+    const result = await this.app.sendMessage({
       role: "user",
       content: [{ type: "text", text }],
     });
-    return true;
+    return !result.isError;
   }
 
   async attachModelContext(label: string, text: string): Promise<boolean> {
