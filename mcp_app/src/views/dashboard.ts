@@ -1,7 +1,7 @@
 import * as icons from "../icons";
 import { el, formatDateTime, formatFullDateTime, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
 import type { HarnessRpc } from "../rpc";
-import type { DashboardPayload, TaskRecord } from "../types";
+import type { DashboardPayload, TaskCounts, TaskRecord } from "../types";
 import { renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel } from "./observability";
 
 export interface DashboardViewState {
@@ -33,13 +33,12 @@ export interface DashboardCallbacks {
   onRerender: () => void;
 }
 
-const TASK_SELECTION_FIELDS = ["card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt"];
+const TASK_SELECTION_FIELDS = ["card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt", "history-main"];
 const TASK_CARD_CONTROLS = "button, a, input, textarea, select, label, [role='button']";
 const STATUS_FILTERS = [
   ["all", "全部"],
   ["waiting_for_approval", "待定夺"],
-  ["running", "执行中"],
-  ["queued", "排队中"],
+  ["running", "进行中"],
   ["completed", "已完成"],
   ["failed", "失败"],
   ["cancelled", "已取消"],
@@ -47,8 +46,12 @@ const STATUS_FILTERS = [
 
 type DashboardTask = TaskRecord & { title?: string };
 
+function isInProgress(status: string): boolean {
+  return status === "running" || status === "queued";
+}
+
 function getTaskPreview(task: DashboardTask) {
-  const running = task.status === "running" || task.status === "queued";
+  const running = isInProgress(task.status);
   const liveCli = running && task.kind === "cli_exec";
   const reason = task.status === "waiting_for_approval" ? resolveApprovalReason(task, task.approval) : null;
   const currentAction = liveCli ? task.live_activity?.current_action : null;
@@ -60,6 +63,14 @@ function getTaskPreview(task: DashboardTask) {
     ? [task.final_message, promptSummary].find((text) => text?.trim() && text.trim() !== reason.text)
     : summary;
   return { running, liveCli, reason, currentAction, excerpt };
+}
+
+function cleanHistoryExcerpt(text: string): string {
+  return text
+    .replace(/^[ \t]*(?:#{1,6}|[-+*>]|\d+[.)])[ \t]+/gm, "")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function captureTaskSelection(root: HTMLElement) {
@@ -105,6 +116,7 @@ function renderTaskCard(
   const tone = task.status === "cancelled" ? "muted" : statusTone(task.status);
   const { running, liveCli, reason, currentAction, excerpt } = preview;
   const history = !running && task.status !== "waiting_for_approval";
+  const titleText = task.title || task.label || task.task_id;
   const openTask = () => cb.onOpenTask(task.task_id, task.approval?.approval_id ?? null);
   const hasModifiers = (event: MouseEvent | KeyboardEvent) =>
     event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
@@ -116,7 +128,8 @@ function renderTaskCard(
   card.dataset.dashboardFocus = `task-${task.task_id}`;
   card.setAttribute("role", "link");
   card.setAttribute("tabindex", "0");
-  card.title = task.status === "waiting_for_approval" ? "点击进入决策简报" : "点击查看任务详情";
+  const destination = task.status === "waiting_for_approval" ? "进入决策简报" : "查看任务详情";
+  card.setAttribute("aria-label", `${destination}：${titleText}`);
   card.addEventListener("click", (event) => {
     if ((event.target as Element | null)?.closest?.(TASK_CARD_CONTROLS)) return;
     if (ignoreClick(event)) return;
@@ -140,31 +153,40 @@ function renderTaskCard(
     status.appendChild(statusIcon());
   }
 
-  const top = card.appendChild(el("div", "task-card-head"));
-  const titleRow = top.appendChild(el("div", "task-title-row"));
-  const titleText = task.title || task.label || task.task_id;
+  const main = history
+    ? card.appendChild(el("div", "history-main"))
+    : card.appendChild(el("div", "task-card-head")).appendChild(el("div", "task-title-row"));
   const commit = icons.parseCommitTitle(titleText);
   if (commit) {
-    const badge = titleRow.appendChild(el("span", `ctype ${commit.type}`, commit.type));
+    const badge = main.appendChild(el("span", `ctype ${commit.type}`, commit.type));
     if (commit.scope) badge.title = `${commit.type}(${commit.scope})`;
   }
-  const heading = titleRow.appendChild(el("h3", "card-title", commit?.subject ?? titleText));
+  const heading = main.appendChild(el("h3", "card-title", commit?.subject ?? titleText));
   heading.title = titleText;
-  const chevron = titleRow.appendChild(el("span", "task-title-chevron"));
-  chevron.appendChild(icons.chevronRight());
+  const time = el("span", "task-meta-time mono", formatDateTime(task.created_at));
+  time.title = formatFullDateTime(task.created_at);
 
-  const subrow = card.appendChild(el("div", "task-card-subrow"));
-  if (!history) {
-    subrow.appendChild(el("span", `pill status-pill ${tone}${running ? " is-live" : ""}`,
-      liveCli ? taskPhaseLabel(task) : taskStatusLabel(task.status)));
-    const clock = liveCli ? renderPhaseClock(task.live_activity?.phase_started_at) : null;
-    if (clock) subrow.appendChild(clock);
+  if (history) {
+    const summary = excerpt ? cleanHistoryExcerpt(excerpt) : "";
+    if (summary) main.appendChild(el("p", "task-excerpt", summary));
+    const meta = card.appendChild(el("div", "history-meta"));
+    const fileCount = task.approval?.changed_files?.length ?? task.rounds?.at(-1)?.changed_files?.length ?? 0;
+    if (fileCount > 0) meta.appendChild(el("span", "pill muted history-files", `${fileCount} 文件`));
+    meta.appendChild(time);
+    appendRecoveryActions(meta, task, cb, state);
+    return card;
   }
+
+  main.appendChild(el("span", "task-title-chevron")).appendChild(icons.chevronRight());
+  const subrow = card.appendChild(el("div", "task-card-subrow"));
+  subrow.appendChild(el("span", `pill status-pill ${tone}${running ? " is-live" : ""}`,
+    liveCli ? taskPhaseLabel(task) : taskStatusLabel(task.status)));
+  const clock = liveCli ? renderPhaseClock(task.live_activity?.phase_started_at) : null;
+  if (clock) subrow.appendChild(clock);
   if (titleText !== task.task_id) {
     subrow.appendChild(el("span", "task-id mono", task.task_id)).title = task.task_id;
   }
-  const time = subrow.appendChild(el("span", "task-meta-time mono", formatDateTime(task.created_at)));
-  time.title = formatFullDateTime(task.created_at);
+  subrow.appendChild(time);
 
   if (reason) {
     const manual = reason.kind === "manual";
@@ -179,12 +201,16 @@ function renderTaskCard(
   if (running && !liveCli) card.appendChild(renderTaskProgress(task.status, task.progress));
 
   if (excerpt) {
-    (history ? top : card).appendChild(el("p", currentAction ? "task-excerpt live-action" : "task-excerpt", excerpt));
+    card.appendChild(el("p", currentAction ? "task-excerpt live-action" : "task-excerpt", excerpt));
   }
 
+  return card;
+}
+
+function appendRecoveryActions(meta: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
   if ((task.status === "failed" || task.status === "cancelled") && task.kind === "cli_exec") {
-    const actions = card.appendChild(el("div", "action-row task-card-actions"));
-    const retryBtn = el("button", "btn btn-sm dashboard-action", "Retry");
+    const actions = meta.appendChild(el("div", "task-card-actions"));
+    const retryBtn = el("button", "btn btn-xs dashboard-action", "Retry");
     retryBtn.type = "button";
     retryBtn.dataset.dashboardFocus = `retry-${task.task_id}`;
     retryBtn.appendChild(icons.rotateCcw());
@@ -199,7 +225,7 @@ function renderTaskCard(
     actions.appendChild(retryBtn);
 
     if (task.worktree_path || task.thread_id) {
-      const resumeBtn = el("button", "btn btn-sm dashboard-action", "Resume");
+      const resumeBtn = el("button", "btn btn-xs dashboard-action", "Resume");
       resumeBtn.type = "button";
       resumeBtn.dataset.dashboardFocus = `resume-${task.task_id}`;
       resumeBtn.appendChild(icons.play());
@@ -214,14 +240,12 @@ function renderTaskCard(
       actions.appendChild(resumeBtn);
     }
   }
-
-  return card;
 }
 
 function renderGroupHeader(section: HTMLElement, label: string, count: number, tone: string): HTMLElement {
   const head = section.appendChild(el("div", `group-header tone-${tone}`));
   const title = head.appendChild(el("h2", "section-label", label));
-  title.appendChild(el("span", "count-badge", count));
+  title.appendChild(el("span", "group-count", ` · ${count}`));
   return head;
 }
 
@@ -277,7 +301,7 @@ export function renderDashboardView(
     : payload?.daemon_url || payload?.mode || "";
 
   const right = header.appendChild(el("div", "top-bar-right"));
-  const pruneBtn = el("button", "btn btn-sm dashboard-action", "清除历史任务");
+  const pruneBtn = el("button", "btn btn-sm dashboard-action prune-action", "清除历史");
   pruneBtn.type = "button";
   pruneBtn.dataset.dashboardFocus = "prune";
   pruneBtn.appendChild(icons.trash());
@@ -298,9 +322,10 @@ export function renderDashboardView(
   });
   right.appendChild(pruneBtn);
 
-  const autoBtn = el("button", "btn btn-sm dashboard-action auto-refresh", state.autoRefresh ? "自动刷新: 开" : "自动刷新: 关");
+  const autoBtn = el("button", "btn btn-sm dashboard-action auto-refresh", "实时同步");
   autoBtn.type = "button";
   autoBtn.dataset.dashboardFocus = "auto-refresh";
+  autoBtn.title = state.autoRefresh ? "自动刷新已开启" : "自动刷新已关闭";
   autoBtn.setAttribute("aria-pressed", String(state.autoRefresh));
   autoBtn.addEventListener("click", () => {
     state.autoRefresh = !state.autoRefresh;
@@ -309,7 +334,7 @@ export function renderDashboardView(
   });
   right.appendChild(autoBtn);
 
-  const refreshBtn = el("button", "btn btn-sm dashboard-action refresh-action", "刷新");
+  const refreshBtn = el("button", "btn btn-sm dashboard-action refresh-action");
   refreshBtn.type = "button";
   refreshBtn.dataset.dashboardFocus = "refresh";
   refreshBtn.title = "刷新";
@@ -379,11 +404,16 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     }, 0);
   });
 
+  const countStatus = (status: Exclude<keyof TaskCounts, "total">) =>
+    counts?.[status] ?? tasks.filter((task) => task.status === status).length;
   for (const [key, label] of STATUS_FILTERS) {
     const count = key === "all" ? counts?.total ?? tasks.length
-      : counts?.[key] ?? tasks.filter((task) => task.status === key).length;
+      : key === "running" ? countStatus("running") + countStatus("queued") : countStatus(key);
+    if ((key === "failed" || key === "cancelled") && count === 0 && state.filter !== key) continue;
     const btn = segments.appendChild(el("button", "seg-tab", label));
-    btn.appendChild(el("span", "seg-count", count));
+    const tone = count > 0 && key === "waiting_for_approval" ? " tone-warn"
+      : count > 0 && key === "running" ? " tone-info" : "";
+    btn.appendChild(el("span", `seg-count${tone}`, count));
     btn.type = "button";
     btn.dataset.dashboardFocus = `filter-${key}`;
     btn.setAttribute("aria-pressed", String(state.filter === key));
@@ -394,7 +424,8 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
   }
 
   const query = state.searchQuery.trim().toLowerCase();
-  const visible = tasks.filter((task) => state.filter === "all" || task.status === state.filter)
+  const visible = tasks.filter((task) => state.filter === "all" ||
+    (state.filter === "running" ? isInProgress(task.status) : task.status === state.filter))
     .map((task) => ({ task, preview: getTaskPreview(task) }))
     .filter(({ task, preview }) => !query || [task.title, task.label, task.task_id, preview.excerpt, preview.reason?.text]
       .some((field) => field?.toLowerCase().includes(query)));

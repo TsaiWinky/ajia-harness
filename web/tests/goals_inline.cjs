@@ -1545,7 +1545,7 @@ for (const initialTasks of [[], [{ task_id: 'finished-task', status: 'completed'
     await app.flush();
     await app.afterFallbackDelay();
 
-    assert.ok(app.button('自动刷新: 开'));
+    assert.equal(app.button('实时同步').getAttribute('aria-pressed'), 'true');
     assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [5000]);
     assert.equal(byClass(app.root, 'task-card').length, initialTasks.length);
 
@@ -1605,22 +1605,27 @@ test('Turning dashboard auto-refresh back on refreshes immediately and resumes p
 
   const toolbarLabels = () => byClass(app.root, 'top-bar-right')[0].children.map(button => button.textContent.trim());
   assert.equal(byClass(byClass(app.root, 'top-bar')[0], 'brand-logo').length, 1);
-  assert.deepEqual(toolbarLabels(), ['清除历史任务', '自动刷新: 开', '刷新']);
+  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '']);
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
-  app.button('自动刷新: 开').fire('click');
-  assert.deepEqual(toolbarLabels(), ['清除历史任务', '自动刷新: 关', '刷新']);
+  const sync = () => app.button('实时同步');
+  assert.equal(sync().getAttribute('aria-pressed'), 'true');
+  assert.equal(sync().title, '自动刷新已开启');
+  sync().fire('click');
+  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '']);
+  assert.equal(sync().getAttribute('aria-pressed'), 'false');
+  assert.equal(sync().title, '自动刷新已关闭');
   assert.equal(app.intervals.size, 0);
   assert.deepEqual(app.outgoing, []);
 
-  app.button('自动刷新: 关').fire('click');
+  sync().fire('click');
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_list_tasks']);
-  assert.ok(app.button('自动刷新: 开'));
+  assert.equal(sync().getAttribute('aria-pressed'), 'true');
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
 });
 
 test('Dashboard uses the repository SVG offline and exposes daemon details in the status pill', async () => {
-  const app = mcpHarness(bundle, {});
+  const app = mcpHarness(bundle, {}, { dashboardTasks: [] });
   await app.flush();
   const daemon = { pid: 2301, base_url: 'http://127.0.0.1:18923' };
   app.result({ view: 'dashboard', daemon, tasks: [] });
@@ -1638,17 +1643,22 @@ test('Dashboard uses the repository SVG offline and exposes daemon details in th
   assert.ok(pill.classList.contains('is-online'));
   assert.equal(pill.title, `PID ${daemon.pid} · ${daemon.base_url}`);
   assert.doesNotMatch(app.root.textContent, /PID|127\.0\.0\.1/);
-  assert.equal(app.button('刷新').title, '刷新');
-  assert.equal(app.button('刷新').getAttribute('aria-label'), '刷新');
-  assertLineIcon(app.button('刷新').firstChild);
-  assertLineIcon(app.button('清除历史任务').firstChild);
+  const [refresh] = byClass(app.root, 'refresh-action');
+  assert.equal(refresh.title, '刷新');
+  assert.equal(refresh.getAttribute('aria-label'), '刷新');
+  assert.equal(refresh.textContent, '');
+  assert.equal(refresh.children.length, 1);
+  assert.notEqual(assertLineIcon(refresh.firstChild), assertLineIcon(app.button('清除历史').firstChild));
+  refresh.fire('click');
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_list_tasks']);
 
   app.result({ view: 'dashboard', daemon_unreachable: true, daemon_url: daemon.base_url });
   await app.flush();
   const [offline] = byClass(app.root, 'daemon-pill');
   assert.equal(offline.textContent, '服务离线');
   assert.ok(offline.classList.contains('is-offline'));
-  assert.equal(app.button('清除历史任务').disabled, true);
+  assert.equal(app.button('清除历史').disabled, true);
 });
 
 test('Dashboard renders Commit badges and combines all status segments with live search', async () => {
@@ -1686,17 +1696,27 @@ test('Dashboard renders Commit badges and combines all status segments with live
   assert.equal(byClass(cards()[4], 'ctype').length, 0);
   assert.equal(byClass(cards()[4], 'card-title')[0].textContent, tasks[4].label);
 
-  for (const task of tasks) {
-    const button = tab(task.status);
+  for (const [key, expected] of [
+    ['waiting_for_approval', ['job-waiting']],
+    ['running', ['job-running', 'job-queued']],
+    ['completed', ['job-completed']],
+    ['failed', ['job-failed']],
+    ['cancelled', ['job-cancelled']],
+  ]) {
+    const button = tab(key);
     button.focus();
     button.fire('click');
-    assert.equal(tab(task.status).getAttribute('aria-pressed'), 'true');
+    assert.equal(tab(key).getAttribute('aria-pressed'), 'true');
     assert.equal(tab('all').getAttribute('aria-pressed'), 'false');
-    assert.equal(app.document.activeElement, tab(task.status));
-    assert.deepEqual(ids(), [task.task_id]);
+    assert.equal(app.document.activeElement, tab(key));
+    assert.deepEqual(ids(), expected);
   }
   tab('all').fire('click');
   assert.equal(byClass(tab('all'), 'seg-count')[0].textContent, '6');
+  assert.equal(tab('queued'), undefined);
+  assert.equal(tab('running').textContent, '进行中2');
+  assert.ok(byClass(tab('running'), 'seg-count')[0].classList.contains('tone-info'));
+  assert.ok(byClass(tab('waiting_for_approval'), 'seg-count')[0].classList.contains('tone-warn'));
   assert.equal(input().placeholder, '搜索任务标题、ID 或摘要...');
   assert.equal(input().getAttribute('aria-label'), '搜索任务标题、ID 或摘要');
 
@@ -1750,6 +1770,40 @@ test('Dashboard renders Commit badges and combines all status segments with live
   assert.equal(app.document.activeElement, input());
 });
 
+test('Dashboard hides empty secondary filters unless selected and sums the server active counts', async () => {
+  const queued = { task_id: 'queued', status: 'queued' };
+  const app = mcpHarness(bundle, queued);
+  const segments = () => byClass(app.root, 'seg-tab');
+  const labels = () => segments().map(button => button.textContent);
+  const core = ['全部5', '待定夺0', '进行中5', '已完成0'];
+  const counts = { total: 5, queued: 3, running: 2, waiting_for_approval: 0, completed: 0, failed: 0, cancelled: 0 };
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [queued], counts });
+  await app.flush();
+  assert.deepEqual(labels(), core);
+  assert.equal(byClass(segments()[1], 'seg-count')[0].classList.contains('tone-warn'), false);
+
+  for (const [status, label] of [['failed', '失败'], ['cancelled', '已取消']]) {
+    app.result({ view: 'dashboard', tasks: [queued, { task_id: status, status }], counts: { ...counts, total: 6, [status]: 1 } });
+    await app.flush();
+    const button = segments().at(-1);
+    assert.equal(button.textContent, label + '1');
+    button.focus();
+    button.fire('click');
+    assert.equal(byClass(app.root, 'history-row').length, 1);
+
+    app.result({ view: 'dashboard', tasks: [queued], counts });
+    await app.flush();
+    assert.deepEqual(labels(), [...core, label + '0']);
+    const selected = segments().at(-1);
+    assert.equal(selected.getAttribute('aria-pressed'), 'true');
+    assert.equal(app.document.activeElement, selected);
+    assert.equal(byClass(app.root, 'history-row').length, 0);
+    segments()[0].fire('click');
+    assert.deepEqual(labels(), core);
+  }
+});
+
 test('Dashboard refreshes on visibility restore when loaded with auto-refresh enabled', async () => {
   const task = { task_id: 'running-task', status: 'running' };
   const app = mcpHarness(bundle, task);
@@ -1772,7 +1826,7 @@ test('Dashboard refreshes on visibility restore when loaded with auto-refresh en
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_list_tasks']);
 
-  app.button('自动刷新: 开').fire('click');
+  app.button('实时同步').fire('click');
   app.setHidden(true);
   app.setHidden(false);
   await app.flush();
@@ -1845,7 +1899,7 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   assert.equal(bar.title, `升级人工原因：${reason}`);
   assert.equal(byClass(pendingCard, 'task-excerpt')[0].textContent, task.final_message);
   assert.equal(byClass(completedCard, 'task-escalation-reason').length, 0);
-  assert.equal(byClass(completedCard, 'task-excerpt')[0].textContent, reason);
+  assert.equal(byClass(completedCard, 'task-excerpt')[0].textContent, '策略需人工复核： 请确认变更是否符合发布要求。');
 });
 
 test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard summaries', async () => {
@@ -1929,7 +1983,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     task_id: status, label: `任务 ${status}`, kind: 'cli_exec', status, created_at: createdAt,
     cli_spec: { role: 'coder', model: 'example-coder', effort: 'high', prompt: '执行摘要' },
   }));
-  const [waiting, running] = tasks;
+  const [waiting, running, , completed, failed, cancelled] = tasks;
   Object.assign(waiting, {
     title: '这是一段可能超过两行的任务标题，用来确认悬停时仍能看到完整的标题。'.repeat(3),
     created_at: new Date(year - 1, 11, 31, 23, 59, 58).getTime() / 1000,
@@ -1938,8 +1992,21 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     usage: { total: { input_tokens: 1_100_000, output_tokens: 100_000, cache_hit_rate: 0.95, duration_sec: 60 } },
   });
   running.live_activity = { phase: 'coding', phase_started_at: updatedAt };
-  tasks.find(task => task.status === 'failed').worktree_path = '/worktree';
-  tasks.find(task => task.status === 'cancelled').thread_id = 'thread';
+  Object.assign(completed, {
+    title: 'polish(mcp-app): 优化历史列表',
+    final_message: '  ## **【通过】**\r\n- 更新 `src/main.ts`\n  1. __核对__ <内容>  ',
+    approval: { changed_files: ['a', 'b', 'c', 'd', 'e'] },
+    rounds: [{ changed_files: ['older'] }],
+  });
+  Object.assign(failed, {
+    worktree_path: '/worktree',
+    rounds: [{ changed_files: ['old'] }, { changed_files: ['latest-a', 'latest-b'] }],
+  });
+  Object.assign(cancelled, {
+    thread_id: 'thread',
+    approval: { changed_files: [] },
+    rounds: [{ changed_files: ['past'] }],
+  });
   const briefRequests = [];
   const app = mcpHarness(bundle, waiting, {
     dashboardTasks: tasks,
@@ -1952,6 +2019,10 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
   await app.afterFallbackDelay();
   const findCards = () => byClass(app.root, 'task-card');
   const cards = findCards();
+  assert.deepEqual(byClass(app.root, 'section-label').map(label => label.textContent), [
+    '待你定夺 · 1', '进行中 · 2', '历史记录 · 3',
+  ]);
+  assert.equal(byClass(app.root, 'count-badge').length, 0);
   assert.equal(cards.length, tasks.length);
   for (const [index, card] of cards.entries()) {
     const task = tasks[index];
@@ -1959,23 +2030,27 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     assert.ok(card.classList.contains('card-clickable'));
     assert.equal(card.getAttribute('role'), 'link');
     assert.equal(card.getAttribute('tabindex'), '0');
-    assert.equal(card.title, task === waiting ? '点击进入决策简报' : '点击查看任务详情');
+    assert.equal(card.title, undefined);
+    assert.equal(card.getAttribute('title'), undefined);
+    assert.equal(card.getAttribute('aria-label'),
+      (task === waiting ? '进入决策简报：' : '查看任务详情：') + (task.title || task.label));
     assert.equal(byClass(card, 'task-title-btn').length, 0);
     const history = index >= 3;
     assert.equal(card.classList.contains('is-focus'), !history);
     assert.equal(card.classList.contains('history-row'), history);
-    const [subrow] = byClass(card, 'task-card-subrow');
-    const [titleRow] = byClass(card, 'task-title-row');
-    const [heading, chevron] = titleRow.children;
+    const [heading] = byClass(card, 'card-title');
+    const [time] = byClass(card, 'task-meta-time');
     assert.equal(heading.tag, 'h3');
-    assert.ok(heading.classList.contains('card-title'));
-    assert.equal(heading.textContent, task.title || task.label);
-    assert.equal(heading.title, heading.textContent);
-    assert.ok(chevron.classList.contains('task-title-chevron'));
-    assertLineIcon(chevron.firstChild);
-
-    const details = [...subrow.children];
+    assert.equal(heading.textContent, task === completed ? '优化历史列表' : task.title || task.label);
+    assert.equal(heading.title, task.title || task.label);
     if (!history) {
+      const [titleRow] = byClass(card, 'task-title-row');
+      const [chevron] = byClass(card, 'task-title-chevron');
+      assert.deepEqual(titleRow.children, [heading, chevron]);
+      assertLineIcon(chevron.firstChild);
+
+      const [subrow] = byClass(card, 'task-card-subrow');
+      const details = [...subrow.children];
       const status = details.shift();
       assert.ok(status.classList.contains('pill') && status.classList.contains('status-pill'));
       assert.equal(status.classList.contains('is-live'), task === running || task.status === 'queued');
@@ -1985,17 +2060,24 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
         assert.ok(clock.classList.contains('phase-clock'));
         assert.equal(clock.dataset.phaseStartedAt, String(updatedAt));
       }
+      const [taskId] = byClass(card, 'task-id');
+      assert.deepEqual(details, [taskId, time]);
+      assert.equal(taskId.textContent, task.task_id);
     } else {
-      const [status] = byClass(card, 'history-status');
+      const [status, main, meta] = card.children;
+      assert.deepEqual(card.children.map(node => node.className), ['history-status', 'history-main', 'history-meta']);
       assert.equal(status.getAttribute('aria-label'), ['已完成', '失败', '已取消'][index - 3]);
       assertLineIcon(status.firstChild);
-      assert.equal(byClass(card, 'task-card-head')[0].children[1].textContent, '执行摘要');
+      const [summary] = byClass(card, 'task-excerpt');
+      assert.deepEqual(main.children, [...byClass(card, 'ctype'), heading, summary]);
+      assert.equal(summary.textContent, task === completed ? '【通过】 更新 src/main.ts 核对 <内容>' : '执行摘要');
+      assert.equal(summary.children.length, 0);
+      assert.equal(byClass(card, 'task-title-chevron').length, 0);
+      assert.equal(byClass(card, 'task-id').length, 0);
+      const files = byClass(meta, 'history-files');
+      assert.deepEqual(files.map(node => node.textContent), task === completed ? ['5 文件'] : task === failed ? ['2 文件'] : []);
+      assert.deepEqual(meta.children, [...files, time, ...byClass(meta, 'task-card-actions')]);
     }
-    assert.equal(details.length, 2);
-    const [taskId, time] = details;
-    assert.ok(taskId.classList.contains('task-id'));
-    assert.equal(taskId.textContent, task.task_id);
-    assert.ok(time.classList.contains('task-meta-time'));
     assert.equal(time.textContent, task === waiting ? `${year - 1}-12-31 23:59` : '01-02 00:04');
     assert.equal(time.title, task === waiting ? `${year - 1}-12-31 23:59:58` : `${year}-01-02 00:04:05`);
     assert.equal(byClass(card, 'task-meta').length, 0);
@@ -2003,7 +2085,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     assert.doesNotMatch(card.textContent, /gpt-6\.2-sol|task\/card-metadata|返工 #3|2 个文件|1\.2m tok/);
     assert.equal(byClass(card, 'task-progress').length, 0);
     const buttons = descendants(card).filter(node => node.tag === 'button');
-    const actions = card.children.find(node => node.classList.contains('task-card-actions'));
+    const [actions] = byClass(card, 'task-card-actions');
     const canRecover = task.status === 'failed' || task.status === 'cancelled';
     assert.deepEqual(buttons.map(button => button.textContent.trim()), canRecover ? ['Retry', 'Resume'] : []);
     assert.ok(buttons.every(button => button.type === 'button'));
@@ -2080,7 +2162,7 @@ test('Dashboard omits redundant IDs, shows a dash for unavailable creation dates
   const tasks = [
     { task_id: 'mock-task', kind: 'mock', status: 'running', progress: 0.35, updated_at: 1_700_000_000 },
     { task_id: 'same-label', label: 'same-label', status: 'completed', created_at: null },
-    { task_id: 'invalid-date', status: 'completed', created_at: Number.MAX_VALUE },
+    { task_id: 'invalid-date', status: 'failed', kind: 'mock', created_at: Number.MAX_VALUE },
   ];
   const app = mcpHarness(bundle, tasks[0]);
   await app.flush();
@@ -2091,14 +2173,23 @@ test('Dashboard omits redundant IDs, shows a dash for unavailable creation dates
   assert.deepEqual(cards.map(card => byClass(card, 'card-title')[0].textContent), tasks.map(task => task.task_id));
   for (const card of cards) {
     assert.equal(byClass(card, 'card-title')[0].title, card.dataset.taskId);
-    const [subrow] = byClass(card, 'task-card-subrow');
+    const [metadata] = byClass(card, card.classList.contains('history-row') ? 'history-meta' : 'task-card-subrow');
     const [time] = byClass(card, 'task-meta-time');
-    assert.deepEqual(subrow.children, [...byClass(card, 'status-pill'), time]);
+    assert.deepEqual(metadata.children, [...byClass(card, 'status-pill'), time]);
     assert.equal(time.textContent, '-');
     assert.equal(time.title, '');
   }
   const [progress] = byClass(cards[0], 'task-progress');
   assert.equal(byClass(progress, 'progress-wrap')[0].getAttribute('aria-valuenow'), '35');
+});
+
+test('Dashboard CSS keeps history in three columns and uses a neutral hover surface', () => {
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
+  assert.match(css, /\.history-row\s*\{[^}]*grid-template-columns:\s*18px minmax\(0, 1fr\) auto;/);
+  assert.match(css, /\.history-main\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*baseline;/);
+  assert.match(css, /\.history-main \.card-title, \.history-main \.task-excerpt\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
+  assert.match(css, /@media \(width < 640px\)\s*\{\s*\.history-main \.task-excerpt\s*\{\s*display:\s*none;/);
+  assert.match(css, /\.history-row:is\(:hover, :focus-within\)\s*\{\s*background:\s*var\(--surface-hover\);/);
 });
 
 test('Dashboard Retry and Resume handle clicks and keyboard activation without opening a brief', async () => {
@@ -2152,7 +2243,7 @@ test('Dashboard Retry and Resume handle clicks and keyboard activation without o
   dismiss.focus();
   dismiss.fire('click');
   assert.equal(byClass(app.root, 'toast-banner').length, 0);
-  assert.equal(app.document.activeElement, app.button('刷新'));
+  assert.equal(app.document.activeElement, byClass(app.root, 'refresh-action')[0]);
 });
 
 function mockDashboardSelection({ root, document, window }) {
@@ -2212,16 +2303,18 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
   await app.flush();
   await app.afterFallbackDelay();
 
-  const taskCard = () => byClass(app.root, 'task-card').find(card => byClass(card, 'task-id')[0].textContent === task.task_id);
+  const taskCard = () => byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id);
   const pointNode = (field) => {
     const [element] = byClass(taskCard(), field);
-    return ['task-title-row', 'task-title-chevron'].includes(field) ? element : element.firstChild;
+    return ['task-title-row', 'task-title-chevron', 'history-main'].includes(field) ? element : element.firstChild;
   };
   const cases = [
     { field: 'card-title', anchor: 1, focus: 4, selected: '中这段', status: 'waiting_for_approval' },
-    { field: 'task-id', anchor: 9, focus: 1, selected: 'election', status: 'completed' },
+    { field: 'task-id', anchor: 9, focus: 1, selected: 'election', status: 'queued' },
     { field: 'card-title', endField: 'task-title-chevron', anchor: 4, focus: 1, selected: '标题', status: 'running' },
-    { field: 'card-title', endField: 'task-title-row', anchor: 4, focus: 2, selected: '标题', status: 'failed' },
+    { field: 'card-title', endField: 'task-title-row', anchor: 4, focus: 2, selected: '标题', status: 'running' },
+    { field: 'card-title', anchor: 4, focus: 6, selected: '标题', status: 'completed' },
+    { field: 'card-title', endField: 'history-main', anchor: 4, focus: 1, selected: '标题', status: 'failed' },
   ];
   for (const [index, { field, endField = field, anchor, focus, selected, status }] of cases.entries()) {
     taskCard().focus();
@@ -2233,7 +2326,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
     const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
     assert.ok(poll);
     task.status = status;
-    task.final_message = `轮询更新 ${index + 1}`;
+    if (endField !== 'history-main') task.final_message = `轮询更新 ${index + 1}`;
     poll.fn();
     await app.flush();
 
@@ -2243,7 +2336,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
     assert.notEqual(afterAnchor, beforeAnchor);
     assert.notEqual(afterFocus, beforeFocus);
     assert.equal(byClass(taskCard(), 'task-excerpt')[0].textContent, task.final_message);
-    assert.equal(selection.toString(), selected);
+    assert.equal(selection.toString(), selected, `selection after refresh for ${field} to ${endField}`);
     assert.equal(selection.anchorNode, afterAnchor);
     assert.equal(selection.focusNode, afterFocus);
     assert.equal(selection.anchorOffset, anchor);
@@ -3052,7 +3145,7 @@ test('Standalone web dashboard boots from bootstrap, navigates via history, and 
   assert.deepEqual(web.requests, []);
 
   // Prune works via POST /tasks/prune and refreshes /api/tasks.
-  web.button('清除历史任务').fire('click');
+  web.button('清除历史').fire('click');
   await web.flush();
   await web.flush();
   assert.equal(web.requests[0].url, '/tasks/prune');
