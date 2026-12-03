@@ -28,7 +28,10 @@ import type {
   TaskRecord,
   TaskRound,
 } from "../types";
-import { createLazyDiffState, renderDiffStatBody, renderDiffStatSummary, renderLazyDiffPanel, type LazyDiffState } from "./diff";
+import {
+  createLazyDiffState, parseDiffStat, renderDiffStatBar, renderDiffStatBody, renderDiffStatSummary,
+  renderLazyDiffPanel, type LazyDiffState,
+} from "./diff";
 import {
   renderPhaseClock,
   renderUsageLedger,
@@ -192,6 +195,7 @@ function renderGoal(
   const preview = summarizePrompt(prompt);
   const update = () => {
     renderRichSummary(body, state.goalExpanded ? full : preview, onFileClick);
+    body.classList.toggle("is-clamped", !state.goalExpanded);
     toggle.textContent = state.goalExpanded ? "收起目标" : "展开完整目标";
     toggle.setAttribute("aria-expanded", String(state.goalExpanded));
   };
@@ -1281,9 +1285,10 @@ function renderPrTabs(
 }
 
 function renderChangedFiles(
-  container: HTMLElement, files: string[], onDiff: (file: string) => void, onOpenFile: FileClickHandler
+  container: HTMLElement, files: string[], statText: string, onDiff: (file: string) => void, onOpenFile: FileClickHandler
 ): void {
   if (!files.length) return;
+  const stats = new Map(parseDiffStat(statText, files)?.entries.map((entry) => [entry.path, entry]));
   const section = container.appendChild(el("section", "brief-section"));
   section.appendChild(el("h3", "brief-section-title", `变更文件 · ${files.length}`));
   const list = section.appendChild(el("ul", "brief-file-list"));
@@ -1295,6 +1300,33 @@ function renderChangedFiles(
     row.addEventListener("click", (event) => {
       if (event.target === row) onDiff(path);
     });
+
+    const entry = stats.get(path);
+    if (entry) {
+      const stat = row.appendChild(el("span", "brief-file-stat mono"));
+      stat.addEventListener("click", () => onDiff(path));
+      if ("binary" in entry) {
+        stat.textContent = "Bin";
+        stat.title = entry.binary;
+      } else {
+        const { count, addedMarks, deletedMarks } = entry;
+        const marks = addedMarks + deletedMarks;
+        if (!marks) {
+          stat.textContent = String(count);
+        } else {
+          // Git can scale mixed +/- graphs to fit its output width.
+          const approximate = addedMarks > 0 && deletedMarks > 0 && count !== marks;
+          const added = Math.round(count * addedMarks / marks);
+          if (approximate) {
+            stat.appendChild(el("span", "", "≈"));
+            stat.title = `共 ${count} 行变动，增删数为估算`;
+          }
+          stat.append(el("span", "stat-add", `+${added}`), el("span", "stat-del", `-${count - added}`));
+          const bar = renderDiffStatBar(addedMarks, deletedMarks);
+          if (bar) stat.appendChild(bar);
+        }
+      }
+    }
 
     const open = row.appendChild(el("button", "btn btn-xs brief-file-open"));
     open.type = "button";
@@ -1352,6 +1384,7 @@ export function renderBriefView(
   const { rounds, active, isCurrent, hasOtherRounds } = round;
   const repoRoot = spec.repo_root || null;
   const roundFiles = active.changed_files ?? approval?.changed_files;
+  const statText = (active.diff_stat ?? (isCurrent ? approval?.diff_stat : ""))?.trim() ?? "";
   const tabs = !state.inlineMode ? root.appendChild(el("div", "pr-tabs")) : null;
 
   const setNotice = (tone: "ok" | "warn" | "danger", text: string) => {
@@ -1457,7 +1490,6 @@ export function renderBriefView(
     return;
   }
   if (tabs && state.activeTab === "diff") {
-    const statText = (active.diff_stat ?? (isCurrent ? approval?.diff_stat : ""))?.trim();
     if (statText) {
       const stat = panel.appendChild(el("details", "diff-stat"));
       stat.open = state.diffStatOpen;
@@ -1542,7 +1574,7 @@ export function renderBriefView(
     cb.onRerender();
     document.getElementById("brief-tab-diff")?.focus({ preventScroll: true });
   };
-  renderChangedFiles(summaryCard, files, openDiff, handleOpenFile);
+  renderChangedFiles(summaryCard, files, statText, openDiff, handleOpenFile);
 
   const checkScope = `${task.task_id}:${state.selectedRound}:${active.round}`;
   if (state.checkScope !== checkScope) {

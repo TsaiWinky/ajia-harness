@@ -26,7 +26,12 @@ function mcpHarness(bundle, task, {
   };
   root.querySelector = selector => root.querySelectorAll(selector)[0] || null;
   document.getElementById = id => id === root.id ? root : descendants(root).find(node => node.id === id) || null;
-  document.addEventListener = window.addEventListener;
+  const listenerRegistrations = [];
+  document.addEventListener = function (name, listener) {
+    listenerRegistrations.push(name);
+    window.addEventListener.call(this, name, listener);
+  };
+  document.querySelector = selector => selector === '.search-input' ? byClass(root, 'search-input')[0] ?? null : null;
   const createElement = document.createElement;
   document.createElement = tag => {
     const element = Object.defineProperty(createElement(tag), 'childElementCount', {
@@ -42,6 +47,7 @@ function mcpHarness(bundle, task, {
     };
     if (tag === 'input') {
       Object.defineProperty(element, 'isConnected', { get: () => descendants(root).includes(element) });
+      element.blur = () => { if (document.activeElement === element) document.activeElement = document.body; };
       element.setSelectionRange = function (start, end, direction) {
         this.selectionStart = start;
         this.selectionEnd = end;
@@ -60,6 +66,7 @@ function mcpHarness(bundle, task, {
   Object.assign(window, {
     setTimeout: context.setTimeout, clearTimeout: context.clearTimeout,
     setInterval: context.setInterval, clearInterval: context.clearInterval,
+    getComputedStyle: element => ({ visibility: element.style.visibility ?? 'visible' }),
     removeEventListener(name) { delete this[name]; },
   });
   Object.assign(context, {
@@ -106,7 +113,7 @@ function mcpHarness(bundle, task, {
   bundle.runInContext(context, { displayErrors: false });
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {
-    root, document, window, outgoing, attachments, messages, intervals, flush,
+    root, document, window, outgoing, attachments, messages, intervals, flush, listenerRegistrations,
     input: (args, params) => notify('tool-input', { arguments: args, ...params }),
     partialInput: (args, params) => notify('tool-input-partial', { arguments: args, ...params }),
     result: (structuredContent, params) => notify('tool-result', { content: [], structuredContent, ...params }),
@@ -133,6 +140,7 @@ const bundle = new vm.Script(html.match(/<script>([\s\S]+)<\/script>/)[1], { fil
 const { roles } = JSON.parse(fs.readFileSync(path.join(__dirname, '../../agents.json'), 'utf8'));
 
 const byClass = (root, name) => descendants(root).filter(node => node.classList.contains(name));
+const activeDiffChip = root => byClass(byClass(root, 'diff-file-chips')[0], 'active')[0];
 
 function assertLineIcon(icon) {
   assert.equal(icon.tag, 'svg');
@@ -302,6 +310,26 @@ test('Brief Diff stat preserves commit notes and selects the matching text, bina
   await app.flush();
   app.result({ view: 'brief', task });
   await app.flush();
+  const overviewStats = byClass(app.root, 'brief-file-row').map(row => byClass(row, 'brief-file-stat')[0]);
+  const [mixed, binaryStat, missing, renamedStat, addedStat, deletedStat] = overviewStats;
+  const counts = stat => ['stat-add', 'stat-del'].map(name => byClass(stat, name)[0].textContent);
+  assert.deepEqual(counts(mixed), ['+75', '-32']);
+  assert.equal(mixed.firstChild.textContent, '≈');
+  assert.match(mixed.title, /107 行变动/);
+  const [microBar] = byClass(mixed, 'diff-stat-bar');
+  assert.equal(microBar.getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(microBar.children.map(segment => [segment.className, segment.style.flexGrow]),
+    [['diff-stat-add', '7'], ['diff-stat-del', '3']]);
+  assert.equal(mixed.parent.children.at(-2), mixed);
+  assert.ok(mixed.parent.children.at(-1).classList.contains('brief-file-open'));
+  assert.equal(binaryStat.textContent, 'Bin');
+  assert.equal(binaryStat.title, 'Bin 2 -> 7 bytes');
+  assert.equal(missing, undefined);
+  assert.equal(renamedStat.textContent, '0');
+  assert.deepEqual(counts(addedStat), ['+1', '-0']);
+  assert.deepEqual(counts(deletedStat), ['+0', '-2']);
+  for (const stat of [binaryStat, renamedStat]) assert.equal(byClass(stat, 'diff-stat-bar').length, 0);
+  assert.deepEqual(requested, []);
   app.document.getElementById('brief-tab-diff').fire('click');
   await app.flush();
 
@@ -327,7 +355,7 @@ test('Brief Diff stat preserves commit notes and selects the matching text, bina
     await app.flush();
     assert.equal(stat().open, true);
     assert.equal(app.document.activeElement, rows()[index + 1]);
-    assert.equal(byClass(app.root, 'select-input')[0].value, file);
+    assert.equal(activeDiffChip(app.root).title, file);
     assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, file);
     const [totals] = byClass(stat().firstChild, 'diff-stat-totals');
     assert.equal(byClass(totals, 'stat-add')[0].textContent, '+71');
@@ -356,6 +384,11 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.diff-split \.diff-ln-col\s*\{\s*width: 42px;/);
   assert.match(css, /\.diff-split :is\(\.diff-code, \.diff-hunk-row td\)\s*\{\s*white-space: pre-wrap;/);
   assert.match(css, /\.diff-split td\s*\{\s*overflow-wrap: anywhere;/);
+  assert.match(css, /\.diff-mode-tabs\s*\{[^}]*padding: 2px;[^}]*border-radius: 8px;[^}]*background: var\(--panel\);/);
+  assert.match(css, /\.is-clamped::after\s*\{[^}]*linear-gradient\(transparent, var\(--surface\)\);[^}]*pointer-events: none;/);
+  assert.match(css, /\.step-current \.pipeline-icon\s*\{\s*animation: pipeline-halo[^}]+infinite;/);
+  assert.match(css.split('@media (prefers-reduced-motion: reduce)').at(-1),
+    /\.step-current \.pipeline-icon\s*\{\s*animation: none;/);
   assert.doesNotMatch(css, /font(?:-size)?:[^;]*\b11\.5px/);
 });
 
@@ -417,7 +450,7 @@ test('Brief changed-file rows open the matching lazy Diff, while the source butt
   rows()[1].fire('click');
   await app.flush();
   assert.equal(tab('diff').getAttribute('aria-selected'), 'true');
-  assert.equal(byClass(app.root, 'select-input')[0].value, files[1]);
+  assert.equal(activeDiffChip(app.root).title, files[1]);
   assert.deepEqual(requested, [files[1]]);
   assert.equal(byClass(app.root, 'diff-stat').length, 0);
   assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[1]);
@@ -465,9 +498,93 @@ test('Brief changed-file rows open the matching lazy Diff, while the source butt
   tab('overview').fire('click');
   rows()[0].firstChild.fire('click');
   await app.flush();
-  assert.equal(byClass(app.root, 'select-input')[0].value, files[0]);
+  assert.equal(activeDiffChip(app.root).title, files[0]);
   assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[0]);
   assert.deepEqual(requested, [files[1], files[1], files[0]]);
+});
+
+test('Unified and Split Diff mark only changed text in adjacent line pairs', async () => {
+  const path = 'src/words.ts';
+  const task = { task_id: 'pr-diff-words', status: 'completed', approval: { changed_files: [path] } };
+  const lines = [
+    { type: 'del', content: '  const sample = "<old>";' },
+    { type: 'del', content: '  const icon = "🚀";' },
+    { type: 'del', content: '  const extra = "gone";' },
+    { type: 'add', content: '  const sample = "&new;";' },
+    { type: 'add', content: '  const icon = "🛠";' },
+    { type: 'context', content: '  // a context line' },
+    { type: 'del', content: '    first' },
+    { type: 'add', content: '    second' },
+    { type: 'context', content: '  // another context line' },
+    { type: 'del', content: `const previous = "${'x'.repeat(801)}";` },
+    { type: 'add', content: `const current = "${'x'.repeat(801)}";` },
+    { type: 'context', content: '  // end of the block' },
+    { type: 'add', content: '  const standalone = true;' },
+  ];
+  const app = mcpHarness(bundle, task, {
+    getDiff: () => ({ parsed_diff: { files: [{ path, status: 'modified', hunks: [{ lines }] }] } }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+
+  for (const mode of ['单栏', '双栏']) {
+    app.button(mode).fire('click');
+    const removed = byClass(app.root, 'diff-word-del');
+    const inserted = byClass(app.root, 'diff-word-add');
+    assert.deepEqual(removed.map(mark => [mark.tag, mark.textContent]), [['mark', '<old>'], ['mark', '🚀']]);
+    assert.deepEqual(inserted.map(mark => [mark.tag, mark.textContent]), [['mark', '&new;'], ['mark', '🛠']]);
+    for (const mark of [...removed, ...inserted]) {
+      const code = mark.parent.children.filter(node => !node.classList.contains('diff-marker'));
+      assert.deepEqual(code.map(node => node.tag), ['#text', 'mark', '#text']);
+      assert.ok(lines.some(line => line.content === code.map(node => node.textContent).join('')));
+    }
+  }
+  assert.deepEqual(app.outgoing, ['app_get_task_diff']);
+});
+
+test('Diff uses chips for two to eight files and a select for nine or more', async () => {
+  for (const count of [0, 1, 2, 8, 9]) {
+    const files = Array.from({ length: count }, (_, index) => `src/file-${index}.ts`);
+    const task = { task_id: `pr-diff-picker-${count}`, status: 'completed', approval: { changed_files: files } };
+    const requested = [];
+    const app = mcpHarness(bundle, task, { getDiff: ({ file_path }) => { requested.push(file_path); return {}; } });
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+    app.document.getElementById('brief-tab-diff').fire('click');
+    await app.flush();
+    const [toolbar] = byClass(app.root, 'diff-toolbar');
+    const selects = descendants(toolbar).filter(node => node.tag === 'select');
+    assert.equal(selects.length, count > 8 ? 1 : 0);
+    const [chips] = byClass(app.root, 'diff-file-chips');
+    assert.equal(Boolean(chips), count >= 2 && count <= 8);
+    assert.equal(byClass(toolbar, 'diff-single-path')[0]?.textContent, count === 1 ? files[0] : undefined);
+    assert.deepEqual(requested, [files[0]]);
+
+    if (chips) {
+      assert.equal(chips.children.length, count + 1);
+      assert.equal(activeDiffChip(app.root).title, files[0]);
+      chips.children.at(-1).fire('click');
+      await app.flush();
+      assert.equal(activeDiffChip(app.root).title, files.at(-1));
+      byClass(app.root, 'diff-file-chips')[0].firstChild.fire('click');
+      await app.flush();
+      assert.deepEqual(requested, [files[0], files.at(-1), undefined]);
+    }
+    if (selects.length) {
+      const [select] = selects;
+      assert.deepEqual(select.children.map(option => option.value), ['', ...files]);
+      assert.equal(select.value, files[0]);
+      select.value = files.at(-1);
+      select.fire('change');
+      await app.flush();
+      assert.equal(byClass(app.root, 'select-input')[0].value, files.at(-1));
+      assert.deepEqual(requested, [files[0], files.at(-1)]);
+    }
+  }
 });
 
 test('A late Diff error stays with its file after switching to a different file', async () => {
@@ -1695,10 +1812,13 @@ async function testMcpApp() {
   assert.match(app.root.textContent, new RegExp(shortGoal + '…', 'u'));
   assert.doesNotMatch(app.root.textContent, /完整目标结尾|请在隔离工作区中清晰地实现需求/);
   const toggle = app.button('展开完整目标');
+  const goal = () => app.document.getElementById(toggle.getAttribute('aria-controls'));
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(goal().classList.contains('is-clamped'));
   toggle.fire('click');
   assert.equal(toggle.textContent, '收起目标');
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(goal().classList.contains('is-clamped'), false);
   assert.match(app.root.textContent, /完整目标结尾/);
   const poll = [...app.intervals.values()].find(timer => timer.ms === 3000);
   assert.ok(poll);
@@ -1709,6 +1829,7 @@ async function testMcpApp() {
   app.button('收起目标').fire('click');
   assert.doesNotMatch(app.root.textContent, /完整目标结尾/);
   assert.equal(app.button('展开完整目标').getAttribute('aria-expanded'), 'false');
+  assert.ok(goal().classList.contains('is-clamped'));
   app.button('展开完整目标').fire('click');
 
   app.result({ view: 'brief', task: { ...task, task_id: 'next-task' } });
@@ -1718,6 +1839,7 @@ async function testMcpApp() {
   await app.flush();
   assert.ok(app.root.textContent.includes(shortGoal));
   assert.equal(app.button('展开完整目标'), undefined);
+  assert.equal(byClass(app.root, 'is-clamped').length, 0);
 
   const approval = { approval_id: 'approval', status: 'pending', is_pending: true, remaining_sec: 60 };
   app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'waiting_for_approval', approval } });
@@ -1916,7 +2038,7 @@ test('Dashboard renders Commit badges and combines all status segments with live
     assert.equal(heading.textContent, subject);
     assert.equal(heading.title, tasks[index].title ?? tasks[index].label);
   }
-  assert.equal(byClass(cards()[4], 'ctype').length, 0);
+  assert.equal(byClass(cards()[4], 'ctype')[0].textContent, 'task');
   assert.equal(byClass(cards()[4], 'card-title')[0].textContent, tasks[4].label);
 
   for (const [key, expected] of [
@@ -2407,6 +2529,107 @@ test('Dashboard omits redundant IDs, shows a dash for unavailable creation dates
   assert.equal(byClass(progress, 'progress-wrap')[0].getAttribute('aria-valuenow'), '35');
 });
 
+test('Dashboard groups visible history by local day and supplies role badges for plain titles', async () => {
+  const now = new Date();
+  const day = offset => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime() / 1000;
+  const tasks = [
+    { task_id: 'older', label: '整理归档', created_at: day(-2) },
+    { task_id: 'review-title', label: 'review: 今日复核', created_at: day(0) },
+    { task_id: 'invalid', label: 'Research earlier results', created_at: Infinity },
+    { task_id: 'research-role', label: '整理调研结果', cli_spec: { role: 'researcher' }, created_at: day(0) - 1 },
+    { task_id: 'review-role', label: '今日检查', cli_spec: { role: 'reviewer' }, created_at: day(0) },
+    { task_id: 'no-date', label: 'Reviewer report', created_at: null },
+    { task_id: 'commit', label: 'feat(ui): 今日更新', cli_spec: { role: 'reviewer' }, created_at: day(0) },
+  ].map(task => ({ ...task, status: 'completed' }));
+  const app = mcpHarness(bundle, tasks[0]);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  const history = () => byClass(app.root, 'history-list')[0];
+  assert.deepEqual(history().children.map(node => node.dataset.taskId ?? node.textContent), [
+    '今天', 'review-title', 'review-role', 'commit', '昨天', 'research-role', '更早', 'older', 'invalid', 'no-date',
+  ]);
+  for (const divider of byClass(history(), 'history-date-divider')) {
+    assert.equal(divider.getAttribute('tabindex'), undefined);
+    assert.equal(divider.handlers.click, undefined);
+  }
+  const rows = () => byClass(history(), 'history-row');
+  assert.deepEqual(rows().map(row => byClass(row, 'ctype')[0].className), [
+    'ctype review', 'ctype review', 'ctype feat', 'ctype research', 'ctype task', 'ctype research', 'ctype review',
+  ]);
+  assert.ok(rows().every(row => row.getAttribute('tabindex') === '0'));
+  assert.equal(byClass(rows()[0], 'card-title')[0].textContent, tasks[1].label);
+
+  const [input] = byClass(app.root, 'search-input');
+  input.value = '今日';
+  input.fire('input');
+  assert.equal(byClass(history(), 'history-date-divider').length, 0);
+  assert.deepEqual(rows().map(row => row.dataset.taskId), ['review-title', 'review-role', 'commit']);
+});
+
+test('Dashboard slash focuses visible search and Escape clears or blurs it', async () => {
+  const tasks = [
+    { task_id: 'matched', label: '修复超时', status: 'completed' },
+    { task_id: 'other', label: '整理目录', status: 'completed' },
+  ];
+  const app = mcpHarness(bundle, tasks[0]);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  const input = () => byClass(app.root, 'search-input')[0];
+  const [kbd] = byClass(app.root, 'search-kbd');
+  assert.equal(kbd.tag, 'kbd');
+  assert.equal(kbd.textContent, '/');
+  const slash = (props = {}) => {
+    const event = { key: '/', preventDefault() { this.defaultPrevented = true; }, ...props };
+    app.document.keydown(event);
+    return event.defaultPrevented;
+  };
+
+  const refresh = byClass(app.root, 'refresh-action')[0];
+  refresh.focus();
+  for (const modifier of ['ctrlKey', 'metaKey', 'altKey', 'isComposing']) {
+    assert.equal(slash({ [modifier]: true }), undefined);
+    assert.equal(app.document.activeElement, refresh);
+  }
+  for (const tag of ['input', 'textarea', 'select', 'div']) {
+    const editable = app.root.appendChild(app.document.createElement(tag));
+    if (tag === 'div') editable.isContentEditable = true;
+    editable.focus();
+    assert.equal(slash(), undefined);
+    assert.equal(app.document.activeElement, editable);
+    editable.remove();
+  }
+  refresh.focus();
+  input().parent.hidden = true;
+  assert.equal(slash(), undefined);
+  input().parent.hidden = false;
+  input().style.visibility = 'hidden';
+  assert.equal(slash(), undefined);
+  input().style.visibility = 'visible';
+  assert.equal(slash(), true);
+  assert.equal(app.document.activeElement, input());
+  assert.equal(slash(), undefined);
+
+  input().value = '超时';
+  input().fire('input');
+  assert.equal(byClass(app.root, 'history-row').length, 1);
+  assert.equal(input().fire('keydown', { key: 'Escape' }).defaultPrevented, true);
+  assert.equal(input().value, '');
+  assert.equal(byClass(app.root, 'history-row').length, 2);
+  assert.equal(app.document.activeElement, input());
+  assert.equal(input().fire('keydown', { key: 'Escape' }).defaultPrevented, true);
+  assert.equal(app.document.activeElement, app.document.body);
+  assert.deepEqual(app.listenerRegistrations.filter(name => name === 'keydown'), ['keydown']);
+
+  app.result({ view: 'brief', task: tasks[0] });
+  await app.flush();
+  assert.equal(input(), undefined);
+  assert.equal(slash(), undefined);
+});
+
 test('Dashboard CSS keeps history times aligned and moves recovery actions below on narrow screens', () => {
   const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
   assert.match(css, /\.history-row\s*\{[^}]*grid-template-columns:\s*18px minmax\(0, 1fr\) auto;/);
@@ -2557,7 +2780,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
     { field: 'card-title', endField: 'task-title-chevron', anchor: 4, focus: 1, selected: '标题', status: 'running' },
     { field: 'card-title', endField: 'task-title-row', anchor: 4, focus: 2, selected: '标题', status: 'running' },
     { field: 'card-title', anchor: 4, focus: 6, selected: '标题', status: 'completed' },
-    { field: 'card-title', endField: 'history-main', anchor: 4, focus: 1, selected: '标题', status: 'failed' },
+    { field: 'card-title', endField: 'history-main', anchor: 4, focus: 2, selected: '标题', status: 'failed' },
   ];
   for (const [index, { field, endField = field, anchor, focus, selected, status }] of cases.entries()) {
     taskCard().focus();

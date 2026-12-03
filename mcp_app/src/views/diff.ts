@@ -47,22 +47,52 @@ function resolveDiffStatPath(path: string, files: string[]): string | undefined 
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function renderDiffStatBody(
-  statText: string, onSelectFile: (path: string) => void, files: string[] = [],
-): HTMLElement {
-  const lines = statText.split(/\r?\n/);
+type DiffStatEntry = { displayPath: string; path: string | undefined } & (
+  { binary: string } | { count: number; addedMarks: number; deletedMarks: number }
+);
+
+export function parseDiffStat(statText: string, files: string[] = []): { header: string; entries: DiffStatEntry[] } | null {
+  const lines = statText.trim().split(/\r?\n/);
   const firstFile = lines[0].startsWith("Commits on branch ") ? lines.indexOf("") + 1 : 0;
   const lastLine = lines.at(-1)?.trim() ?? "";
   const fileLines = lines.slice(firstFile, DIFF_STAT_TOTALS.test(lastLine) ? -1 : undefined);
-  if (!fileLines.length) return el("pre", "raw-pre", statText);
+  if (!fileLines.length) return null;
 
-  const list = el("ul", "diff-stat-list");
-  for (const [index, line] of fileLines.entries()) {
+  const entries: DiffStatEntry[] = [];
+  for (const line of fileLines) {
     const entry = line.match(/^(.+)\s+\|\s+(?:(\d+)(?:\s+([+-]+))?|(Bin\s+.+))\s*$/);
-    if (!entry) return el("pre", "raw-pre", statText);
+    if (!entry) return null;
     const [, name, count, marks, binary] = entry;
     const displayPath = name.trim();
     const path = resolveDiffStatPath(displayPath, files);
+    if (binary) {
+      entries.push({ displayPath, path, binary: binary.trimEnd() });
+    } else {
+      const addedMarks = marks?.replaceAll("-", "").length ?? 0;
+      entries.push({ displayPath, path, count: Number(count), addedMarks, deletedMarks: (marks?.length ?? 0) - addedMarks });
+    }
+  }
+  return { header: firstFile ? lines.slice(0, firstFile - 1).join("\n") : "", entries };
+}
+
+export function renderDiffStatBar(added: number, deleted: number): HTMLSpanElement | null {
+  if (!added && !deleted) return null;
+  const bar = el("span", "diff-stat-bar");
+  bar.setAttribute("aria-hidden", "true");
+  if (added) bar.appendChild(el("span", "diff-stat-add")).style.flexGrow = String(added);
+  if (deleted) bar.appendChild(el("span", "diff-stat-del")).style.flexGrow = String(deleted);
+  return bar;
+}
+
+export function renderDiffStatBody(
+  statText: string, onSelectFile: (path: string) => void, files: string[] = [],
+): HTMLElement {
+  const stat = parseDiffStat(statText, files);
+  if (!stat) return el("pre", "raw-pre", statText);
+
+  const list = el("ul", "diff-stat-list");
+  for (const [index, entry] of stat.entries.entries()) {
+    const { displayPath, path } = entry;
     const item = list.appendChild(el("li"));
     const button = path ? el("button", "diff-stat-row mono") : null;
     if (button && path) {
@@ -73,21 +103,16 @@ export function renderDiffStatBody(
     const row = item.appendChild(button ?? el("span", "diff-stat-row mono"));
     const label = row.appendChild(el("span", "diff-stat-path", path ?? displayPath));
     label.title = displayPath;
-    row.appendChild(el("span", "diff-stat-count", binary?.trimEnd() ?? count));
-    if (marks) {
-      const bar = row.appendChild(el("span", "diff-stat-bar"));
-      bar.setAttribute("aria-hidden", "true");
-      const added = marks.replaceAll("-", "").length;
-      if (added) bar.appendChild(el("span", "diff-stat-add")).style.flexGrow = String(added);
-      if (added < marks.length) {
-        bar.appendChild(el("span", "diff-stat-del")).style.flexGrow = String(marks.length - added);
-      }
+    row.appendChild(el("span", "diff-stat-count", "binary" in entry ? entry.binary : entry.count));
+    if (!("binary" in entry)) {
+      const bar = renderDiffStatBar(entry.addedMarks, entry.deletedMarks);
+      if (bar) row.appendChild(bar);
     }
   }
 
-  if (!firstFile) return list;
+  if (!stat.header) return list;
   const body = el("div");
-  body.append(el("pre", "raw-pre", lines.slice(0, firstFile - 1).join("\n")), list);
+  body.append(el("pre", "raw-pre", stat.header), list);
   return body;
 }
 
@@ -104,7 +129,7 @@ function statusBadgeLetter(status: string): string {
   }
 }
 
-function pairLinesForSplit(lines: DiffLine[]): Array<[DiffLine | null, DiffLine | null]> {
+function pairDiffLines(lines: DiffLine[]): Array<[DiffLine | null, DiffLine | null]> {
   const rows: Array<[DiffLine | null, DiffLine | null]> = [];
   let i = 0;
   while (i < lines.length) {
@@ -133,6 +158,48 @@ function pairLinesForSplit(lines: DiffLine[]): Array<[DiffLine | null, DiffLine 
   return rows;
 }
 
+type WordChange = { prefix: string; deleted: string; added: string; suffix: string };
+
+function findWordChange(left: DiffLine | null, right: DiffLine | null): WordChange | undefined {
+  if (left?.type !== "del" || right?.type !== "add") return;
+  const oldText = left.content || "";
+  const newText = right.content || "";
+  if (oldText === newText || Math.max(oldText.length, newText.length) > 800) return;
+
+  // Compare code points so a highlighted span never splits a surrogate pair.
+  const oldChars = Array.from(oldText);
+  const newChars = Array.from(newText);
+  const sharedLimit = Math.min(oldChars.length, newChars.length);
+  let prefixLength = 0;
+  while (prefixLength < sharedLimit && oldChars[prefixLength] === newChars[prefixLength]) prefixLength++;
+  let suffixLength = 0;
+  while (suffixLength < sharedLimit - prefixLength &&
+      oldChars[oldChars.length - 1 - suffixLength] === newChars[newChars.length - 1 - suffixLength]) suffixLength++;
+
+  const prefix = oldChars.slice(0, prefixLength).join("");
+  const suffix = oldChars.slice(oldChars.length - suffixLength).join("");
+  const deleted = oldChars.slice(prefixLength, oldChars.length - suffixLength).join("");
+  const added = newChars.slice(prefixLength, newChars.length - suffixLength).join("");
+  const sharedTextLength = (prefix + suffix).replace(/\s/g, "").length;
+  const changedTextLength = Math.max(deleted.replace(/\s/g, "").length, added.replace(/\s/g, "").length);
+  // Indentation alone is not enough to treat two lines as a small edit.
+  if (!sharedTextLength || changedTextLength > sharedTextLength * 3) return;
+  return { prefix, deleted, added, suffix };
+}
+
+function appendDiffCode(cell: HTMLTableCellElement, line: DiffLine, change?: WordChange): void {
+  const changed = line.type === "del" ? change?.deleted : change?.added;
+  if (!change || !changed) {
+    cell.appendChild(document.createTextNode(line.content || ""));
+    return;
+  }
+  cell.append(
+    document.createTextNode(change.prefix),
+    el("mark", line.type === "del" ? "diff-word-del" : "diff-word-add", changed),
+    document.createTextNode(change.suffix),
+  );
+}
+
 function buildUnifiedTable(file: ParsedDiffFile): HTMLTableElement {
   const table = el("table", "diff-table unified");
   const tbody = document.createElement("tbody");
@@ -142,13 +209,22 @@ function buildUnifiedTable(file: ParsedDiffFile): HTMLTableElement {
     hTd.colSpan = 4;
     hRow.appendChild(hTd);
     tbody.appendChild(hRow);
-    for (const line of hunk.lines || []) {
+    const lines = hunk.lines || [];
+    const changes = new Map<DiffLine, WordChange>();
+    for (const [left, right] of pairDiffLines(lines)) {
+      const change = findWordChange(left, right);
+      if (change && left && right) {
+        changes.set(left, change);
+        changes.set(right, change);
+      }
+    }
+    for (const line of lines) {
       const tr = el("tr", `diff-line ${line.type || "context"}`);
       tr.appendChild(el("td", "diff-ln", line.old_line ?? ""));
       tr.appendChild(el("td", "diff-ln", line.new_line ?? ""));
       const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : line.type === "meta" ? "\\" : " ";
       tr.appendChild(el("td", "diff-sign", sign));
-      tr.appendChild(el("td", "diff-code", line.content || ""));
+      appendDiffCode(tr.appendChild(el("td", "diff-code")), line, changes.get(line));
       tbody.appendChild(tr);
     }
   }
@@ -167,14 +243,15 @@ function buildSplitTable(file: ParsedDiffFile): HTMLTableElement {
     hTd.colSpan = 4;
     hRow.appendChild(hTd);
     tbody.appendChild(hRow);
-    for (const [left, right] of pairLinesForSplit(hunk.lines || [])) {
+    for (const [left, right] of pairDiffLines(hunk.lines || [])) {
       const tr = el("tr", "diff-line");
+      const change = findWordChange(left, right);
       if (left) {
         const cls = left.type === "del" ? "split-del" : "";
         tr.appendChild(el("td", `diff-ln ${cls}`, left.old_line ?? ""));
         const code = tr.appendChild(el("td", `diff-code ${cls}`));
         code.appendChild(el("span", "diff-marker", left.type === "del" ? "- " : "  "));
-        code.appendChild(document.createTextNode(left.content || ""));
+        appendDiffCode(code, left, change);
       } else {
         tr.appendChild(el("td", "diff-ln split-empty", ""));
         tr.appendChild(el("td", "diff-code split-empty", ""));
@@ -184,7 +261,7 @@ function buildSplitTable(file: ParsedDiffFile): HTMLTableElement {
         tr.appendChild(el("td", `diff-ln split-div ${cls}`, right.new_line ?? ""));
         const code = tr.appendChild(el("td", `diff-code ${cls}`));
         code.appendChild(el("span", "diff-marker", right.type === "add" ? "+ " : "  "));
-        code.appendChild(document.createTextNode(right.content || ""));
+        appendDiffCode(code, right, change);
       } else {
         tr.appendChild(el("td", "diff-ln split-div split-empty", ""));
         tr.appendChild(el("td", "diff-code split-empty", ""));
@@ -288,27 +365,28 @@ export function renderLazyDiffPanel(
   };
 
   const toolbar = container.appendChild(el("div", "diff-toolbar"));
-  const leftControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
-
-  const fileSelect = el("select", "select-input");
-  fileSelect.setAttribute("aria-label", "选择 Diff 文件");
   // A file selected from an earlier round can still be inspected by path.
   const paths = selectedFile && !filesForPicker.includes(selectedFile)
     ? [...filesForPicker, selectedFile] : filesForPicker;
-  const allOpt = el("option", "", `全部文件（${paths.length}）`);
-  allOpt.value = "";
-  fileSelect.appendChild(allOpt);
-  for (const path of paths) {
-    const opt = el("option", "", path);
-    opt.value = path;
-    fileSelect.appendChild(opt);
+  if (paths.length > 8) {
+    const fileSelect = el("select", "select-input");
+    fileSelect.setAttribute("aria-label", "选择 Diff 文件");
+    const allOpt = el("option", "", `全部文件（${paths.length}）`);
+    allOpt.value = "";
+    fileSelect.appendChild(allOpt);
+    for (const path of paths) {
+      const opt = el("option", "", path);
+      opt.value = path;
+      fileSelect.appendChild(opt);
+    }
+    fileSelect.value = selectedFile ?? "";
+    fileSelect.addEventListener("change", () => selectFile(fileSelect.value || null));
+    const picker = toolbar.appendChild(el("label", "diff-picker icon-label"));
+    picker.append(icons.fileText(), fileSelect);
+  } else if (paths.length === 1) {
+    const pathLabel = toolbar.appendChild(el("span", "diff-picker diff-single-path mono", paths[0]));
+    pathLabel.title = paths[0];
   }
-  fileSelect.value = diffState.selectedFile ?? "";
-  fileSelect.addEventListener("change", () => {
-    selectFile(fileSelect.value || null);
-  });
-  const picker = leftControls.appendChild(el("label", "diff-picker icon-label"));
-  picker.append(icons.fileText(), fileSelect);
 
   const rightControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
   const refreshBtn = rightControls.appendChild(el("button", "btn btn-sm dashboard-action diff-refresh"));
@@ -350,8 +428,7 @@ export function renderLazyDiffPanel(
   });
   rightControls.appendChild(copyBtn);
 
-  // File chips bar for quick switching
-  if (paths.length > 1) {
+  if (paths.length >= 2 && paths.length <= 8) {
     const fileBar = container.appendChild(el("div", "diff-file-chips"));
     const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, "全部");
     allChip.type = "button";
@@ -400,7 +477,8 @@ export function renderLazyDiffPanel(
       el(
         "div",
         "alert warn",
-        "Diff 超过单次预览上限，已截断显示；可通过上方文件选择器按单文件查看完整改动。"
+        paths.length > 1 ? "Diff 超过单次预览上限，已截断显示。可在上方切换文件，逐个查看改动。"
+          : "Diff 超过单次预览上限，已截断显示。"
       )
     );
   }

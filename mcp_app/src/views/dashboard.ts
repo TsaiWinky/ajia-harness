@@ -35,6 +35,7 @@ export interface DashboardCallbacks {
 
 const TASK_SELECTION_FIELDS = ["card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt", "history-main"];
 const TASK_CARD_CONTROLS = "button, a, input, textarea, select, label, [role='button']";
+const HISTORY_DATE_LABELS = ["今天", "昨天", "更早"] as const;
 const HISTORY_EXCERPT_LABELS = new Map([
   ["approval_rejected", "已拒绝合入"],
   ["approval_expired", "审批已过期"],
@@ -50,6 +51,22 @@ const STATUS_FILTERS = [
 ] as const;
 
 type DashboardTask = TaskRecord & { title?: string };
+
+let searchShortcutBound = false;
+
+function bindSearchShortcut(): void {
+  if (searchShortcutBound) return;
+  searchShortcutBound = true;
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "/" || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+    const focused = document.activeElement as HTMLElement | null;
+    if (focused?.isContentEditable || focused?.closest("input, textarea, select")) return;
+    const input = document.querySelector<HTMLInputElement>(".search-input");
+    if (!input?.getClientRects().length || window.getComputedStyle(input).visibility !== "visible") return;
+    event.preventDefault();
+    input.focus();
+  });
+}
 
 function isInProgress(status: string): boolean {
   return status === "running" || status === "queued";
@@ -163,9 +180,10 @@ function renderTaskCard(
     ? card.appendChild(el("div", "history-main"))
     : card.appendChild(el("div", "task-card-head")).appendChild(el("div", "task-title-row"));
   const commit = icons.parseCommitTitle(titleText);
-  if (commit) {
-    const badge = main.appendChild(el("span", `ctype ${commit.type}`, commit.type));
-    if (commit.scope) badge.title = `${commit.type}(${commit.scope})`;
+  const type = commit?.type ?? (history ? historyBadgeType(task, titleText) : null);
+  if (type) {
+    const badge = main.appendChild(el("span", `ctype ${type}`, type));
+    if (commit?.scope) badge.title = `${type}(${commit.scope})`;
   }
   const heading = main.appendChild(el("h3", "card-title", commit?.subject ?? titleText));
   heading.title = titleText;
@@ -211,6 +229,35 @@ function renderTaskCard(
   }
 
   return card;
+}
+
+function historyBadgeType(task: DashboardTask, title: string): string {
+  const role = task.cli_spec?.role;
+  const text = title.trimStart();
+  if (role === "reviewer" || /^(?:review:|reviewer)/i.test(text)) return "review";
+  if (role === "researcher" || /^research/i.test(text)) return "research";
+  return "task";
+}
+
+function renderHistoryRows(
+  list: HTMLElement, records: Array<{ task: DashboardTask; preview: ReturnType<typeof getTaskPreview> }>,
+  cb: DashboardCallbacks, state: DashboardViewState,
+): void {
+  const now = new Date();
+  const today = now.toDateString();
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString();
+  const groups = HISTORY_DATE_LABELS.map((): typeof records => []);
+  for (const record of records) {
+    const ts = record.task.created_at;
+    const date = typeof ts === "number" ? new Date(ts * 1000).toDateString() : "";
+    groups[date === today ? 0 : date === yesterday ? 1 : 2].push(record);
+  }
+  const showDividers = groups.filter((group) => group.length).length > 1;
+  for (const [index, group] of groups.entries()) {
+    if (!group.length) continue;
+    if (showDividers) list.appendChild(el("div", "history-date-divider", HISTORY_DATE_LABELS[index]));
+    for (const { task, preview } of group) list.appendChild(renderTaskCard(task, preview, cb, state));
+  }
 }
 
 function appendRecoveryActions(card: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
@@ -394,13 +441,26 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
   searchInput.dataset.dashboardFocus = "search";
   searchInput.placeholder = "搜索任务标题、ID 或摘要...";
   searchInput.setAttribute("aria-label", "搜索任务标题、ID 或摘要");
+  searchInput.setAttribute("aria-keyshortcuts", "/");
   searchInput.value = state.searchQuery;
+  searchWrap.appendChild(el("kbd", "search-kbd", "/")).setAttribute("aria-hidden", "true");
+  bindSearchShortcut();
   const updateSearch = () => {
     state.searchQuery = searchInput.value;
     cb.onRerender();
   };
   searchInput.addEventListener("input", (event) => {
     if (!(event as InputEvent).isComposing && searchInput.dataset.composing !== "true") updateSearch();
+  });
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing || searchInput.dataset.composing === "true") return;
+    event.preventDefault();
+    if (searchInput.value) {
+      searchInput.value = "";
+      updateSearch();
+    } else {
+      searchInput.blur();
+    }
   });
   searchInput.addEventListener("compositionstart", () => { searchInput.dataset.composing = "true"; });
   searchInput.addEventListener("compositionend", () => {
@@ -470,8 +530,6 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     const list = sec.appendChild(el("div", "history-list"));
     list.id = "dashboard-history";
     list.hidden = !state.showFinished;
-    if (state.showFinished) {
-      for (const { task, preview } of finished) list.appendChild(renderTaskCard(task, preview, cb, state));
-    }
+    if (state.showFinished) renderHistoryRows(list, finished, cb, state);
   }
 }
