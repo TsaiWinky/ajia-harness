@@ -28,7 +28,7 @@ import type {
   TaskRecord,
   TaskRound,
 } from "../types";
-import { createLazyDiffState, renderLazyDiffPanel, type LazyDiffState } from "./diff";
+import { createLazyDiffState, renderDiffStatSummary, renderLazyDiffPanel, type LazyDiffState } from "./diff";
 import {
   renderPhaseClock,
   renderUsageLedger,
@@ -1183,6 +1183,7 @@ function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewS
 function renderActivityTab(
   panel: HTMLElement, task: TaskRecord, isLive: boolean, state: BriefViewState, cb: BriefCallbacks
 ): void {
+  panel.classList.add("brief-activity-tab");
   if (task.live_activity?.recent?.length) panel.appendChild(renderLiveActivity(task, isLive));
   const tabBody = panel.appendChild(el("section", "card brief-activity-card"));
   const spec = task.cli_spec ?? {};
@@ -1230,7 +1231,9 @@ function renderActivityTab(
   } else {
     for (const ev of [...filtered].reverse()) {
       const li = list.appendChild(el("li", "event-item"));
-      li.appendChild(el("span", "mono muted", formatTime(ev.timestamp)));
+      const time = li.appendChild(el("time", "mono muted", formatTime24(ev.timestamp)));
+      const fullTime = formatFullDateTime(ev.timestamp);
+      if (fullTime) time.title = fullTime;
       li.appendChild(el("span", "pill mono muted", ev.event_type || "event"));
       li.appendChild(el("span", "", ev.message || ""));
     }
@@ -1461,6 +1464,8 @@ export function renderBriefView(
       });
       const label = stat.appendChild(el("summary", "icon-label"));
       label.append(icons.chevronDown(), document.createTextNode("变更统计"));
+      const totals = renderDiffStatSummary(statText);
+      if (totals) label.appendChild(totals);
       stat.appendChild(el("pre", "raw-pre", statText));
     }
     renderLazyDiffPanel(panel.appendChild(el("div", "diff-panel")), diffState, files, cb.rpc, cb.onRerender, {

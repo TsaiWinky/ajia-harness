@@ -177,7 +177,10 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   const label = `feat(mcp-app): ${subject}`;
   const task = {
     task_id: 'pr-tabs', label, status: 'completed',
-    approval: { status: 'approved', changed_files: ['src/a.ts'], diff_stat: 'src/a.ts | 2 +-\n1 file changed' },
+    approval: {
+      status: 'approved', changed_files: ['src/a.ts'],
+      diff_stat: 'src/a.ts | 564 +++---\n 1 file changed, 350 insertions(+), 214 deletions(-)',
+    },
     final_message: '执行说明', events_total: 12, events: [{ event_type: 'completed', message: '任务结束' }],
   };
   const app = mcpHarness(bundle, task);
@@ -221,10 +224,11 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   assert.equal(byClass(panel(), 'brief-overview').length, 0);
   const [stat] = byClass(panel(), 'diff-stat');
   assert.equal(stat.open, false);
-  assert.equal(stat.firstChild.textContent.trim(), '变更统计');
+  assert.equal(stat.firstChild.textContent.trim(), '变更统计 +350 / -214');
+  assert.equal(byClass(stat.firstChild, 'diff-stat-totals')[0].textContent, '+350 / -214');
   assertLineIcon(stat.firstChild.firstChild);
   toggleCheck(stat, true);
-  assert.match(stat.textContent, /1 file changed/);
+  assert.equal(byClass(stat, 'raw-pre')[0].textContent, task.approval.diff_stat);
 
   const keypress = tab('diff').fire('keydown', { key: 'ArrowRight' });
   assert.equal(keypress.defaultPrevented, true);
@@ -239,6 +243,27 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   assert.deepEqual(app.outgoing, ['app_get_task_diff']);
 });
 
+test('Brief Diff totals handle one-sided changes and skip unrecognized or count-free footers', async () => {
+  const cases = [
+    ['1 file changed, 1 insertion(+)', '+1 / -0'],
+    ['2 files changed, 18 deletions(-)', '+0 / -18'],
+    ['1 file changed', undefined],
+    ['1 file changed, 7 insertions(+)\nUnrecognized footer', undefined],
+  ];
+  const app = mcpHarness(bundle, {});
+  await app.flush();
+  for (const [index, [diff_stat, expected]] of cases.entries()) {
+    const task = { task_id: `diff-totals-${index}`, status: 'completed', approval: { diff_stat } };
+    app.result({ view: 'brief', task });
+    await app.flush();
+    app.document.getElementById('brief-tab-diff').fire('click');
+    await app.flush();
+    const [stat] = byClass(app.root, 'diff-stat');
+    assert.equal(byClass(stat.firstChild, 'diff-stat-totals')[0]?.textContent, expected);
+    assert.equal(byClass(stat, 'raw-pre')[0].textContent, diff_stat);
+  }
+});
+
 test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping approval toolbar', () => {
   const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
   assert.match(css, /\.pipeline\s*\{[^}]*display: grid;[^}]*grid-auto-flow: column;[^}]*overflow-x: auto;/);
@@ -246,11 +271,13 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /:is\(\.step-current, \.step-idle\) \.pipeline-icon::before\s*\{[^}]*border-radius: 50%;/);
   assert.match(css, /\.step-current \.pipeline-icon::before\s*\{[^}]*background: currentColor;/);
   assert.match(css, /\.dashboard-action\.refresh-action\s*\{[^}]*width: 32px;[^}]*height: 32px;/);
+  assert.match(css, /\.dashboard-action\.brief-back-btn\s*\{[^}]*min-height: 32px;/);
   assert.match(css, /\.pr-tab\[aria-selected="true"\]\s*\{[^}]*border-bottom-color: var\(--text\);/);
   assert.match(css, /\.pr-tab \.count-badge\s*\{[^}]*border: 0;[^}]*background: var\(--tertiary\);/);
   assert.match(css, /\.row-between[^{}]*\{[^}]*flex-wrap: wrap;/);
   assert.doesNotMatch(css, /\.decision-actions\s*\{[^}]*border-top:/);
   assert.match(css, /\.rework-drawer\s*\{[^}]*border-top: 1px solid var\(--hairline\);[^}]*background: transparent;/);
+  assert.match(css, /\.diff-stat\[open\] > summary > \.diff-stat-totals\s*\{\s*display: none;/);
 });
 
 test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
@@ -376,14 +403,16 @@ test('A late Diff error stays with its file after switching to a different file'
 });
 
 test('Brief keeps the live stream above running and queued overviews and moves finished activity into its tab', async () => {
+  const timestamp = new Date(2026, 10, 27, 16, 4, 5).getTime() / 1000;
+  const midnight = new Date(2026, 10, 28, 0, 1, 2).getTime() / 1000;
   const task = {
     task_id: 'pr-activity', worktree_branch: 'task/activity',
     cli_spec: { repo_root: '/repo', allowed_paths: ['src/'], forbidden_paths: ['assets/'] },
     steering_messages: [{ seq: 1, instruction: '补充说明' }],
-    live_activity: { recent: [{ kind: 'read', source: 'coder', seq: 1, summary: '检查源码' }] },
+    live_activity: { recent: [{ kind: 'read', source: 'coder', seq: 1, summary: '检查源码', ts: timestamp }] },
     events: [
-      { event_type: 'queued', message: '已入队' },
-      { event_type: 'cli_event', message: 'CLI event #1' },
+      { event_type: 'queued', message: '已入队', timestamp },
+      { event_type: 'cli_event', message: 'CLI event #1', timestamp: midnight },
     ],
   };
   const app = mcpHarness(bundle, task);
@@ -399,6 +428,7 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     await app.flush();
     const panel = app.document.getElementById('brief-panel');
     assert.equal(byClass(panel, 'live-activity').length, Number(live));
+    assert.equal(panel.classList.contains('brief-activity-tab'), false);
     if (live) assert.equal(panel.firstChild.className, 'card live-activity');
     if (pending) assert.ok(panel.firstChild.classList.contains('is-pending'));
     if (status === 'completed') {
@@ -408,15 +438,27 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.equal(byClass(panel, 'brief-overview').length, 1);
 
     app.document.getElementById('brief-tab-activity').fire('click');
+    assert.ok(app.document.getElementById('brief-panel').classList.contains('brief-activity-tab'));
     const [activity] = byClass(app.root, 'live-activity');
     assert.match(activity.textContent, /实时活动流.*检查源码/);
     assert.equal(byClass(activity, 'live-event-rail').length, 1);
     assert.equal(byClass(app.root, 'brief-overview').length, 0);
     assert.match(app.root.textContent, /工作区契约.*repo.*\/repo.*branch.*task\/activity.*allowed.*src\/.*forbidden.*assets\//);
     assert.match(app.root.textContent, /历史返工指引.*补充说明.*任务事件流.*已入队/);
+    const [row] = byClass(app.root, 'event-item');
+    const [time, type, message] = row.children;
+    assert.equal(time.tag, 'time');
+    assert.equal(time.textContent, '16:04:05');
+    assert.equal(time.textContent, byClass(activity, 'live-event-time')[0].textContent);
+    assert.equal(time.title, '2026-11-27 16:04:05');
+    assert.equal(type.textContent, 'queued');
+    assert.equal(message.textContent, '已入队');
     assert.doesNotMatch(app.root.textContent, /CLI event #1/);
     app.button('显示原始流事件').fire('click');
     assert.match(app.root.textContent, /CLI event #1/);
+    const [rawRow] = byClass(app.root, 'event-item');
+    assert.equal(rawRow.firstChild.textContent, '00:01:02');
+    assert.equal(rawRow.firstChild.title, '2026-11-28 00:01:02');
     app.button('隐藏原始流事件').fire('click');
     assert.doesNotMatch(app.root.textContent, /CLI event #1/);
   }
@@ -730,6 +772,15 @@ test('Brief live activity formats local midnight and Unix epoch, with a dash for
     assert.equal(time.textContent, '-');
     assert.ok(!time.title);
   }
+});
+
+test('Brief activity CSS keeps separate stream heights and wraps narrow event messages below their type', () => {
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
+  assert.match(css, /^\.live-event-list\s*\{[^}]*max-height: 16rem;/m);
+  assert.match(css, /\.brief-activity-tab \.live-event-list\s*\{\s*max-height: 30rem;/);
+  assert.match(css, /\.event-item\s*\{[^}]*grid-template-columns: auto auto minmax\(0, 1fr\);/);
+  assert.match(css, /@media \(width < 480px\)\s*\{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
+  assert.match(css, /\.event-item > :last-child\s*\{\s*grid-column: 2 \/ -1;/);
 });
 
 test('Brief pipeline uses line icons and dots with labeled steps', async () => {
@@ -2126,8 +2177,9 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
       assert.deepEqual(details, [taskId, time]);
       assert.equal(taskId.textContent, task.task_id);
     } else {
-      const [status, main, meta] = card.children;
-      assert.deepEqual(card.children.map(node => node.className), ['history-status', 'history-main', 'history-meta']);
+      const [status, main] = card.children;
+      const [meta] = byClass(card, 'history-meta');
+      assert.deepEqual(card.children, [status, main, ...byClass(card, 'task-card-actions'), meta]);
       assert.equal(status.getAttribute('aria-label'), ['已完成', '失败', '已取消'][index - 3]);
       assertLineIcon(status.firstChild);
       const [summary] = byClass(card, 'task-excerpt');
@@ -2138,7 +2190,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
       assert.equal(byClass(card, 'task-id').length, 0);
       const files = byClass(meta, 'history-files');
       assert.deepEqual(files.map(node => node.textContent), task === completed ? ['5 文件'] : task === failed ? ['2 文件'] : []);
-      assert.deepEqual(meta.children, [...files, time, ...byClass(meta, 'task-card-actions')]);
+      assert.deepEqual(meta.children, [...files, time]);
     }
     assert.equal(time.textContent, task === waiting ? `${year - 1}-12-31 23:59` : '01-02 00:04');
     assert.equal(time.title, task === waiting ? `${year - 1}-12-31 23:59:58` : `${year}-01-02 00:04:05`);
@@ -2245,13 +2297,32 @@ test('Dashboard omits redundant IDs, shows a dash for unavailable creation dates
   assert.equal(byClass(progress, 'progress-wrap')[0].getAttribute('aria-valuenow'), '35');
 });
 
-test('Dashboard CSS keeps history in three columns and uses a neutral hover surface', () => {
+test('Dashboard CSS keeps history times aligned and moves recovery actions below on narrow screens', () => {
   const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
   assert.match(css, /\.history-row\s*\{[^}]*grid-template-columns:\s*18px minmax\(0, 1fr\) auto;/);
-  assert.match(css, /\.history-main\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*baseline;/);
+  assert.match(css, /\.history-main\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;/);
   assert.match(css, /\.history-main \.card-title, \.history-main \.task-excerpt\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
+  assert.match(css, /\.history-meta \.task-meta-time\s*\{[^}]*min-width:\s*11ch;[^}]*text-align:\s*end;/);
   assert.match(css, /@media \(width < 640px\)\s*\{\s*\.history-main \.task-excerpt\s*\{\s*display:\s*none;/);
+  assert.match(css, /\.history-row > \.task-card-actions\s*\{[^}]*grid-column:\s*2 \/ -1;[^}]*grid-row:\s*2;[^}]*justify-content:\s*flex-start;/);
   assert.match(css, /\.history-row:is\(:hover, :focus-within\)\s*\{\s*background:\s*var\(--surface-hover\);/);
+});
+
+test('Dashboard translates known history reasons and keeps other error messages', async () => {
+  const cases = [
+    ['cancelled', 'approval_rejected', '已拒绝合入'],
+    ['failed', 'approval_expired', '审批已过期'],
+    ['cancelled', 'cancelled_by_user', '已手动取消'],
+    ['failed', 'approval_rejected: backend unavailable', 'approval_rejected: backend unavailable'],
+  ];
+  const tasks = cases.map(([status, error], index) => ({ task_id: `history-reason-${index}`, status, error }));
+  const app = mcpHarness(bundle, tasks[0]);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  const rows = byClass(app.root, 'history-row');
+  assert.deepEqual(rows.map(row => byClass(row, 'task-excerpt')[0].textContent), cases.map(([, , text]) => text));
 });
 
 test('Dashboard Retry and Resume handle clicks and keyboard activation without opening a brief', async () => {

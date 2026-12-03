@@ -35,6 +35,11 @@ export interface DashboardCallbacks {
 
 const TASK_SELECTION_FIELDS = ["card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt", "history-main"];
 const TASK_CARD_CONTROLS = "button, a, input, textarea, select, label, [role='button']";
+const HISTORY_EXCERPT_LABELS = new Map([
+  ["approval_rejected", "已拒绝合入"],
+  ["approval_expired", "审批已过期"],
+  ["cancelled_by_user", "已手动取消"],
+]);
 const STATUS_FILTERS = [
   ["all", "全部"],
   ["waiting_for_approval", "待定夺"],
@@ -66,11 +71,12 @@ function getTaskPreview(task: DashboardTask) {
 }
 
 function cleanHistoryExcerpt(text: string): string {
-  return text
+  const excerpt = text
     .replace(/^[ \t]*(?:#{1,6}|[-+*>]|\d+[.)])[ \t]+/gm, "")
     .replace(/\*\*|__|`/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  return HISTORY_EXCERPT_LABELS.get(excerpt) ?? excerpt;
 }
 
 function captureTaskSelection(root: HTMLElement) {
@@ -169,11 +175,11 @@ function renderTaskCard(
   if (history) {
     const summary = excerpt ? cleanHistoryExcerpt(excerpt) : "";
     if (summary) main.appendChild(el("p", "task-excerpt", summary));
+    appendRecoveryActions(card, task, cb, state);
     const meta = card.appendChild(el("div", "history-meta"));
     const fileCount = task.approval?.changed_files?.length ?? task.rounds?.at(-1)?.changed_files?.length ?? 0;
     if (fileCount > 0) meta.appendChild(el("span", "pill muted history-files", `${fileCount} 文件`));
     meta.appendChild(time);
-    appendRecoveryActions(meta, task, cb, state);
     return card;
   }
 
@@ -207,9 +213,9 @@ function renderTaskCard(
   return card;
 }
 
-function appendRecoveryActions(meta: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
+function appendRecoveryActions(card: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
   if ((task.status === "failed" || task.status === "cancelled") && task.kind === "cli_exec") {
-    const actions = meta.appendChild(el("div", "task-card-actions"));
+    const actions = card.appendChild(el("div", "task-card-actions"));
     const retryBtn = el("button", "btn btn-xs dashboard-action", "Retry");
     retryBtn.type = "button";
     retryBtn.dataset.dashboardFocus = `retry-${task.task_id}`;

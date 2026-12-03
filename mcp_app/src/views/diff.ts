@@ -4,6 +4,16 @@ import { el, type FileClickHandler } from "../markdown";
 import type { HarnessRpc } from "../rpc";
 import type { DiffLine, DiffPayload, ParsedDiffFile } from "../types";
 
+export function renderDiffStatSummary(stat: string): HTMLSpanElement | null {
+  const lastLine = stat.slice(stat.lastIndexOf("\n") + 1).trim();
+  const totals = lastLine.match(/^\d+ files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?$/);
+  if (!totals) return null;
+
+  const [, additions, deletions] = totals;
+  if (!additions && !deletions) return null;
+  return el("span", "pill muted mono diff-stat-totals", `+${additions ?? "0"} / -${deletions ?? "0"}`);
+}
+
 function statusBadgeLetter(status: string): string {
   switch (status) {
     case "added":
