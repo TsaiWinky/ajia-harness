@@ -1,22 +1,24 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
+const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const entry = resolve(here, "src/main.ts");
 const cssPath = resolve(here, "src/styles.css");
 const outHtml = resolve(here, "../web/mcp_app.html");
 
-function resolveNodeModulesDirs() {
+async function resolveNodeModulesDirs() {
   const dirs = [];
   const localNm = resolve(here, "node_modules");
   if (existsSync(localNm)) dirs.push(localNm);
   try {
-    const commonDir = execFileSync("git", ["-C", here, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    const { stdout } = await run("git", ["-C", here, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    });
+    const commonDir = stdout.trim();
     if (commonDir) {
       const mainNm = resolve(dirname(commonDir), "mcp_app/node_modules");
       if (existsSync(mainNm) && !dirs.includes(mainNm)) dirs.push(mainNm);
@@ -37,14 +39,14 @@ function findEsbuild(nmDirs) {
   return "esbuild";
 }
 
-const nmDirs = resolveNodeModulesDirs();
+const nmDirs = await resolveNodeModulesDirs();
 const esbuildBin = findEsbuild(nmDirs);
 const env = { ...process.env };
 if (nmDirs.length) {
   env.NODE_PATH = [env.NODE_PATH, ...nmDirs].filter(Boolean).join(":");
 }
 
-const jsBundle = execFileSync(
+const { stdout } = await run(
   esbuildBin,
   [
     entry,
@@ -52,10 +54,12 @@ const jsBundle = execFileSync(
     "--format=iife",
     "--platform=browser",
     "--target=es2022",
+    "--loader:.svg=dataurl",
     "--minify",
   ],
   { cwd: here, env, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
-).replace(/<\/script>/gi, "<\\/script>");
+);
+const jsBundle = stdout.replace(/<\/script>/gi, "<\\/script>");
 
 const cssText = readFileSync(cssPath, "utf8").replace(/<\/style>/gi, "<\\/style>");
 

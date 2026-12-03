@@ -1,3 +1,5 @@
+export type SvgDataUrl = `data:image/svg+xml${string}`;
+
 export interface CliSpec {
   prompt?: string;
   repo_root?: string;
