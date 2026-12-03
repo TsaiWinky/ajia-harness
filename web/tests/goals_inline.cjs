@@ -10,8 +10,11 @@ function mcpHarness(bundle, task, {
   hostContext = {}, hostCapabilities = {}, dashboardTasks = [task],
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
   getBrief = () => ({ view: 'brief', task }),
+  getDiff = () => ({}),
+  rollbackRound = () => ({ ok: true, task }),
   resolveApproval = () => ({ ok: true }),
   recoverTask = () => ({ ok: true }),
+  openSource = () => ({}),
 } = {}) {
   const app = harness();
   const { window, document, context, timers, intervals } = app;
@@ -69,6 +72,8 @@ function mcpHarness(bundle, task, {
   const messages = [];
   const toolHandlers = {
     app_list_tasks: () => getDashboard(),
+    app_get_task_diff: getDiff,
+    app_rollback_round: rollbackRound,
     app_resolve_approval: resolveApproval,
     app_retry_task: args => recoverTask('app_retry_task', args),
     app_resume_task: args => recoverTask('app_resume_task', args),
@@ -93,6 +98,8 @@ function mcpHarness(bundle, task, {
       } else if (method === 'ui/message') {
         messages.push(params.content[0]?.text);
         receive({ id, result: {} });
+      } else if (method === 'com.google.antigravity/toggle-aux-pane') {
+        receive({ id, result: openSource(params) });
       }
     },
   };
@@ -165,6 +172,352 @@ function toggleCheck(row, open) {
   row.fire('toggle');
 }
 
+test('Brief PR tabs precede the content, expose selection, and support keyboard navigation', async () => {
+  const label = 'feat(mcp-app): keep the full task title';
+  const task = {
+    task_id: 'pr-tabs', label, status: 'completed',
+    approval: { status: 'approved', changed_files: ['src/a.ts'], diff_stat: 'src/a.ts | 2 +-\n1 file changed' },
+    final_message: '执行说明', events_total: 12, events: [{ event_type: 'completed', message: '任务结束' }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const tabs = () => byClass(app.root, 'pr-tab');
+  const panel = () => app.document.getElementById('brief-panel');
+  const tab = key => app.document.getElementById('brief-tab-' + key);
+  const assertSelected = key => {
+    assert.deepEqual(tabs().map(node => [node.getAttribute('aria-selected'), node.tabIndex]),
+      tabs().map(node => node === tab(key) ? ['true', 0] : ['false', -1]));
+    assert.equal(panel().getAttribute('role'), 'tabpanel');
+    assert.equal(panel().getAttribute('aria-labelledby'), tab(key).id);
+  };
+  const [tablist] = byClass(app.root, 'pr-tabs');
+  assert.equal(app.root.children[1], tablist);
+  assert.ok(app.root.children[0].classList.contains('brief-header'));
+  assert.equal(tablist.getAttribute('role'), 'tablist');
+  assert.deepEqual(tabs().map(node => node.textContent.trim()), ['概览', '代码变更 1', '活动轨迹 12']);
+  for (const node of tabs()) {
+    assert.equal(node.getAttribute('role'), 'tab');
+    assert.equal(node.getAttribute('aria-controls'), 'brief-panel');
+    assertLineIcon(node.firstChild);
+  }
+  const [title] = byClass(app.root, 'title');
+  assert.equal(title.tag, 'h1');
+  assert.equal(title.textContent, label);
+  assert.equal(byClass(app.root, 'ctype')[0].textContent, 'feat');
+  assertSelected('overview');
+  assert.match(panel().textContent, /执行说明.*任务目标/);
+  assert.deepEqual(app.outgoing, []);
+
+  tab('diff').fire('click');
+  await app.flush();
+  assertSelected('diff');
+  assert.equal(byClass(panel(), 'brief-overview').length, 0);
+  const [stat] = byClass(panel(), 'diff-stat');
+  assert.equal(stat.open, false);
+  assert.equal(stat.firstChild.textContent.trim(), '变更统计');
+  assertLineIcon(stat.firstChild.firstChild);
+  toggleCheck(stat, true);
+  assert.match(stat.textContent, /1 file changed/);
+
+  const keypress = tab('diff').fire('keydown', { key: 'ArrowRight' });
+  assert.equal(keypress.defaultPrevented, true);
+  assertSelected('activity');
+  assert.equal(app.document.activeElement, tab('activity'));
+  assert.match(panel().textContent, /任务事件流.*任务结束/);
+  assert.equal(byClass(panel(), 'diff-stat').length, 0);
+  tab('activity').fire('keydown', { key: 'ArrowLeft' });
+  assert.equal(byClass(panel(), 'diff-stat')[0].open, true);
+  tab('diff').fire('keydown', { key: 'Home' });
+  assertSelected('overview');
+  assert.deepEqual(app.outgoing, ['app_get_task_diff']);
+});
+
+test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
+  const files = ['src/main.ts', 'src/with spaces.ts'];
+  const task = {
+    task_id: 'pr-files', status: 'completed', approval: { status: 'approved', changed_files: files },
+    cli_spec: { repo_root: '/workspace/project' },
+  };
+  const requested = [];
+  const opened = [];
+  const app = mcpHarness(bundle, task, {
+    hostCapabilities: { updateModelContext: {} },
+    openSource(params) { opened.push(params); return {}; },
+    getDiff(args) {
+      requested.push(args.file_path);
+      return {
+        changed_files: files,
+        parsed_diff: { files: [{
+          path: args.file_path, status: 'modified', additions: 1, deletions: 1, hunks: [{
+            header: '@@ -1 +1 @@',
+            lines: [
+              { type: 'del', old_line: 1, content: 'old' },
+              { type: 'add', new_line: 1, content: 'new' },
+            ],
+          }],
+        }] },
+      };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const rows = () => byClass(app.root, 'brief-file-row');
+  assert.equal(rows().length, 2);
+  const [, second] = rows();
+  const [fileLink, openButton] = second.children;
+  assert.equal(fileLink.textContent.trim(), files[1]);
+  assertLineIcon(fileLink.firstChild);
+  const sourceIcon = assertLineIcon(openButton.firstChild);
+  assert.match(openButton.getAttribute('aria-label'), /打开源码/);
+  fireBubblingEvent(openButton.firstChild.firstChild, 'click');
+  await app.flush();
+  const tab = key => app.document.getElementById('brief-tab-' + key);
+  assert.equal(tab('overview').getAttribute('aria-selected'), 'true');
+  assert.deepEqual(opened.map(({ uri }) => uri), ['file:///workspace/project/src/with%20spaces.ts']);
+  assert.deepEqual(requested, []);
+  assert.match(byClass(app.root, 'toast-banner')[0].textContent, /已在侧边栏打开/);
+
+  rows()[1].fire('click');
+  await app.flush();
+  assert.equal(tab('diff').getAttribute('aria-selected'), 'true');
+  assert.equal(byClass(app.root, 'select-input')[0].value, files[1]);
+  assert.deepEqual(requested, [files[1]]);
+  assert.equal(byClass(app.root, 'diff-stat').length, 0);
+  assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[1]);
+  assert.equal(byClass(app.root, 'diff-line').length, 2);
+  assert.equal(assertLineIcon(app.button('打开源码').firstChild), sourceIcon);
+  app.button('打开源码').fire('click');
+  await app.flush();
+  assert.equal(opened.at(-1).uri, 'file:///workspace/project/src/with%20spaces.ts');
+  assert.equal(tab('diff').getAttribute('aria-selected'), 'true');
+  app.button('附带到对话').fire('click');
+  await app.flush();
+  assert.match(app.attachments[0], /Diff Context.*file=src\/with spaces\.ts/);
+  app.button('单栏视图').fire('click');
+  assert.equal(byClass(app.root, 'split-add').length, 2);
+  assert.deepEqual(requested, [files[1]]);
+  const [refresh] = byClass(app.root, 'diff-refresh');
+  assertLineIcon(refresh.firstChild);
+  refresh.fire('click');
+  await app.flush();
+  assert.deepEqual(requested, [files[1], files[1]]);
+
+  tab('overview').fire('click');
+  rows()[0].firstChild.fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'select-input')[0].value, files[0]);
+  assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[0]);
+  assert.deepEqual(requested, [files[1], files[1], files[0]]);
+});
+
+test('A late Diff error stays with its file after switching to a different file', async () => {
+  const files = ['first.ts', 'second.ts'];
+  const task = { task_id: 'pr-diff-race', status: 'completed', approval: { status: 'approved', changed_files: files } };
+  let finishFirst;
+  const firstLoad = new Promise(resolve => { finishFirst = resolve; });
+  const requested = [];
+  const app = mcpHarness(bundle, task, {
+    getDiff({ file_path }) {
+      requested.push(file_path);
+      if (requested.length === 1) return firstLoad;
+      return { parsed_diff: { files: [{ path: file_path, status: 'modified', hunks: [] }] } };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /正在加载代码变更/);
+  app.button(files[1]).fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[1]);
+
+  finishFirst({ error: '读取失败' });
+  await app.flush();
+  assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[1]);
+  assert.doesNotMatch(app.root.textContent, /读取失败/);
+  app.button(files[0]).fire('click');
+  assert.match(app.root.textContent, /加载 Diff 失败：读取失败/);
+  app.button('重试').fire('click');
+  await app.flush();
+  assert.deepEqual(requested, [files[0], files[1], files[0]]);
+  assert.equal(byClass(app.root, 'diff-file-path')[0].textContent, files[0]);
+});
+
+test('Brief keeps the live stream above running and queued overviews and moves finished activity into its tab', async () => {
+  const task = {
+    task_id: 'pr-activity', worktree_branch: 'task/activity',
+    cli_spec: { repo_root: '/repo', allowed_paths: ['src/'], forbidden_paths: ['assets/'] },
+    steering_messages: [{ seq: 1, instruction: '补充说明' }],
+    live_activity: { recent: [{ kind: 'read', source: 'coder', seq: 1, summary: '检查源码' }] },
+    events: [
+      { event_type: 'queued', message: '已入队' },
+      { event_type: 'cli_event', message: 'CLI event #1' },
+    ],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  for (const status of ['running', 'queued', 'completed', 'waiting_for_approval']) {
+    const live = status === 'running' || status === 'queued';
+    const pending = status === 'waiting_for_approval';
+    const approval = live ? undefined : {
+      approval_id: 'approval-pr', is_pending: pending, status: pending ? 'pending' : 'approved',
+      resolution_source: 'mcp_app_ui', escalation_reason: '需人工核对',
+    };
+    app.result({ view: 'brief', task: { ...task, status, approval } });
+    await app.flush();
+    const panel = app.document.getElementById('brief-panel');
+    assert.equal(byClass(panel, 'live-activity').length, Number(live));
+    if (live) assert.equal(panel.firstChild.className, 'card live-activity');
+    if (pending) assert.ok(panel.firstChild.classList.contains('is-pending'));
+    if (status === 'completed') {
+      assert.ok(panel.firstChild.classList.contains('approval-resolved-strip'));
+      assert.match(panel.firstChild.textContent, /已批准.*来源: mcp_app_ui.*需人工核对/);
+    }
+    assert.equal(byClass(panel, 'brief-overview').length, 1);
+
+    app.document.getElementById('brief-tab-activity').fire('click');
+    const [activity] = byClass(app.root, 'live-activity');
+    assert.match(activity.textContent, /实时活动流.*检查源码/);
+    assert.equal(byClass(activity, 'live-event-rail').length, 1);
+    assert.equal(byClass(app.root, 'brief-overview').length, 0);
+    assert.match(app.root.textContent, /工作区契约.*repo.*\/repo.*branch.*task\/activity.*allowed.*src\/.*forbidden.*assets\//);
+    assert.match(app.root.textContent, /历史返工指引.*补充说明.*任务事件流.*已入队/);
+    assert.doesNotMatch(app.root.textContent, /CLI event #1/);
+    app.button('显示原始流事件').fire('click');
+    assert.match(app.root.textContent, /CLI event #1/);
+    app.button('隐藏原始流事件').fire('click');
+    assert.doesNotMatch(app.root.textContent, /CLI event #1/);
+  }
+});
+
+test('Inline Brief shows the decision without PR tabs and expands directly to Diff', async () => {
+  const approval = {
+    approval_id: 'inline-pr', status: 'pending', is_pending: true, changed_files: ['src/main.ts'],
+  };
+  const task = { task_id: 'inline-pr', status: 'waiting_for_approval', approval };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'inline', task });
+  await app.flush();
+  assert.ok(app.button('控制塔'));
+  assert.equal(byClass(app.root, 'pr-tabs').length, 0);
+  assert.equal(byClass(app.root, 'spotlight').length, 1);
+  const actions = ['批准并合并', '打回返工', '否定并丢弃'];
+  assert.equal(new Set(actions.map(label => assertLineIcon(app.button(label).firstChild))).size, 3);
+  assert.deepEqual(app.outgoing, []);
+  app.button('展开代码 Diff（1 文件）').fire('click');
+  await app.flush();
+  assert.equal(app.document.getElementById('brief-tab-diff').getAttribute('aria-selected'), 'true');
+  assert.ok(app.button('返回控制塔'));
+  assert.deepEqual(app.outgoing, ['app_get_task_diff']);
+});
+
+test('Brief toast shows status or alert and dismisses without replacing the active panel', async () => {
+  const task = {
+    task_id: 'pr-toast', status: 'failed', kind: 'cli_exec', error: '执行失败', worktree_path: '/worktree',
+  };
+  const app = mcpHarness(bundle, task, {
+    recoverTask: name => name === 'app_resume_task' ? { error: '恢复失败' } : { ok: true },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const icons = [];
+  for (const [label, role, text] of [
+    ['重新执行', 'status', /已重新排队执行/],
+    ['继续执行', 'alert', /恢复失败/],
+  ]) {
+    const button = app.button(label);
+    icons.push(assertLineIcon(button.firstChild));
+    button.fire('click');
+    await app.flush();
+    const panel = app.document.getElementById('brief-panel');
+    const [toast] = byClass(app.root, 'toast-banner');
+    assert.equal(toast.parent, app.root);
+    const [message] = byClass(toast, 'toast-message');
+    assert.equal(message.getAttribute('role'), role);
+    assert.match(message.textContent, text);
+    const [dismiss] = byClass(toast, 'toast-dismiss');
+    assert.equal(dismiss.getAttribute('aria-label'), '关闭提示');
+    assertLineIcon(dismiss.firstChild);
+    dismiss.focus();
+    dismiss.fire('click');
+    assert.equal(byClass(app.root, 'toast-banner').length, 0);
+    assert.equal(app.document.getElementById('brief-panel'), panel);
+    assert.equal(app.document.activeElement, app.button('刷新'));
+  }
+  assert.notEqual(icons[0], icons[1]);
+});
+
+test('Brief checkpoint restore still requires confirmation and returns to the latest round', async () => {
+  const task = {
+    task_id: 'pr-rollback', status: 'waiting_for_approval', rework_count: 1, last_event_seq: 42,
+    worktree_path: '/worktree', worktree_exists: true,
+    approval: { approval_id: 'current', status: 'pending', is_pending: true, checkpoint_round: 2 },
+    rounds: [
+      { round: 1, checkpoint_ref: 'checkpoint-1', coder_summary: '第一轮结果' },
+      { round: 2, checkpoint_ref: 'checkpoint-2', coder_summary: '第二轮结果' },
+    ],
+  };
+  const restored = {
+    ...task, last_event_seq: 43, approval: { ...task.approval, approval_id: 'restored', checkpoint_round: 1 },
+  };
+  const submitted = [];
+  const app = mcpHarness(bundle, task, {
+    rollbackRound(args) { submitted.push(args); return { ok: true, task: restored }; },
+    getBrief: () => ({ view: 'brief', task: restored }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.match(byClass(app.root, 'brief-conclusion')[0].textContent, /第二轮结果/);
+  app.button('R1').fire('click');
+  assert.match(byClass(app.root, 'brief-conclusion')[0].textContent, /第一轮结果/);
+  app.button('恢复 R1 快照直接待批').fire('click');
+  assert.deepEqual(submitted, []);
+  app.button('确认恢复 R1 并待批').fire('click');
+  await app.flush();
+  assert.equal(submitted.length, 1);
+  const { request_id, ...args } = submitted[0];
+  assert.ok(request_id);
+  assert.deepEqual({ ...args }, {
+    task_id: task.task_id, target_round: 1, mode: 'prepare_approval', steer_note: null, expected_event_seq: 42,
+  });
+  assert.equal(app.button('最新').getAttribute('aria-pressed'), 'true');
+  assert.match(byClass(app.root, 'toast-banner')[0].textContent, /已恢复 R1 快照并生成新审批单/);
+  assert.ok(app.button('批准并合并'));
+});
+
+test('Brief merge failure can send its evidence straight to rework', async () => {
+  const approval = { approval_id: 'merge-failure', status: 'pending', is_pending: true };
+  const task = {
+    task_id: 'pr-merge-failure', status: 'waiting_for_approval', approval, merge_error: '合并冲突\nsrc/main.ts',
+  };
+  const submitted = [];
+  const app = mcpHarness(bundle, task, {
+    resolveApproval(args) { submitted.push({ ...args }); return { ok: true }; },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  const [failure] = byClass(app.root, 'merge-failure');
+  assert.equal(failure.getAttribute('role'), 'alert');
+  app.button('带失败原因打回返工').fire('click');
+  await app.flush();
+  assert.deepEqual(submitted, [{
+    task_id: task.task_id, approval_id: approval.approval_id, decision: 'rework',
+    steer_note: '请修复合入失败的原因。\n合并冲突\nsrc/main.ts',
+  }]);
+});
+
 test('Brief header shows coder and reviewer pills in order and keeps usage in the round summary', async () => {
   const usage = {
     coder: { input_tokens: 100, output_tokens: 20 },
@@ -189,12 +542,15 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
   app.result({ view: 'brief', task });
   await app.flush();
   assert.equal(byClass(header(), 'header-mark').length, 0);
-  assert.ok(app.button('← 控制塔').classList.contains('brief-back-btn'));
+  assert.ok(app.button('返回控制塔').classList.contains('brief-back-btn'));
   assert.deepEqual(pills(), [
     '已完成', 'header-pills', 'coder · example-coder · high', 'reviewer · example-reviewer · xhigh', '返工 #2',
   ]);
   assert.equal(byClass(header(), 'usage-ledger').length, 0);
-  const summary = byClass(app.root, 'card').find(card => card.textContent.includes('Round 3 执行摘要'));
+  assertLineIcon(app.button('返回控制塔').firstChild);
+  assertLineIcon(app.button('刷新').firstChild);
+  const [summary] = byClass(app.root, 'brief-overview');
+  assert.equal(byClass(summary, 'card-title')[0].textContent, '执行概览');
   const [roundLedger] = byClass(summary, 'usage-ledger');
   assert.deepEqual(byClass(roundLedger, 'usage-entry').map(entry => entry.textContent), [
     'Coder 100 in · 20 out', 'Reviewer 50 in · 10 out',
@@ -878,7 +1234,7 @@ test('Brief pipeline falls back to old round events and leaves missing times bla
   assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', first.finished_at));
 });
 
-test('Brief groups all check evidence below the standalone Coder summary', async () => {
+test('Brief groups all check evidence below the execution conclusion', async () => {
   const approval = { approval_id: 'decision-card', status: 'pending', is_pending: true };
   const review = {
     verdict: 'escalate', decision: 'escalated', risk_level: 'medium',
@@ -917,27 +1273,31 @@ test('Brief groups all check evidence below the standalone Coder summary', async
   await app.flush();
 
   const [card] = byClass(app.root, 'checks-card');
-  const [coder] = byClass(app.root, 'coder-summary-panel');
+  const [coder] = byClass(app.root, 'brief-conclusion');
   assert.equal(card.parent, coder.parent);
   assert.equal(card.parent.children.at(-2), coder);
-  assert.match(coder.textContent, /Coder 总结.*Coder 原始交付说明/);
-  assert.match(byClass(card, 'checks-head')[0].textContent, /验证与审查清单（4 项）.*点击展开命令输出或附带到主对话/);
+  assert.match(coder.textContent, /执行结论.*Coder 原始交付说明/);
+  assert.equal(byClass(card, 'checks-head')[0].textContent, '自动化检查');
   const rows = () => byClass(app.root, 'check-row');
   const [precheck, preflight, host, reviewer] = rows();
-  assert.deepEqual(rows().map(row => [row.tag, row.open, byClass(row, 'check-icon')[0].textContent]), [
-    ['details', false, '✓'], ['details', false, '✓'], ['details', true, '✕'], ['details', true, '⚠'],
+  assert.deepEqual(rows().map(row => [row.tag, row.open, byClass(row, 'check-title')[0].textContent]), [
+    ['details', false, '增量静态预检'], ['details', false, '提交预检'],
+    ['details', true, '宿主机验证'], ['details', true, 'AI 审查'],
   ]);
+  const checkIcons = rows().map(row => assertLineIcon(byClass(row, 'check-icon')[0].firstChild));
+  assert.equal(checkIcons[0], checkIcons[1]);
+  assert.equal(new Set(checkIcons).size, 3);
   assert.match(precheck.firstChild.textContent, /增量静态预检.*2 通过 · 0 失败.*3\.8s/);
   assert.match(precheck.children[1].textContent, /\$ lint src\/main\.ts.*命中文件：src\/main\.ts.*lint output/);
   assert.match(preflight.children[1].textContent, /fix: check brief.*commit-msg.*通过.*hook output/);
-  assert.match(host.firstChild.textContent, /宿主机验证 \(Host Verification\).*1\/2 未通过.*0\.7s/);
+  assert.match(host.firstChild.textContent, /宿主机验证.*1\/2 未通过.*0\.7s/);
   assert.match(host.children[1].textContent, /\$ node fail\.cjs.*失败.*退出码 1 · 0\.5s.*failed command output/);
   assert.match(reviewer.firstChild.textContent, /中风险 · 建议升级人工.*4\.2s/);
   assert.match(reviewer.children[1].textContent, /\$ review-model · effort=high · 120 in · 40 out tokens.*请复核变更.*修复检查失败/);
   const callouts = byClass(app.root, 'escalation-callout');
   assert.equal(callouts.length, 2);
   for (const callout of callouts) {
-    assert.match(callout.textContent, /⚠.*升级人工原因：.*需要人工判断验证结果/);
+    assert.match(callout.textContent, /升级人工原因：.*需要人工判断验证结果/);
   }
 
   const hostAttachments = descendants(host).filter(node => node.tag === 'button');
@@ -996,7 +1356,7 @@ test('Brief review badge distinguishes the reviewer verdict from the policy deci
     app.result({ view: 'brief', task: { ...task, ai_review } });
     await app.flush();
     const [row] = byClass(app.root, 'check-row');
-    assert.match(row.firstChild.textContent, /AI Reviewer 审查结论/);
+    assert.match(row.firstChild.textContent, /AI 审查/);
     assert.equal(byClass(row, 'check-badge')[0].textContent, expectedBadge);
   }
 });
@@ -1040,7 +1400,8 @@ test('Brief check disclosure choices persist through polling and reset for anoth
   toggleCheck(rows()[0], false);
   app.button('最新').fire('click');
   assert.deepEqual(open(), [false, false]);
-  assert.match(byClass(app.root, 'checks-head')[0].textContent, /验证与审查清单（2 项）/);
+  assert.equal(byClass(app.root, 'checks-head')[0].textContent, '自动化检查');
+  assert.equal(rows().length, 2);
 
   toggleCheck(rows()[0], true);
   app.result({ view: 'brief', task: { ...task, task_id: 'another-task' } });
@@ -1094,7 +1455,7 @@ async function testMcpApp() {
   await app.flush();
   assert.equal(app.root.children.length, 1);
   assert.match(app.root.textContent, /工作区任务.*Coder 编码中.*耗时 00:\d\d.*检查任务状态/);
-  assert.doesNotMatch(app.root.textContent, /实时活动流|详细活动记录|执行摘要|控制塔/);
+  assert.doesNotMatch(app.root.textContent, /实时活动流|详细活动记录|执行概览|控制塔/);
   assert.equal(app.intervals.size, 0);
   assert.deepEqual(app.outgoing, []);
 
@@ -1146,7 +1507,7 @@ async function testMcpApp() {
 
   app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'completed' } });
   await app.flush();
-  assert.match(app.root.textContent, /已完成.*执行摘要/);
+  assert.match(app.root.textContent, /已完成.*执行概览/);
   assert.equal(app.intervals.size, 0);
 
   app.result({ view: 'inline', timed_out: false, task: { ...task, status: 'waiting_for_approval', approval } });
@@ -1435,7 +1796,7 @@ test('Active briefs refresh on visibility restore', async () => {
   }
 });
 
-function fireTaskCardEvent(target, name, props) {
+function fireBubblingEvent(target, name, props) {
   // The shared DOM stub dispatches to one element at a time.
   let event = { target, ...props };
   for (let node = target; node && !event.propagationStopped; node = node.parent) {
@@ -1456,17 +1817,22 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   const app = mcpHarness(bundle, task);
   await app.flush();
 
-  for (const [record, heading, role] of [[task, '待定夺焦点', 'alert'], [completed, '审批记录', undefined]]) {
-    app.result({ view: 'brief', task: record });
-    await app.flush();
-    const [spotlight] = byClass(app.root, 'spotlight');
-    assert.equal(byClass(spotlight, 'card-title')[0].textContent, heading);
-    const [callout] = byClass(spotlight, 'escalation-callout');
-    assert.equal(callout.textContent, `⚠ 升级人工原因： ${reason}`);
-    assert.equal(callout.getAttribute('role'), role);
-    assert.ok(callout.classList.contains('warn'));
-    assert.equal(callout.classList.contains('is-manual'), false);
-  }
+  app.result({ view: 'brief', task });
+  await app.flush();
+  const [spotlight] = byClass(app.root, 'spotlight');
+  assert.equal(byClass(spotlight, 'card-title')[0].textContent, '待定夺焦点');
+  const [callout] = byClass(spotlight, 'escalation-callout');
+  assert.equal(callout.textContent.trim(), `升级人工原因： ${reason}`);
+  assert.equal(callout.getAttribute('role'), 'alert');
+  assert.ok(callout.classList.contains('warn'));
+  assertLineIcon(byClass(callout, 'escalation-icon')[0].firstChild);
+
+  app.result({ view: 'brief', task: completed });
+  await app.flush();
+  const [strip] = byClass(app.root, 'approval-resolved-strip');
+  assert.equal(byClass(app.root, 'spotlight').length, 0);
+  assert.equal(byClass(strip, 'approval-evidence')[0].textContent, `升级人工原因：${reason}`);
+  assertLineIcon(strip.firstChild);
 
   app.result({ view: 'dashboard', tasks: [task, completed] });
   await app.flush();
@@ -1506,7 +1872,8 @@ test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard 
     const [callout] = byClass(spotlight, 'escalation-callout');
     assert.ok(callout.classList.contains('is-manual'));
     assert.equal(callout.classList.contains('info'), false);
-    assert.equal(callout.textContent, `ℹ 待定夺原因： ${text}`);
+    assert.equal(callout.textContent.trim(), `待定夺原因： ${text}`);
+    assertLineIcon(byClass(callout, 'escalation-icon')[0].firstChild);
     assert.equal(callout.getAttribute('role'), undefined);
 
     app.result({ view: 'dashboard', tasks: [record] });
@@ -1550,7 +1917,7 @@ test('Brief preserves explicit escalation alongside existing gate and merge warn
     await app.flush();
     const [explicitSpotlight] = byClass(app.root, 'spotlight');
     assert.equal(byClass(explicitSpotlight, warning).length, 1);
-    assert.equal(byClass(explicitSpotlight, 'escalation-callout')[0].textContent, '⚠ 升级人工原因： 本轮需人工判断');
+    assert.equal(byClass(explicitSpotlight, 'escalation-callout')[0].textContent.trim(), '升级人工原因： 本轮需人工判断');
   }
 });
 
@@ -1645,10 +2012,10 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
 
   const modifiers = [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }];
   for (const props of [...modifiers, { button: 1 }, { button: 2 }]) {
-    fireTaskCardEvent(cards[0], 'click', { button: 0, ...props });
+    fireBubblingEvent(cards[0], 'click', { button: 0, ...props });
   }
   for (const props of [...modifiers, { repeat: true }]) {
-    assert.equal(fireTaskCardEvent(cards[0], 'keydown', { key: 'Enter', ...props }).defaultPrevented, undefined);
+    assert.equal(fireBubblingEvent(cards[0], 'keydown', { key: 'Enter', ...props }).defaultPrevented, undefined);
   }
   assert.equal(cards[0].fire('keydown', { key: 'Tab' }).defaultPrevented, undefined);
   await app.flush();
@@ -1666,16 +2033,16 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     if (part) {
       const [target] = byClass(card, part);
       assert.ok(target, part);
-      fireTaskCardEvent(target, 'click', { button: 0 });
+      fireBubblingEvent(target, 'click', { button: 0 });
     } else {
       card.focus();
-      const event = fireTaskCardEvent(app.document.activeElement, 'keydown', { key });
+      const event = fireBubblingEvent(app.document.activeElement, 'keydown', { key });
       assert.equal(event.defaultPrevented, true);
     }
     await app.flush();
     assert.deepEqual(briefRequests.slice(before), [{ task_id: waiting.task_id, approval_id: 'approval' }]);
     assert.ok(app.button('批准并合并'));
-    app.button('← 控制塔').fire('click');
+    app.button('返回控制塔').fire('click');
     await app.flush();
   }
 
@@ -1696,15 +2063,15 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     const before = briefRequests.length;
     const card = findCards().find(node => node.dataset.taskId === id);
     if (trigger === 'click') {
-      fireTaskCardEvent(byClass(card, 'task-excerpt')[0], 'click', { button: 0 });
+      fireBubblingEvent(byClass(card, 'task-excerpt')[0], 'click', { button: 0 });
     } else {
       card.focus();
-      const event = fireTaskCardEvent(app.document.activeElement, 'keydown', { key: trigger });
+      const event = fireBubblingEvent(app.document.activeElement, 'keydown', { key: trigger });
       assert.equal(event.defaultPrevented, true);
     }
     await app.flush();
     assert.deepEqual(briefRequests.slice(before), [{ task_id: id }]);
-    app.button('← 控制塔').fire('click');
+    app.button('返回控制塔').fire('click');
     await app.flush();
   }
 });
@@ -1763,17 +2130,17 @@ test('Dashboard Retry and Resume handle clicks and keyboard activation without o
         // Check the card's own guard even if an inner click reaches it.
         card.fire('click', { target: button, button: 0 });
         if (trigger !== 'click') {
-          const event = fireTaskCardEvent(button, 'keydown', { key: trigger });
+          const event = fireBubblingEvent(button, 'keydown', { key: trigger });
           assert.equal(event.defaultPrevented, undefined);
         }
         assert.deepEqual(app.outgoing.slice(before), []);
         // The stub needs an explicit click for the browser's native button activation.
-        const click = fireTaskCardEvent(button, 'click', { button: 0 });
+        const click = fireBubblingEvent(button, 'click', { button: 0 });
         assert.equal(click.propagationStopped, true);
         await app.flush();
         assert.deepEqual(app.outgoing.slice(before), [name, 'app_list_tasks']);
         assert.deepEqual(requests.at(-1), { name, args });
-        assert.equal(app.button('← 控制塔'), undefined);
+        assert.equal(app.button('返回控制塔'), undefined);
         const [toast] = byClass(app.root, 'toast-banner');
         assert.match(toast.textContent, new RegExp(task.task_id));
         assert.equal(byClass(toast, 'toast-message')[0].getAttribute('role'), 'status');
@@ -1882,14 +2249,14 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
     assert.equal(selection.anchorOffset, anchor);
     assert.equal(selection.focusOffset, focus);
     const target = afterFocus.nodeType === 3 ? afterFocus.parentElement : afterFocus;
-    fireTaskCardEvent(target, 'click', { button: 0 });
+    fireBubblingEvent(target, 'click', { button: 0 });
     for (const key of ['Enter', ' ']) {
-      const event = fireTaskCardEvent(taskCard(), 'keydown', { key });
+      const event = fireBubblingEvent(taskCard(), 'keydown', { key });
       assert.equal(event.defaultPrevented, undefined);
     }
     assert.equal(selection.toString(), selected);
     await app.flush();
-    assert.equal(app.button('← 控制塔'), undefined);
+    assert.equal(app.button('返回控制塔'), undefined);
     assert.deepEqual(app.outgoing, Array(index + 2).fill('app_list_tasks'));
   }
 });
@@ -1960,7 +2327,7 @@ test('A host-identified open_harness_ui waits for late complete input with no pa
   app.result({ view: 'brief', task });
   await app.flush();
   assert.match(app.root.textContent, /延迟打开的任务/);
-  assert.ok(app.button('← 控制塔'));
+  assert.ok(app.button('返回控制塔'));
   assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
   assert.deepEqual(app.outgoing, []);
 });
@@ -1978,7 +2345,7 @@ test('An explicit brief view without a task ID waits for the host result', async
   app.result({ view: 'brief', task });
   await app.flush();
   assert.match(app.root.textContent, /结果中的任务/);
-  assert.ok(app.button('← 控制塔'));
+  assert.ok(app.button('返回控制塔'));
 });
 
 test('A partial brief request suppresses fallback before its task ID arrives', async () => {
@@ -1999,7 +2366,7 @@ test('A partial brief request suppresses fallback before its task ID arrives', a
   assert.match(app.root.textContent, /正在等待任务 slow-brief 状态更新/);
   app.result({ view: 'brief', task });
   await app.flush();
-  assert.ok(app.button('← 控制塔'));
+  assert.ok(app.button('返回控制塔'));
   assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
   assert.deepEqual(app.outgoing, []);
 });
@@ -2362,7 +2729,7 @@ test('A queued taskless 404 survives its same-call input arriving after the resu
   await app.flush();
   await app.afterFallbackDelay();
   assert.match(app.root.textContent, /任务 early-error-b.*加载任务简报失败：404 找不到任务/);
-  assert.ok(app.button('← 控制塔').classList.contains('brief-back-btn'));
+  assert.ok(app.button('返回控制塔').classList.contains('brief-back-btn'));
   assert.doesNotMatch(app.root.textContent, /正在等待/);
   assert.deepEqual(app.outgoing, []);
 
@@ -2408,7 +2775,7 @@ test('Returning to the dashboard while a brief is refreshing ignores the late br
   app.button('刷新').fire('click');
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_get_task_brief']);
-  app.button('← 控制塔').fire('click');
+  app.button('返回控制塔').fire('click');
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_get_task_brief', 'app_list_tasks']);
   assert.equal(byClass(app.root, 'dashboard-header').length, 1);
@@ -2416,7 +2783,7 @@ test('Returning to the dashboard while a brief is refreshing ignores the late br
   finishBrief({ view: 'brief', task: { ...task, label: '旧简报响应' } });
   await app.flush();
   assert.equal(byClass(app.root, 'dashboard-header').length, 1);
-  assert.doesNotMatch(app.root.textContent, /旧简报响应|执行摘要/);
+  assert.doesNotMatch(app.root.textContent, /旧简报响应|执行概览/);
   assert.ok([...app.intervals.values()].some(timer => timer.ms === 3000));
 });
 
@@ -2457,15 +2824,14 @@ for (const [decision, taskStatus, approvalStatus] of [
     app.result({ view: 'brief', task });
     await app.flush();
 
-    const checkSpotlight = heading => {
-      const [spotlight] = byClass(app.root, 'spotlight');
-      assert.equal(byClass(spotlight, 'card-title')[0].textContent, heading);
-      assert.equal(byClass(spotlight, 'commit-subject-field').length, 0);
-      assert.equal(byClass(spotlight, 'commit-subject-evidence').length, 0);
+    const checkNoSubjectField = () => {
+      assert.equal(byClass(app.root, 'commit-subject-field').length, 0);
+      assert.equal(byClass(app.root, 'commit-subject-evidence').length, 0);
       assert.equal(app.document.getElementById('brief-commit-subject'), null);
-      assert.doesNotMatch(spotlight.textContent, /Squash 提交主题/);
+      assert.doesNotMatch(app.root.textContent, /Squash 提交主题/);
     };
-    checkSpotlight('待定夺焦点');
+    assert.equal(byClass(byClass(app.root, 'spotlight')[0], 'card-title')[0].textContent, '待定夺焦点');
+    checkNoSubjectField();
 
     if (decision === 'approve') {
       app.button('批准并合并').fire('click');
@@ -2479,7 +2845,10 @@ for (const [decision, taskStatus, approvalStatus] of [
       app.button('发送返工指令').fire('click');
       assert.match(app.root.textContent, /请输入具体的返工指引/);
       assert.deepEqual(submitted, []);
+      const preset = '请补充或修复单元测试并确保全部通过';
+      app.button(preset).fire('click');
       const note = app.document.getElementById('brief-steer-draft');
+      assert.equal(note.value, preset);
       note.value = '  补齐验证结果  ';
       note.fire('input');
       app.button('发送返工指令').fire('click');
@@ -2493,7 +2862,10 @@ for (const [decision, taskStatus, approvalStatus] of [
       task_id: task.task_id, approval_id: approval.approval_id, decision,
       steer_note: decision === 'rework' ? '补齐验证结果' : null,
     }]);
-    if (approvalStatus) checkSpotlight('审批记录');
+    if (approvalStatus) {
+      assert.match(byClass(app.root, 'approval-resolved-strip')[0].textContent, decision === 'approve' ? /已批准/ : /已否定/);
+      checkNoSubjectField();
+    }
     assert.equal(byClass(app.root, 'decision-actions').length, 0);
   });
 }
@@ -2702,15 +3074,13 @@ test('Standalone web dashboard boots from bootstrap, navigates via history, and 
   assert.doesNotMatch(web.root.textContent, /通知主对话|附带到主对话/);
 
   // Switching to the Diff tab lazy-loads via /tasks/{id}/inspect?mode=diff&parsed=1.
-  const diffTab = descendants(web.root).find(node => node.tag === 'button' && node.textContent.includes('代码 Diff'));
-  assert.ok(diffTab);
-  diffTab.fire('click');
+  web.document.getElementById('brief-tab-diff').fire('click');
   await web.flush();
   await web.flush();
   assert.ok(web.requests.some(r => r.url.startsWith('/tasks/t_web/inspect?mode=diff&parsed=1')));
 
   // Clicking back returns to dashboard and pushes '/'.
-  web.button('← 控制塔').fire('click');
+  web.button('返回控制塔').fire('click');
   await web.flush();
   assert.equal(web.historyCalls.at(-1).url, '/');
   assert.equal(byClass(web.root, 'dashboard-header').length, 1);

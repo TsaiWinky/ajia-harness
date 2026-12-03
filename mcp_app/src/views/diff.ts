@@ -1,5 +1,6 @@
 import type { HostBridge } from "../host";
-import { el } from "../markdown";
+import * as icons from "../icons";
+import { el, type FileClickHandler } from "../markdown";
 import type { HarnessRpc } from "../rpc";
 import type { DiffLine, DiffPayload, ParsedDiffFile } from "../types";
 
@@ -126,10 +127,9 @@ export interface LazyDiffState {
   changedFiles: string[];
   selectedFile: string | null;
   viewMode: "unified" | "split";
-  filterText: string;
-  loading: boolean;
-  error: string | null;
-  cache: Map<string, DiffPayload>;
+  loading: Set<string | null>;
+  errors: Map<string | null, string>;
+  cache: Map<string | null, DiffPayload>;
 }
 
 export function createLazyDiffState(taskId: string, changedFiles: string[]): LazyDiffState {
@@ -138,87 +138,99 @@ export function createLazyDiffState(taskId: string, changedFiles: string[]): Laz
     changedFiles: [...changedFiles],
     selectedFile: changedFiles.length > 0 ? changedFiles[0] : null,
     viewMode: "unified",
-    filterText: "",
-    loading: false,
-    error: null,
+    loading: new Set(),
+    errors: new Map(),
     cache: new Map(),
   };
 }
 
 export interface DiffHostOptions {
   host: HostBridge;
-  repoRoot?: string | null;
+  onOpenFile: FileClickHandler;
   onNotice: (tone: "ok" | "warn" | "danger", text: string) => void;
 }
 
 export function renderLazyDiffPanel(
   container: HTMLElement,
   diffState: LazyDiffState,
+  filesForPicker: string[],
   rpc: HarnessRpc,
   onRerender: () => void,
   hostOpts?: DiffHostOptions
 ): void {
   container.replaceChildren();
 
-  const cacheKey = diffState.selectedFile ?? "__ALL__";
-  const currentPayload = diffState.cache.get(cacheKey);
+  const selectedFile = diffState.selectedFile;
+  const currentPayload = diffState.cache.get(selectedFile);
+  const error = diffState.errors.get(selectedFile);
 
-  const loadDiff = async (targetFile: string | null) => {
-    const key = targetFile ?? "__ALL__";
-    if (diffState.cache.has(key)) {
-      diffState.selectedFile = targetFile;
-      diffState.error = null;
-      onRerender();
-      return;
-    }
-    diffState.selectedFile = targetFile;
-    diffState.loading = true;
-    diffState.error = null;
-    onRerender();
+  const loadDiff = async () => {
+    diffState.loading.add(selectedFile);
     try {
-      const res = await rpc.getTaskDiff(diffState.taskId, targetFile, 0, 60000);
+      const res = await rpc.getTaskDiff(diffState.taskId, selectedFile, 0, 60000);
       if (res.error) {
-        diffState.error = res.error;
+        diffState.errors.set(selectedFile, res.error);
       } else {
-        diffState.cache.set(key, res);
+        diffState.cache.set(selectedFile, res);
         if (Array.isArray(res.changed_files) && res.changed_files.length && !diffState.changedFiles.length) {
           diffState.changedFiles = [...res.changed_files];
         }
       }
     } catch (err) {
-      diffState.error = String(err);
+      diffState.errors.set(selectedFile, String(err));
     } finally {
-      diffState.loading = false;
+      diffState.loading.delete(selectedFile);
       onRerender();
     }
   };
 
-  if (!currentPayload && !diffState.loading && !diffState.error) {
-    void loadDiff(diffState.selectedFile);
+  if (!currentPayload && !diffState.loading.has(selectedFile) && !error) {
+    void loadDiff();
   }
 
-  // Toolbar
+  const selectFile = (file: string | null) => {
+    diffState.selectedFile = file;
+    onRerender();
+  };
+  const reload = () => {
+    diffState.cache.delete(selectedFile);
+    diffState.errors.delete(selectedFile);
+    onRerender();
+  };
+
   const toolbar = container.appendChild(el("div", "diff-toolbar"));
   const leftControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
 
   const fileSelect = el("select", "select-input");
   fileSelect.setAttribute("aria-label", "选择 Diff 文件");
-  const allOpt = el("option", "", `全部文件 (${diffState.changedFiles.length || "全部"})`);
+  // A file selected from an earlier round can still be inspected by path.
+  const paths = selectedFile && !filesForPicker.includes(selectedFile)
+    ? [...filesForPicker, selectedFile] : filesForPicker;
+  const allOpt = el("option", "", `全部文件（${paths.length}）`);
   allOpt.value = "";
   fileSelect.appendChild(allOpt);
-  for (const path of diffState.changedFiles) {
+  for (const path of paths) {
     const opt = el("option", "", path);
     opt.value = path;
     fileSelect.appendChild(opt);
   }
   fileSelect.value = diffState.selectedFile ?? "";
   fileSelect.addEventListener("change", () => {
-    void loadDiff(fileSelect.value || null);
+    selectFile(fileSelect.value || null);
   });
-  leftControls.appendChild(fileSelect);
+  const picker = leftControls.appendChild(el("label", "diff-picker icon-label"));
+  picker.append(icons.fileText(), fileSelect);
 
   const rightControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
-  const modeBtn = el("button", "btn btn-sm", diffState.viewMode === "unified" ? "视图: 单栏" : "视图: 双栏");
+  const refreshBtn = rightControls.appendChild(el("button", "btn btn-sm dashboard-action diff-refresh"));
+  refreshBtn.type = "button";
+  refreshBtn.title = "刷新 Diff";
+  refreshBtn.setAttribute("aria-label", refreshBtn.title);
+  refreshBtn.disabled = diffState.loading.has(selectedFile);
+  refreshBtn.appendChild(icons.refresh());
+  refreshBtn.addEventListener("click", reload);
+  const modeBtn = el("button", "btn btn-sm icon-label");
+  modeBtn.append(icons.code(), document.createTextNode(diffState.viewMode === "unified" ? "单栏视图" : "双栏视图"));
   modeBtn.type = "button";
   modeBtn.addEventListener("click", () => {
     diffState.viewMode = diffState.viewMode === "unified" ? "split" : "unified";
@@ -244,39 +256,39 @@ export function renderLazyDiffPanel(
   rightControls.appendChild(copyBtn);
 
   // File chips bar for quick switching
-  if (diffState.changedFiles.length > 1) {
+  if (paths.length > 1) {
     const fileBar = container.appendChild(el("div", "diff-file-chips"));
     const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, "全部");
     allChip.type = "button";
     allChip.setAttribute("aria-pressed", String(diffState.selectedFile === null));
-    allChip.addEventListener("click", () => void loadDiff(null));
+    allChip.addEventListener("click", () => selectFile(null));
     fileBar.appendChild(allChip);
 
-    for (const fp of diffState.changedFiles) {
+    for (const fp of paths) {
       const shortName = fp.split("/").pop() || fp;
-      const chip = el("button", `chip-btn ${diffState.selectedFile === fp ? "active" : ""}`, shortName);
+      const chip = el("button", `chip-btn icon-label ${diffState.selectedFile === fp ? "active" : ""}`);
+      chip.append(icons.fileText(), el("span", "", shortName));
       chip.type = "button";
       chip.setAttribute("aria-pressed", String(diffState.selectedFile === fp));
       chip.title = fp;
-      chip.addEventListener("click", () => void loadDiff(fp));
+      chip.addEventListener("click", () => selectFile(fp));
       fileBar.appendChild(chip);
     }
   }
 
-  if (diffState.loading) {
-    container.appendChild(el("div", "empty-box", "正在从绑定 Git 快照按需加载 Diff..."));
+  if (diffState.loading.has(selectedFile)) {
+    container.appendChild(el("div", "empty-box", "正在加载代码变更…")).setAttribute("role", "status");
     return;
   }
 
-  if (diffState.error) {
+  if (error) {
     const errBox = container.appendChild(el("div", "alert danger"));
-    errBox.appendChild(el("span", "", `加载 Diff 失败：${diffState.error}`));
-    const retryBtn = el("button", "btn btn-sm", "重试");
+    errBox.setAttribute("role", "alert");
+    errBox.appendChild(el("span", "", `加载 Diff 失败：${error}`));
+    const retryBtn = el("button", "btn btn-sm icon-label");
     retryBtn.type = "button";
-    retryBtn.addEventListener("click", () => {
-      diffState.cache.delete(cacheKey);
-      void loadDiff(diffState.selectedFile);
-    });
+    retryBtn.append(icons.refresh(), document.createTextNode("重试"));
+    retryBtn.addEventListener("click", reload);
     errBox.appendChild(retryBtn);
     return;
   }
@@ -303,6 +315,7 @@ export function renderLazyDiffPanel(
     const card = stack.appendChild(el("section", "diff-file-card"));
     const head = card.appendChild(el("div", "diff-file-head"));
     const titleWrap = head.appendChild(el("div", "diff-file-title"));
+    titleWrap.appendChild(icons.fileText());
     titleWrap.appendChild(el("span", `file-badge ${file.status}`, statusBadgeLetter(file.status)));
     const path = file.old_path ? `${file.old_path} → ${file.path}` : file.path;
     titleWrap.appendChild(el("h3", "diff-file-path mono", path));
@@ -318,19 +331,11 @@ export function renderLazyDiffPanel(
     if (hostOpts && (file.status !== "deleted" || canAttach)) {
       const actions = headRight.appendChild(el("div", "action-row diff-file-actions"));
       if (file.status !== "deleted") {
-        const openBtn = el("button", "btn btn-xs", "打开源码");
+        const openBtn = el("button", "btn btn-xs icon-label");
         openBtn.type = "button";
-        openBtn.title = "在 Antigravity 侧边栏打开真实工作区文件";
-        openBtn.addEventListener("click", async () => {
-          const res = await hostOpts.host.openWorkspaceFile(file.path, hostOpts.repoRoot);
-          if (res.outcome === "opened") {
-            hostOpts.onNotice("ok", `已在侧边栏打开：${file.path}`);
-          } else if (res.outcome === "copied") {
-            hostOpts.onNotice("warn", `当前视图无侧边栏，已复制路径：${res.displayPath}`);
-          } else {
-            hostOpts.onNotice("warn", `无法在当前视图打开文件：${res.displayPath}`);
-          }
-        });
+        openBtn.append(icons.externalLink(), document.createTextNode("打开源码"));
+        openBtn.title = "在 IDE 侧边栏打开源码";
+        openBtn.addEventListener("click", () => void hostOpts.onOpenFile(file.path));
         actions.appendChild(openBtn);
       }
 

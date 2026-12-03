@@ -1,4 +1,5 @@
 import type { HostBridge } from "../host";
+import * as icons from "../icons";
 import {
   cleanPrompt,
   el,
@@ -97,7 +98,8 @@ export interface BriefViewState {
   payload: BriefPayload | null;
   inlineMode: boolean;
   goalExpanded: boolean;
-  activeTab: "timeline" | "stat" | "diff";
+  activeTab: "overview" | "diff" | "activity";
+  diffStatOpen: boolean;
   selectedRound: "latest" | number;
   checkScope: string;
   checkOpen: Record<string, boolean>;
@@ -126,7 +128,8 @@ export function createBriefViewState(
     payload,
     inlineMode,
     goalExpanded: false,
-    activeTab: "timeline",
+    activeTab: "overview",
+    diffStatOpen: false,
     selectedRound: "latest",
     checkScope: "",
     checkOpen: {},
@@ -550,7 +553,7 @@ function renderApprovalReason(container: HTMLElement, reason: ApprovalReason, is
   const manual = reason.kind === "manual";
   const alert = container.appendChild(el("div", `alert escalation-callout ${manual ? "is-manual" : "warn"}`));
   if (isPending && !manual) alert.setAttribute("role", "alert");
-  alert.appendChild(el("span", "escalation-icon", manual ? "ℹ" : "⚠")).setAttribute("aria-hidden", "true");
+  alert.appendChild(el("span", "escalation-icon")).appendChild(manual ? icons.infoCircle() : icons.alertTriangle());
   const message = alert.appendChild(el("div"));
   message.appendChild(el("strong", "", reason.label));
   message.appendChild(document.createTextNode(reason.text));
@@ -558,7 +561,9 @@ function renderApprovalReason(container: HTMLElement, reason: ApprovalReason, is
 
 type CheckTone = "ok" | "warn" | "danger" | "muted";
 
-const CHECK_ICONS: Record<CheckTone, string> = { ok: "✓", warn: "⚠", danger: "✕", muted: "•" };
+const CHECK_ICONS: Record<CheckTone, () => SVGSVGElement> = {
+  ok: icons.checkCircle, warn: icons.alertTriangle, danger: icons.xCircle, muted: icons.infoCircle,
+};
 const RISK_LABELS: Record<string, string> = { low: "低风险", medium: "中风险", high: "高风险" };
 
 function checkDuration(seconds?: number): string {
@@ -588,7 +593,8 @@ function renderCheckResult(
   const head = entry.appendChild(el("div", "check-result-head"));
   head.appendChild(el("strong", "check-command mono", title));
   const tone = result.cancelled || result.timed_out ? "warn" : result.passed ? "ok" : "danger";
-  head.appendChild(el("span", `pill check-badge ${tone}`, resultStatus(result)));
+  const status = head.appendChild(el("span", `pill check-badge ${tone}`));
+  status.append(CHECK_ICONS[tone](), document.createTextNode(resultStatus(result)));
   const meta = [
     result.returncode != null ? `退出码 ${result.returncode}` : "",
     checkDuration(result.duration_sec),
@@ -615,16 +621,14 @@ function renderChecksCard(
   // A review envelope can carry check results without a review or policy decision.
   const hasReview = Boolean(review && (review.verdict || review.summary || review.decision ||
     review.risk_level || review.tests_passed != null || review.escalation_reason || review.rework_instruction));
-  const count = [prechecks, preflight, verification, hasReview].filter(Boolean).length;
-  if (!count) return;
+  if (!prechecks && !preflight && !verification && !hasReview) return;
 
-  const card = container.appendChild(el("section", "checks-card"));
+  const card = container.appendChild(el("section", "brief-section checks-card"));
   const header = card.appendChild(el("div", "checks-head"));
-  header.appendChild(el("h3", "", `验证与审查清单（${count} 项）`));
-  header.appendChild(el("span", "muted small", "点击展开命令输出或附带到主对话"));
+  header.appendChild(el("h3", "brief-section-title", "自动化检查"));
 
   const attachButton = (label: string, getText: () => string) => {
-    const button = el("button", "btn btn-xs", "附带");
+    const button = el("button", "btn btn-xs", "附带给对话");
     button.type = "button";
     button.setAttribute("aria-label", `附带${label}`);
     button.addEventListener("click", async (event) => {
@@ -660,13 +664,14 @@ function renderChecksCard(
 
     const summary = row.appendChild(el("summary", "check-summary"));
     const main = summary.appendChild(el("span", "check-main"));
-    main.appendChild(el("span", "check-icon", CHECK_ICONS[options.tone])).setAttribute("aria-hidden", "true");
+    main.appendChild(el("span", "check-icon")).appendChild(CHECK_ICONS[options.tone]());
     main.appendChild(el("strong", "check-title", title));
     main.appendChild(el("span", `pill check-badge ${options.tone}`, options.label));
     const meta = summary.appendChild(el("span", "check-meta"));
     const duration = checkDuration(options.duration);
     if (duration && options.duration !== 0) meta.appendChild(el("span", "muted mono", duration));
     if (host.canUpdateContext()) meta.appendChild(attachButton(`${title} (${taskId})`, options.getText));
+    meta.appendChild(el("span", "check-chevron")).appendChild(icons.chevronRight());
     return row.appendChild(el("div", "check-body"));
   };
 
@@ -691,7 +696,7 @@ function renderChecksCard(
   }
 
   if (preflight) {
-    const body = addRow("commitPreflight", "提交预检 (Commit Preflight)", {
+    const body = addRow("commitPreflight", "提交预检", {
       label: preflight.all_passed ? "通过" : "需处理",
       tone: preflight.all_passed ? "ok" : "danger",
       defaultOpen: !preflight.all_passed,
@@ -713,7 +718,7 @@ function renderChecksCard(
     const status = verification.all_passed === true ? "通过" : verification.all_passed === false ? "未通过" : "未执行";
     const counts = verification.passed_count != null && verification.total != null
       ? `${verification.passed_count}/${verification.total} ` : "";
-    const body = addRow("hostVerification", "宿主机验证 (Host Verification)", {
+    const body = addRow("hostVerification", "宿主机验证", {
       label: counts + status,
       tone: verification.all_passed === true ? "ok" : verification.all_passed === false ? "danger" : "muted",
       defaultOpen: verification.all_passed === false,
@@ -746,7 +751,7 @@ function renderChecksCard(
     const outcome = agreesOnEscalation ? verdict
       : [verdict && `Reviewer ${verdict}`, decision].filter(Boolean).join(" · ") || "待审查";
     const usage = active.usage?.reviewer;
-    const body = addRow("aiReview", "AI Reviewer 审查结论", {
+    const body = addRow("aiReview", "AI 审查", {
       label: [risk, outcome].filter(Boolean).join(" · "),
       tone: review.verdict === "reject" ? "danger" : defaultOpen ? "warn" : "ok",
       defaultOpen,
@@ -911,22 +916,407 @@ function renderRollbackActions(
   return card;
 }
 
+function iconButton(className: string, label: string, icon: SVGSVGElement): HTMLButtonElement {
+  const button = el("button", `${className} icon-label`);
+  button.type = "button";
+  button.append(icon, document.createTextNode(label));
+  return button;
+}
+
+function renderFeedback(root: HTMLElement, state: BriefViewState, refresh: HTMLButtonElement): void {
+  if (!state.feedback) return;
+  const { tone, text } = state.feedback;
+  const toast = root.appendChild(el("div", `toast-banner tone-${tone}`));
+  const message = toast.appendChild(el("div", "toast-message"));
+  message.setAttribute("role", tone === "danger" ? "alert" : "status");
+  message.append(tone === "ok" ? icons.checkCircle() : icons.alertTriangle(), el("span", "", text));
+  const dismiss = toast.appendChild(el("button", "btn btn-sm dashboard-action toast-dismiss"));
+  dismiss.type = "button";
+  dismiss.title = "关闭提示";
+  dismiss.setAttribute("aria-label", "关闭提示");
+  dismiss.appendChild(icons.close());
+  dismiss.addEventListener("click", () => {
+    state.feedback = null;
+    if (document.activeElement === dismiss) refresh.focus({ preventScroll: true });
+    toast.remove();
+  });
+}
+
+function renderPendingApproval(
+  root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, review: AiReview | null | undefined,
+  state: BriefViewState, cb: BriefCallbacks
+): void {
+  const reviewBypassed = approval.review_bypassed === true;
+  const mergeError = task.merge_error?.trim();
+  const skipArmed = state.skipReviewApprovalId === approval.approval_id;
+  const spot = root.appendChild(el("section", "card spotlight tone-warn is-pending"));
+  const titleGroup = spot.appendChild(el("div", "pill-row spotlight-head"));
+  titleGroup.appendChild(el("h2", "card-title", "待定夺焦点"));
+  titleGroup.appendChild(el("span", "pill status-pill warn", DECISION_LABELS[approval.status] || approval.status));
+  if (typeof approval.remaining_sec === "number") {
+    const countdown = el("span", "pill countdown-pill warn", `剩余 ${formatDuration(approval.remaining_sec)}`);
+    countdown.id = "brief-countdown";
+    titleGroup.appendChild(countdown);
+  }
+  if (approval.resolution_source) {
+    titleGroup.appendChild(el("span", "pill mono muted", `来源: ${approval.resolution_source}`));
+  }
+  if (reviewBypassed) {
+    const warning = spot.appendChild(el("div", "alert warn review-gate-warning",
+      `当前改动因${reviewGateReason(approval)}。`));
+    warning.setAttribute("role", "alert");
+  }
+
+  const reason = resolveApprovalReason(task, approval, review);
+  const coveredByWarning = (reviewBypassed || mergeError) && !resolveExplicitEscalationReason(task, approval, review);
+  if (reason && !coveredByWarning) renderApprovalReason(spot, reason, true);
+
+  const submitDecision = async (decision: ApprovalDecision, note?: string) => {
+    if (state.submitting) return;
+    if (decision === "approve" && reviewBypassed && !skipArmed) {
+      state.skipReviewApprovalId = approval.approval_id;
+      state.rejectArmed = false;
+      state.feedback = { tone: "warn", text: "警告：将跳过剩余验证与审查直接合入，再次点击确认。" };
+      cb.onRerender();
+      return;
+    }
+    if (decision === "reject" && !state.rejectArmed) {
+      state.skipReviewApprovalId = null;
+      state.rejectArmed = true;
+      state.feedback = { tone: "warn", text: "再次点击「确认否定并丢弃」将永久丢弃该工作树改动。" };
+      cb.onRerender();
+      return;
+    }
+    if (decision === "rework" && !(note || "").trim()) {
+      state.feedback = { tone: "warn", text: "请输入具体的返工指引后再提交。" };
+      cb.onRerender();
+      return;
+    }
+    state.submitting = true;
+    state.rejectArmed = false;
+    state.skipReviewApprovalId = null;
+    state.feedback = null;
+    cb.onRerender();
+    try {
+      const cleanNote = (note || "").trim();
+      const res = await cb.rpc.resolveApproval({
+        task_id: task.task_id,
+        approval_id: approval.approval_id,
+        decision,
+        steer_note: decision === "rework" ? cleanNote : null,
+        ...(decision === "approve" && reviewBypassed ? { confirm_skip_review: true } : {}),
+      });
+      if (res.error || !res.ok) {
+        state.feedback = { tone: "danger", text: `提交失败：${res.error || "未知错误"}` };
+        if (decision === "approve") await cb.onRefresh();
+      } else {
+        const msgMap = {
+          approve: "已批准并合并变更到目标分支。",
+          rework: "已打回返工，工作树与 CLI 会话已保留。",
+          reject: "已否定并丢弃该任务工作树。",
+          continue_review: "已放行，后台将继续验证与审查。",
+        };
+        state.reworkOpen = false;
+        state.steerDraft = "";
+        let notified = false;
+        if (state.notifyConversation && cb.host.canMessage()) {
+          const taskLabel = `任务 ${task.task_id}（${task.label}）`;
+          const chatMsg = {
+            approve: `已批准并合并${taskLabel}，请继续后续步骤。`,
+            rework: `已将${taskLabel}打回返工（指引：${cleanNote.slice(0, 120)}），请使用 wait_cli_task 跟进新轮次。`,
+            reject: `已否定并丢弃${taskLabel}的工作树变更，请确认下一步方案。`,
+            continue_review: `已放行${taskLabel}，请使用 wait_cli_task 跟进后台验证与 AI Reviewer 审查。`,
+          }[decision];
+          try {
+            notified = await cb.host.sendConversationMessage(`[Ajia Harness] ${chatMsg}`);
+          } catch {
+            notified = false;
+          }
+        }
+        state.feedback = {
+          tone: "ok",
+          text: msgMap[decision] + (notified ? " 已通知主对话继续。" : ""),
+        };
+        await cb.onRefresh();
+        return;
+      }
+    } catch (err) {
+      state.feedback = { tone: "danger", text: `调用异常：${String(err)}` };
+    } finally {
+      state.submitting = false;
+      cb.onRerender();
+    }
+  };
+
+  if (mergeError) {
+    const failure = spot.appendChild(el("div", "alert danger merge-failure"));
+    failure.setAttribute("role", "alert");
+    failure.appendChild(el("strong", "", "合入失败"));
+    failure.appendChild(el("pre", "raw-pre", mergeError));
+    const button = failure.appendChild(iconButton("btn", "带失败原因打回返工", icons.rotateCcw()));
+    button.disabled = state.submitting;
+    button.addEventListener("click", () => void submitDecision("rework", `请修复合入失败的原因。\n${mergeError}`));
+  }
+
+  const actions = spot.appendChild(el("div", "action-row decision-actions"));
+  if (reviewBypassed && approval.can_continue_review) {
+    const continueBtn = actions.appendChild(iconButton("btn btn-success", "放行并继续验证/审查", icons.shieldCheck()));
+    continueBtn.disabled = state.submitting;
+    continueBtn.addEventListener("click", () => void submitDecision("continue_review"));
+  }
+  const approveBtn = iconButton(reviewBypassed ? "btn btn-warn" : "btn btn-success",
+    state.submitting ? "处理中..." : reviewBypassed
+      ? (skipArmed ? "确认跳过审查直接合并" : "跳过审查直接合并") : "批准并合并", icons.check());
+  approveBtn.disabled = state.submitting;
+  approveBtn.addEventListener("keydown", (event) => {
+    if (reviewBypassed && event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  });
+  approveBtn.addEventListener("click", (event) => {
+    if (!reviewBypassed || !(event.detail > 1)) void submitDecision("approve");
+  });
+  actions.appendChild(approveBtn);
+
+  const reworkBtn = iconButton(`btn btn-warn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? "收起返工指引" : "打回返工", icons.rotateCcw());
+  reworkBtn.disabled = state.submitting;
+  reworkBtn.setAttribute("aria-expanded", String(state.reworkOpen));
+  reworkBtn.addEventListener("click", () => {
+    state.reworkOpen = !state.reworkOpen;
+    state.rejectArmed = false;
+    state.skipReviewApprovalId = null;
+    cb.onRerender();
+  });
+  actions.appendChild(reworkBtn);
+
+  const rejectBtn = iconButton(
+    `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
+    state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃", icons.x()
+  );
+  rejectBtn.disabled = state.submitting;
+  rejectBtn.addEventListener("click", () => void submitDecision("reject"));
+  actions.appendChild(rejectBtn);
+
+  if (cb.host.canMessage()) {
+    actions.appendChild(renderNotifyToggle(state));
+  }
+
+  if (state.reworkOpen) {
+    const drawer = spot.appendChild(el("div", "rework-drawer"));
+    const label = drawer.appendChild(el("label", "label", "返工指引"));
+    label.htmlFor = "brief-steer-draft";
+    const textarea = el("textarea", "textarea");
+    textarea.id = label.htmlFor;
+    textarea.rows = 3;
+    textarea.placeholder = "输入返工指引，CLI Worker 将在原工作树继续修改...";
+    textarea.value = state.steerDraft;
+    textarea.addEventListener("input", () => {
+      state.steerDraft = textarea.value;
+    });
+    drawer.appendChild(textarea);
+
+    const quickRow = drawer.appendChild(el("div", "chip-row"));
+    for (const preset of QUICK_STEERS) {
+      const qBtn = el("button", "chip-btn", preset);
+      qBtn.type = "button";
+      qBtn.addEventListener("click", () => {
+        state.steerDraft = state.steerDraft ? `${state.steerDraft}\n${preset}` : preset;
+        cb.onRerender();
+      });
+      quickRow.appendChild(qBtn);
+    }
+
+    const rwActions = drawer.appendChild(el("div", "action-row"));
+    const sendRw = iconButton("btn btn-warn", "发送返工指令", icons.rotateCcw());
+    sendRw.disabled = state.submitting;
+    sendRw.addEventListener("click", () => void submitDecision("rework", state.steerDraft));
+    rwActions.appendChild(sendRw);
+  }
+}
+
+function renderResolvedApproval(
+  root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, review?: AiReview | null
+): void {
+  const status = visibleApprovalStatus(approval);
+  const tone = ["approved", "continued"].includes(status) ? "ok" : status === "rework" ? "warn" : "danger";
+  const strip = root.appendChild(el("div", "approval-resolved-strip"));
+  strip.appendChild(icons.shieldCheck());
+  strip.appendChild(el("span", "approval-label", "审批结论"));
+  strip.appendChild(el("span", `pill status-pill ${tone}`, DECISION_LABELS[status] || status));
+  if (approval.resolution_source) {
+    strip.appendChild(el("span", "pill muted mono", `来源: ${approval.resolution_source}`));
+  }
+  const reason = resolveExplicitEscalationReason(task, approval, review);
+  if (reason) strip.appendChild(el("span", "approval-evidence", `升级人工原因：${reason}`));
+}
+
+function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
+  const errCard = root.appendChild(el("section", "card spotlight tone-danger"));
+  errCard.appendChild(el("div", "alert danger", task.error || `任务状态：${taskStatusLabel(task.status)}`));
+  if (task.kind === "cli_exec") {
+    const actions = errCard.appendChild(el("div", "action-row"));
+    const retryBtn = iconButton("btn btn-sm", "重新执行", icons.rotateCcw());
+    retryBtn.disabled = state.submitting;
+    retryBtn.addEventListener("click", async () => {
+      const res = await cb.rpc.retryTask(task.task_id);
+      state.feedback = res.error
+        ? { tone: "danger", text: res.error }
+        : { tone: "ok", text: "已重新排队执行。" };
+      await cb.onRefresh();
+    });
+    actions.appendChild(retryBtn);
+    if (task.worktree_path || task.thread_id) {
+      const resumeBtn = iconButton("btn btn-sm", "继续执行", icons.play());
+      resumeBtn.disabled = state.submitting;
+      resumeBtn.addEventListener("click", async () => {
+        const res = await cb.rpc.resumeTask(task.task_id);
+        state.feedback = res.error
+          ? { tone: "danger", text: res.error }
+          : { tone: "ok", text: "已在原工作树恢复执行。" };
+        await cb.onRefresh();
+      });
+      actions.appendChild(resumeBtn);
+    }
+  }
+}
+
+function renderActivityTab(
+  panel: HTMLElement, task: TaskRecord, isLive: boolean, state: BriefViewState, cb: BriefCallbacks
+): void {
+  if (task.live_activity?.recent?.length) panel.appendChild(renderLiveActivity(task, isLive));
+  const tabBody = panel.appendChild(el("section", "card brief-activity-card"));
+  const spec = task.cli_spec ?? {};
+  const contract = [
+    ["repo", spec.repo_root],
+    ["branch", task.worktree_branch],
+    ["allowed", spec.allowed_paths && (spec.allowed_paths.join(", ") || "[]")],
+    ["forbidden", spec.forbidden_paths && (spec.forbidden_paths.join(", ") || "[]")],
+  ].filter(([, value]) => value);
+  if (contract.length) {
+    const section = tabBody.appendChild(el("section", "workspace-contract"));
+    section.appendChild(el("h2", "brief-section-title", "工作区契约"));
+    const fields = section.appendChild(el("dl", "brief-contract mono"));
+    for (const [name, value] of contract) {
+      fields.append(el("dt", "muted", name), el("dd", "", value));
+    }
+  }
+
+  if (task.steering_messages?.length) {
+    const steerSec = tabBody.appendChild(el("div", "brief-section"));
+    steerSec.appendChild(el("h2", "brief-section-title", `历史返工指引（${task.steering_messages.length} 次）`));
+    const ul = steerSec.appendChild(el("ul", "event-list"));
+    for (const s of task.steering_messages) {
+      ul.appendChild(el("li", "", `#${s.seq ?? ""} ${s.instruction || ""}`));
+    }
+  }
+
+  const evHead = tabBody.appendChild(el("div", "row-between brief-section"));
+  const events = task.events || [];
+  const filtered = state.showRawEvents ? events : events.filter((e) => !isRawEvent(e));
+  evHead.appendChild(
+    el("h2", "brief-section-title", `任务事件流（显示 ${filtered.length} / 总计 ${task.events_total ?? events.length}）`)
+  );
+  const rawToggle = el("button", "btn btn-sm", state.showRawEvents ? "隐藏原始流事件" : "显示原始流事件");
+  rawToggle.type = "button";
+  rawToggle.addEventListener("click", () => {
+    state.showRawEvents = !state.showRawEvents;
+    cb.onRerender();
+  });
+  evHead.appendChild(rawToggle);
+
+  const list = tabBody.appendChild(el("ul", "event-list"));
+  if (!filtered.length) {
+    list.appendChild(el("li", "muted", "暂无事件记录。"));
+  } else {
+    for (const ev of [...filtered].reverse()) {
+      const li = list.appendChild(el("li", "event-item"));
+      li.appendChild(el("span", "mono muted", formatTime(ev.timestamp)));
+      li.appendChild(el("span", "pill mono muted", ev.event_type || "event"));
+      li.appendChild(el("span", "", ev.message || ""));
+    }
+  }
+}
+
+function renderPrTabs(
+  tabs: HTMLElement, state: BriefViewState, fileCount: number, activityCount: number,
+  rerender: () => void
+): void {
+  tabs.setAttribute("role", "tablist");
+  tabs.setAttribute("aria-label", "任务详情");
+  const items = [
+    { key: "overview", label: "概览", icon: icons.fileText },
+    { key: "diff", label: "代码变更", icon: icons.code, count: fileCount },
+    { key: "activity", label: "活动轨迹", icon: icons.activity, count: activityCount },
+  ] as const;
+  const activate = (key: BriefViewState["activeTab"]) => {
+    if (state.activeTab === key) return;
+    state.activeTab = key;
+    rerender();
+    document.getElementById(`brief-tab-${key}`)?.focus({ preventScroll: true });
+  };
+  for (const [index, { key, label, icon, ...badge }] of items.entries()) {
+    const selected = state.activeTab === key;
+    const tab = tabs.appendChild(iconButton("pr-tab", label, icon()));
+    tab.id = `brief-tab-${key}`;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(selected));
+    tab.setAttribute("aria-controls", "brief-panel");
+    tab.tabIndex = selected ? 0 : -1;
+    if ("count" in badge) tab.appendChild(el("span", "count-badge", badge.count));
+    tab.addEventListener("click", () => activate(key));
+    tab.addEventListener("keydown", (event) => {
+      const last = items.length - 1;
+      const next = { ArrowLeft: (index + last) % items.length, ArrowRight: (index + 1) % items.length, Home: 0, End: last };
+      if (!Object.hasOwn(next, event.key)) return;
+      event.preventDefault();
+      activate(items[next[event.key as keyof typeof next]].key);
+    });
+  }
+}
+
+function renderChangedFiles(
+  container: HTMLElement, files: string[], onDiff: (file: string) => void, onOpenFile: FileClickHandler
+): void {
+  if (!files.length) return;
+  const section = container.appendChild(el("section", "brief-section"));
+  const title = section.appendChild(el("h3", "brief-section-title", "变更文件"));
+  title.appendChild(el("span", "count-badge", files.length));
+  const list = section.appendChild(el("ul", "brief-file-list"));
+  for (const path of files) {
+    const row = list.appendChild(el("li", "brief-file-row"));
+    const diff = row.appendChild(iconButton("brief-file-link mono", path, icons.fileText()));
+    diff.title = `查看 ${path} 的 Diff`;
+    diff.addEventListener("click", () => onDiff(path));
+    row.addEventListener("click", (event) => {
+      if (event.target === row) onDiff(path);
+    });
+
+    const open = row.appendChild(el("button", "btn btn-xs brief-file-open"));
+    open.type = "button";
+    open.title = `在侧边栏打开源码：${path}`;
+    open.setAttribute("aria-label", open.title);
+    open.appendChild(icons.externalLink());
+    open.addEventListener("click", () => void onOpenFile(path));
+  }
+}
+
 export function renderBriefView(
   root: HTMLElement,
   state: BriefViewState,
   cb: BriefCallbacks
 ): void {
+  const focused = document.activeElement;
+  const focusedTab = focused?.classList.contains("pr-tab") ? focused.id : null;
   root.replaceChildren();
   const payload = state.payload;
 
   const header = root.appendChild(el("header", "top-bar brief-header"));
   const headerLeft = header.appendChild(el("div", "top-bar-left"));
-  const backBtn = headerLeft.appendChild(el("button", "btn brief-back-btn", state.inlineMode ? "控制塔" : "← 控制塔"));
-  backBtn.type = "button";
+  const backBtn = headerLeft.appendChild(iconButton(
+    "btn btn-sm dashboard-action brief-back-btn", state.inlineMode ? "控制塔" : "返回控制塔", icons.chevronLeft()
+  ));
   backBtn.addEventListener("click", cb.onBackToDashboard);
 
   if (!payload || payload.error || !payload.task) {
-    headerLeft.appendChild(el("h1", "top-title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
+    headerLeft.appendChild(el("h1", "top-title title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
     root.appendChild(
       el(
         "div",
@@ -953,6 +1343,8 @@ export function renderBriefView(
   const round = resolveRound(task, approval, state.selectedRound);
   const { rounds, active, isCurrent, hasOtherRounds } = round;
   const repoRoot = spec.repo_root || null;
+  const roundFiles = active.changed_files ?? approval?.changed_files;
+  const tabs = !state.inlineMode ? root.appendChild(el("div", "pr-tabs")) : null;
 
   const setNotice = (tone: "ok" | "warn" | "danger", text: string) => {
     state.feedback = { tone, text };
@@ -970,18 +1362,21 @@ export function renderBriefView(
     }
   };
 
-  // Ensure lazy diff state matches task & changed files
-  const changedFiles = approval?.changed_files || [];
-  if (!state.diffState || state.diffState.taskId !== task.task_id) {
-    state.diffState = createLazyDiffState(task.task_id, changedFiles);
-  } else if (changedFiles.length && !state.diffState.changedFiles.length) {
-    state.diffState.changedFiles = [...changedFiles];
-    state.diffState.selectedFile = changedFiles[0];
-  }
+  const diffState = state.diffState ??= createLazyDiffState(task.task_id, roundFiles ?? []);
+  const files = roundFiles ?? diffState.changedFiles;
 
-  const titleWrap = headerLeft.appendChild(el("div", "title-wrap"));
-  titleWrap.appendChild(el("h1", "top-title", task.label || task.task_id));
-  const subPills = titleWrap.appendChild(el("div", "pill-row"));
+  const headerRight = header.appendChild(el("div", "top-bar-right"));
+  const titleWrap = header.appendChild(el("div", "title-wrap"));
+  const titleRow = titleWrap.appendChild(el("div", "brief-title-row"));
+  const title = task.label || task.task_id;
+  const commit = icons.parseCommitTitle(title);
+  if (commit) {
+    const badge = titleRow.appendChild(el("span", `ctype ${commit.type}`, commit.type));
+    badge.setAttribute("aria-hidden", "true");
+    if (commit.scope) badge.title = `${commit.type}(${commit.scope})`;
+  }
+  titleRow.appendChild(el("h1", "top-title title", title));
+  const subPills = titleWrap.appendChild(el("div", "pill-row brief-meta"));
   subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
   subPills.appendChild(el("span", "pill mono muted", task.task_id));
   const agentTag = [spec.role, spec.model || spec.agent, spec.effort].filter(Boolean).join(" · ");
@@ -1005,7 +1400,6 @@ export function renderBriefView(
   }
   if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));
 
-  const headerRight = header.appendChild(el("div", "top-bar-right"));
   if (state.inlineMode) {
     const expandBtn = el("button", "btn btn-sm", "展开完整简报");
     expandBtn.type = "button";
@@ -1015,8 +1409,7 @@ export function renderBriefView(
     });
     headerRight.appendChild(expandBtn);
   }
-  const refreshBtn = el("button", "btn btn-sm", "刷新");
-  refreshBtn.type = "button";
+  const refreshBtn = iconButton("btn btn-sm dashboard-action refresh-action", "刷新", icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
   headerRight.appendChild(refreshBtn);
 
@@ -1034,262 +1427,52 @@ export function renderBriefView(
     ctxBanner.appendChild(clearCtxBtn);
   }
 
-  // Feedback alert
-  if (state.feedback) {
-    root.appendChild(el("div", `alert ${state.feedback.tone}`, state.feedback.text));
+  const panel = root.appendChild(el("div", "brief-panel"));
+  if (tabs) {
+    const activityCount = (task.live_activity?.recent?.length ?? 0) + (task.events_total ?? task.events?.length ?? 0);
+    renderPrTabs(tabs, state, files.length, activityCount, cb.onRerender);
+    panel.id = "brief-panel";
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", `brief-tab-${state.activeTab}`);
+    panel.tabIndex = 0;
+    if (focusedTab) document.getElementById(focusedTab)?.focus({ preventScroll: true });
+  }
+  renderFeedback(root, state, refreshBtn);
+
+  if (tabs && state.activeTab === "activity") {
+    renderActivityTab(panel, task, isLive, state, cb);
+    return;
+  }
+  if (tabs && state.activeTab === "diff") {
+    const statText = (active.diff_stat ?? (isCurrent ? approval?.diff_stat : ""))?.trim();
+    if (statText) {
+      const stat = panel.appendChild(el("details", "diff-stat"));
+      stat.open = state.diffStatOpen;
+      let lastOpen = stat.open;
+      stat.addEventListener("toggle", () => {
+        if (stat.open === lastOpen) return;
+        state.diffStatOpen = lastOpen = stat.open;
+      });
+      const label = stat.appendChild(el("summary", "icon-label"));
+      label.append(icons.chevronDown(), document.createTextNode("变更统计"));
+      stat.appendChild(el("pre", "raw-pre", statText));
+    }
+    renderLazyDiffPanel(panel.appendChild(el("div", "diff-panel")), diffState, files, cb.rpc, cb.onRerender, {
+      host: cb.host, onOpenFile: handleOpenFile, onNotice: setNotice,
+    });
+    return;
   }
 
-  // Decision Spotlight (Pending Approval or Resolved Banner)
-  if (approval) {
-    const approvalStatus = visibleApprovalStatus(approval);
-    const reviewBypassed = isPending && approval.review_bypassed === true;
-    const mergeError = isPending ? task.merge_error?.trim() : null;
-    const skipArmed = state.skipReviewApprovalId === approval.approval_id;
-    const approvalTone = isPending ? "warn" : ["approved", "continued"].includes(approvalStatus) ? "ok" : "danger";
-    const spot = root.appendChild(el("section", `card spotlight tone-${approvalTone}${isPending ? " is-pending" : ""}`));
-    const row = spot.appendChild(el("div", "row-between spotlight-head"));
-    const titleGroup = row.appendChild(el("div", "pill-row"));
-    titleGroup.appendChild(el("h2", "card-title", isPending ? "待定夺焦点" : "审批记录"));
-    titleGroup.appendChild(
-      el(
-        "span",
-        `pill status-pill ${approvalTone}`,
-        DECISION_LABELS[approvalStatus] || approvalStatus
-      )
-    );
-    if (isPending && typeof approval.remaining_sec === "number") {
-      const cd = el("span", "pill countdown-pill warn", `剩余 ${formatDuration(approval.remaining_sec)}`);
-      cd.id = "brief-countdown";
-      titleGroup.appendChild(cd);
-    }
-    if (approval.resolution_source) {
-      titleGroup.appendChild(el("span", "pill mono muted", `来源: ${approval.resolution_source}`));
-    }
-    if (reviewBypassed) {
-      const warning = spot.appendChild(el("div", "alert warn review-gate-warning",
-        `当前改动因${reviewGateReason(approval)}。`));
-      warning.setAttribute("role", "alert");
-    }
+  if (approval && isPending) renderPendingApproval(panel, task, approval, active.ai_review, state, cb);
+  if (approval && !isPending) renderResolvedApproval(panel, task, approval, active.ai_review);
+  if (task.status === "failed" || task.status === "cancelled") renderFailedTask(panel, task, state, cb);
+  if (isLive) panel.appendChild(renderLiveActivity(task, true));
 
-    const reason = resolveApprovalReason(task, approval, active.ai_review);
-    const coveredByWarning = (reviewBypassed || mergeError) && !resolveExplicitEscalationReason(task, approval, active.ai_review);
-    if (reason && !coveredByWarning && (isPending || reason.kind === "escalation")) {
-      renderApprovalReason(spot, reason, isPending);
-    }
-
-    if (isPending) {
-      const submitDecision = async (decision: ApprovalDecision, note?: string) => {
-        if (state.submitting) return;
-        if (decision === "approve" && reviewBypassed && !skipArmed) {
-          state.skipReviewApprovalId = approval.approval_id;
-          state.rejectArmed = false;
-          state.feedback = { tone: "warn", text: "警告：将跳过剩余验证与审查直接合入，再次点击确认。" };
-          cb.onRerender();
-          return;
-        }
-        if (decision === "reject" && !state.rejectArmed) {
-          state.skipReviewApprovalId = null;
-          state.rejectArmed = true;
-          state.feedback = { tone: "warn", text: "再次点击「确认否定并丢弃」将永久丢弃该工作树改动。" };
-          cb.onRerender();
-          return;
-        }
-        if (decision === "rework" && !(note || "").trim()) {
-          state.feedback = { tone: "warn", text: "请输入具体的返工指引后再提交。" };
-          cb.onRerender();
-          return;
-        }
-        state.submitting = true;
-        state.rejectArmed = false;
-        state.skipReviewApprovalId = null;
-        state.feedback = null;
-        cb.onRerender();
-        try {
-          const cleanNote = (note || "").trim();
-          const res = await cb.rpc.resolveApproval({
-            task_id: task.task_id,
-            approval_id: approval.approval_id,
-            decision,
-            steer_note: decision === "rework" ? cleanNote : null,
-            ...(decision === "approve" && reviewBypassed ? { confirm_skip_review: true } : {}),
-          });
-          if (res.error || !res.ok) {
-            state.feedback = { tone: "danger", text: `提交失败：${res.error || "未知错误"}` };
-            if (decision === "approve") await cb.onRefresh();
-          } else {
-            const msgMap = {
-              approve: "已批准并合并变更到目标分支。",
-              rework: "已打回返工，工作树与 CLI 会话已保留。",
-              reject: "已否定并丢弃该任务工作树。",
-              continue_review: "已放行，后台将继续验证与审查。",
-            };
-            state.reworkOpen = false;
-            state.steerDraft = "";
-            let notified = false;
-            if (state.notifyConversation && cb.host.canMessage()) {
-              const taskLabel = `任务 ${task.task_id}（${task.label}）`;
-              const chatMsg = {
-                approve: `已批准并合并${taskLabel}，请继续后续步骤。`,
-                rework: `已将${taskLabel}打回返工（指引：${cleanNote.slice(0, 120)}），请使用 wait_cli_task 跟进新轮次。`,
-                reject: `已否定并丢弃${taskLabel}的工作树变更，请确认下一步方案。`,
-                continue_review: `已放行${taskLabel}，请使用 wait_cli_task 跟进后台验证与 AI Reviewer 审查。`,
-              }[decision];
-              try {
-                notified = await cb.host.sendConversationMessage(`[Ajia Harness] ${chatMsg}`);
-              } catch {
-                notified = false;
-              }
-            }
-            state.feedback = {
-              tone: "ok",
-              text: msgMap[decision] + (notified ? " 已通知主对话继续。" : ""),
-            };
-            await cb.onRefresh();
-            return;
-          }
-        } catch (err) {
-          state.feedback = { tone: "danger", text: `调用异常：${String(err)}` };
-        } finally {
-          state.submitting = false;
-          cb.onRerender();
-        }
-      };
-
-      if (mergeError) {
-        const failure = spot.appendChild(el("div", "alert danger merge-failure"));
-        failure.setAttribute("role", "alert");
-        failure.appendChild(el("strong", "", "合入失败"));
-        failure.appendChild(el("pre", "raw-pre", mergeError));
-        const button = failure.appendChild(el("button", "btn", "带失败原因打回返工"));
-        button.type = "button";
-        button.disabled = state.submitting;
-        button.addEventListener("click", () => void submitDecision("rework", `请修复合入失败的原因。\n${mergeError}`));
-      }
-
-      const actions = spot.appendChild(el("div", "action-row decision-actions"));
-      if (reviewBypassed && approval.can_continue_review) {
-        const continueBtn = actions.appendChild(el("button", "btn btn-success", "放行并继续验证/审查"));
-        continueBtn.type = "button";
-        continueBtn.disabled = state.submitting;
-        continueBtn.addEventListener("click", () => void submitDecision("continue_review"));
-      }
-      const approveBtn = el("button", reviewBypassed ? "btn btn-warn" : "btn btn-success",
-        state.submitting ? "处理中..." : reviewBypassed
-          ? (skipArmed ? "确认跳过审查直接合并" : "跳过审查直接合并") : "批准并合并");
-      approveBtn.type = "button";
-      approveBtn.disabled = state.submitting;
-      approveBtn.addEventListener("keydown", (event) => {
-        if (reviewBypassed && event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
-      });
-      approveBtn.addEventListener("click", (event) => {
-        if (!reviewBypassed || !(event.detail > 1)) void submitDecision("approve");
-      });
-      actions.appendChild(approveBtn);
-
-      const reworkBtn = el("button", `btn btn-warn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? "收起返工指引" : "打回返工");
-      reworkBtn.type = "button";
-      reworkBtn.disabled = state.submitting;
-      reworkBtn.setAttribute("aria-expanded", String(state.reworkOpen));
-      reworkBtn.addEventListener("click", () => {
-        state.reworkOpen = !state.reworkOpen;
-        state.rejectArmed = false;
-        state.skipReviewApprovalId = null;
-        cb.onRerender();
-      });
-      actions.appendChild(reworkBtn);
-
-      const rejectBtn = el(
-        "button",
-        `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
-        state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃"
-      );
-      rejectBtn.type = "button";
-      rejectBtn.disabled = state.submitting;
-      rejectBtn.addEventListener("click", () => void submitDecision("reject"));
-      actions.appendChild(rejectBtn);
-
-      if (cb.host.canMessage()) {
-        actions.appendChild(renderNotifyToggle(state));
-      }
-
-      if (state.reworkOpen) {
-        const drawer = spot.appendChild(el("div", "rework-drawer"));
-        const label = drawer.appendChild(el("label", "label", "返工指引"));
-        label.htmlFor = "brief-steer-draft";
-        const textarea = el("textarea", "textarea");
-        textarea.id = label.htmlFor;
-        textarea.rows = 3;
-        textarea.placeholder = "输入返工指引，CLI Worker 将在原工作树继续修改...";
-        textarea.value = state.steerDraft;
-        textarea.addEventListener("input", () => {
-          state.steerDraft = textarea.value;
-        });
-        drawer.appendChild(textarea);
-
-        const quickRow = drawer.appendChild(el("div", "chip-row"));
-        for (const preset of QUICK_STEERS) {
-          const qBtn = el("button", "chip-btn", preset);
-          qBtn.type = "button";
-          qBtn.addEventListener("click", () => {
-            state.steerDraft = state.steerDraft ? `${state.steerDraft}\n${preset}` : preset;
-            cb.onRerender();
-          });
-          quickRow.appendChild(qBtn);
-        }
-
-        const rwActions = drawer.appendChild(el("div", "action-row"));
-        const sendRw = el("button", "btn btn-warn", "发送返工指令");
-        sendRw.type = "button";
-        sendRw.disabled = state.submitting;
-        sendRw.addEventListener("click", () => void submitDecision("rework", state.steerDraft));
-        rwActions.appendChild(sendRw);
-      }
-    }
-  } else if (task.status === "failed" || task.status === "cancelled") {
-    const errCard = root.appendChild(el("section", "card spotlight tone-danger"));
-    errCard.appendChild(el("div", "alert danger", task.error || `任务状态：${taskStatusLabel(task.status)}`));
-    if (task.kind === "cli_exec") {
-      const actions = errCard.appendChild(el("div", "action-row"));
-      const retryBtn = el("button", "btn btn-sm", "重新执行 (Retry)");
-      retryBtn.type = "button";
-      retryBtn.disabled = state.submitting;
-      retryBtn.addEventListener("click", async () => {
-        const res = await cb.rpc.retryTask(task.task_id);
-        state.feedback = res.error
-          ? { tone: "danger", text: res.error }
-          : { tone: "ok", text: "已重新排队执行。" };
-        await cb.onRefresh();
-      });
-      actions.appendChild(retryBtn);
-      if (task.worktree_path || task.thread_id) {
-        const resumeBtn = el("button", "btn btn-sm", "在原工作树恢复 (Resume)");
-        resumeBtn.type = "button";
-        resumeBtn.disabled = state.submitting;
-        resumeBtn.addEventListener("click", async () => {
-          const res = await cb.rpc.resumeTask(task.task_id);
-          state.feedback = res.error
-            ? { tone: "danger", text: res.error }
-            : { tone: "ok", text: "已在原工作树恢复执行。" };
-          await cb.onRefresh();
-        });
-        actions.appendChild(resumeBtn);
-      }
-    }
-  }
-
-  if (isLive || task.live_activity?.recent?.length) {
-    root.appendChild(renderLiveActivity(task, isLive));
-  }
-
-  // Round summary + changed files (always visible even in inline mode)
-  const highlightSummary = !approval && (isLive || task.status === "completed" || task.status === "waiting_for_approval");
-  const summaryTone = highlightSummary ? ` spotlight tone-${tone}` : "";
-  const summaryCard = root.appendChild(el("section", `card${summaryTone}`));
+  const summaryCard = panel.appendChild(el("section", "card brief-overview"));
   const sumTop = summaryCard.appendChild(el("div", "row-between"));
-  sumTop.appendChild(el("h2", "card-title", `Round ${active.round} 执行摘要`));
-
+  sumTop.appendChild(el("h2", "card-title", "执行概览"));
   if (hasOtherRounds) {
-    const switcher = sumTop.appendChild(el("div", "pill-row"));
+    const switcher = sumTop.appendChild(el("div", "pill-row brief-rounds"));
     for (const key of ["latest" as const, ...rounds.map((r) => r.round)]) {
       const btn = el(
         "button",
@@ -1316,46 +1499,30 @@ export function renderBriefView(
   }
   const roundLedger = renderUsageLedger(active.usage, active.duration_sec);
   if (roundLedger) summaryCard.appendChild(roundLedger);
-  summaryCard.appendChild(renderPipeline(task, approval, round));
+  const flow = summaryCard.appendChild(el("div", "brief-section brief-flow"));
+  flow.appendChild(renderPipeline(task, approval, round));
   if (isCurrent && isLive && task.kind !== "cli_exec") {
-    summaryCard.appendChild(renderTaskProgress(task.status, task.progress));
+    flow.appendChild(renderTaskProgress(task.status, task.progress));
   }
 
-  // Changed files chips: click name -> lazy Diff tab; click ↗ -> open source file in IDE aux pane
-  const files = active.changed_files || approval?.changed_files || [];
-  if (files.length) {
-    const fileSec = summaryCard.appendChild(el("div", "sub-block"));
-    fileSec.appendChild(el("div", "label", `变更文件（${files.length} 个：点文件名看 Diff，点 ↗ 打开源码）`));
-    const chips = fileSec.appendChild(el("div", "chip-row"));
-    for (const fp of files) {
-      const group = chips.appendChild(el("span", "file-chip-group"));
-      const diffBtn = el("button", "file-chip mono", fp);
-      diffBtn.type = "button";
-      diffBtn.title = `查看 ${fp} 的 Diff`;
-      diffBtn.addEventListener("click", () => {
-        state.inlineMode = false;
-        state.activeTab = "diff";
-        if (state.diffState) state.diffState.selectedFile = fp;
-        cb.onRerender();
-      });
-      group.appendChild(diffBtn);
 
-      const jumpBtn = el("button", "file-chip-jump", "↗");
-      jumpBtn.type = "button";
-      jumpBtn.title = `在侧边栏打开源码：${fp}`;
-      jumpBtn.addEventListener("click", () => void handleOpenFile(fp));
-      group.appendChild(jumpBtn);
-    }
-  }
-
-  const coderPanel = summaryCard.appendChild(el("section", "coder-summary-panel"));
-  coderPanel.appendChild(el("h3", "", "Coder 总结"));
+  const conclusion = summaryCard.appendChild(el("section", "brief-section brief-conclusion"));
+  conclusion.appendChild(el("h3", "brief-section-title", "执行结论"));
   renderRichSummary(
-    coderPanel.appendChild(el("div", "rich-text")),
+    conclusion.appendChild(el("div", "rich-text")),
     active.coder_summary || (isCurrent && !approval?.checkpoint_round && task.status !== "queued" && task.final_message) ||
       (isCurrent && task.status === "running" ? "正在执行中..." : "暂无输出总结。"),
     handleOpenFile
   );
+
+  const openDiff = (file?: string) => {
+    if (file) diffState.selectedFile = file;
+    state.inlineMode = false;
+    state.activeTab = "diff";
+    cb.onRerender();
+    document.getElementById("brief-tab-diff")?.focus({ preventScroll: true });
+  };
+  renderChangedFiles(summaryCard, files, openDiff, handleOpenFile);
 
   const checkScope = `${task.task_id}:${state.selectedRound}:${active.round}`;
   if (state.checkScope !== checkScope) {
@@ -1364,99 +1531,15 @@ export function renderBriefView(
   }
   renderChecksCard(summaryCard, task.task_id, active, state.checkOpen, cb.host, handleOpenFile, setNotice);
 
-  // Compact inline mode stops here with a quick "查看代码 Diff" CTA
   if (state.inlineMode) {
-    if (files.length || approval?.has_diff) {
-      const footer = root.appendChild(el("div", "inline-footer"));
-      const openDiff = el("button", "btn btn-sm", `展开代码 Diff（${files.length} 文件）`);
-      openDiff.type = "button";
-      openDiff.addEventListener("click", () => {
-        state.inlineMode = false;
-        state.activeTab = "diff";
-        cb.onRerender();
-      });
-      footer.appendChild(openDiff);
+    if (files.length || approval?.has_diff || payload.has_diff) {
+      const footer = panel.appendChild(el("div", "inline-footer"));
+      const label = files.length ? `展开代码 Diff（${files.length} 文件）` : "展开代码 Diff";
+      const button = footer.appendChild(iconButton("btn btn-sm", label, icons.code()));
+      button.addEventListener("click", () => openDiff());
     }
     return;
   }
 
-  // Full Brief Mode: Goal + Tabs (Timeline / Diff Stat / Lazy Diff)
-  renderGoal(root, spec.prompt, state, handleOpenFile);
-
-  const tabsBar = root.appendChild(el("div", "tabs-bar"));
-  const tabs: Array<[BriefViewState["activeTab"], string]> = [
-    ["timeline", "执行脉络与事件"],
-    ["stat", "变更统计"],
-    ["diff", `代码 Diff${files.length ? ` (${files.length})` : ""}`],
-  ];
-  for (const [key, label] of tabs) {
-    const btn = el("button", `tab-btn ${state.activeTab === key ? "active" : ""}`, label);
-    btn.type = "button";
-    btn.addEventListener("click", () => {
-      state.activeTab = key;
-      cb.onRerender();
-    });
-    tabsBar.appendChild(btn);
-  }
-
-  const tabBody = root.appendChild(el("section", "card"));
-  if (state.activeTab === "timeline") {
-    const metaRow = tabBody.appendChild(el("div", "pill-row"));
-    if (spec.repo_root) metaRow.appendChild(el("span", "pill mono muted", `repo: ${spec.repo_root}`));
-    if (task.worktree_branch) metaRow.appendChild(el("span", "pill mono muted", `branch: ${task.worktree_branch}`));
-    if (spec.allowed_paths) {
-      metaRow.appendChild(el("span", "pill muted", `allowed: ${spec.allowed_paths.join(", ") || "[]"}`));
-    }
-    if (spec.forbidden_paths?.length) {
-      metaRow.appendChild(el("span", "pill danger", `forbidden: ${spec.forbidden_paths.join(", ")}`));
-    }
-
-    if (task.steering_messages?.length) {
-      const steerSec = tabBody.appendChild(el("div", "sub-block"));
-      steerSec.appendChild(el("div", "label", `历史返工指引（${task.steering_messages.length} 次）`));
-      const ul = steerSec.appendChild(el("ul", "event-list"));
-      for (const s of task.steering_messages) {
-        ul.appendChild(el("li", "", `#${s.seq ?? ""} ${s.instruction || ""}`));
-      }
-    }
-
-    const evHead = tabBody.appendChild(el("div", "row-between sub-block"));
-    const events = task.events || [];
-    const filtered = state.showRawEvents ? events : events.filter((e) => !isRawEvent(e));
-    evHead.appendChild(
-      el("div", "label", `任务事件流（显示 ${filtered.length} / 总计 ${task.events_total ?? events.length}）`)
-    );
-    const rawToggle = el("button", "btn btn-sm", state.showRawEvents ? "隐藏原始流事件" : "显示原始流事件");
-    rawToggle.type = "button";
-    rawToggle.addEventListener("click", () => {
-      state.showRawEvents = !state.showRawEvents;
-      cb.onRerender();
-    });
-    evHead.appendChild(rawToggle);
-
-    const list = tabBody.appendChild(el("ul", "event-list"));
-    if (!filtered.length) {
-      list.appendChild(el("li", "muted", "暂无事件记录。"));
-    } else {
-      for (const ev of [...filtered].reverse().slice(0, 60)) {
-        const li = list.appendChild(el("li", "event-item"));
-        li.appendChild(el("span", "mono muted", formatTime(ev.timestamp)));
-        li.appendChild(el("span", "pill mono muted", ev.event_type || "event"));
-        li.appendChild(el("span", "", ev.message || ""));
-      }
-    }
-  } else if (state.activeTab === "stat") {
-    const statText = approval?.diff_stat || active.diff_stat || "";
-    if (statText) {
-      tabBody.appendChild(el("pre", "raw-pre", statText));
-    } else {
-      tabBody.appendChild(el("div", "empty-box", "当前任务未附带 Diff Stat。"));
-    }
-  } else if (state.activeTab === "diff" && state.diffState) {
-    renderLazyDiffPanel(tabBody, state.diffState, cb.rpc, cb.onRerender, {
-      host: cb.host,
-      repoRoot,
-      onNotice: setNotice,
-    });
-  }
+  renderGoal(panel, spec.prompt, state, handleOpenFile);
 }
