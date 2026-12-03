@@ -8,6 +8,7 @@ const { descendants, harness } = require('./dom_harness.cjs');
 
 function mcpHarness(bundle, task, {
   hostContext = {}, hostCapabilities = {}, dashboardTasks = [task],
+  clipboard,
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
   getBrief = () => ({ view: 'brief', task }),
   getDiff = () => ({}),
@@ -72,6 +73,7 @@ function mcpHarness(bundle, task, {
   Object.assign(context, {
     URL, AbortController, TextDecoder, requestAnimationFrame() {},
     ResizeObserver: class { observe() {} },
+    navigator: { clipboard },
     console: { ...console, debug() {} },
   });
   const outgoing = [];
@@ -627,7 +629,7 @@ test('Brief keeps the live stream above running and queued overviews and moves f
   const midnight = new Date(2026, 10, 28, 0, 1, 2).getTime() / 1000;
   const task = {
     task_id: 'pr-activity', worktree_branch: 'task/activity',
-    cli_spec: { repo_root: '/repo', allowed_paths: ['src/'], forbidden_paths: ['assets/'] },
+    cli_spec: { repo_root: '/repo', allowed_paths: ['src/', 'lib/<entry>'], forbidden_paths: ['assets/'] },
     steering_messages: [{ seq: 1, instruction: '补充说明' }],
     live_activity: { recent: [{ kind: 'read', source: 'coder', seq: 1, summary: '检查源码', ts: timestamp }] },
     events: [
@@ -644,7 +646,8 @@ test('Brief keeps the live stream above running and queued overviews and moves f
       approval_id: 'approval-pr', is_pending: pending, status: pending ? 'pending' : 'approved',
       resolution_source: 'mcp_app_ui', escalation_reason: '需人工核对',
     };
-    app.result({ view: 'brief', task: { ...task, status, approval } });
+    const live_activity = { ...task.live_activity, current_action: live ? '正在检查文件' : '检查源码' };
+    app.result({ view: 'brief', task: { ...task, status, approval, live_activity } });
     await app.flush();
     const panel = app.document.getElementById('brief-panel');
     assert.equal(byClass(panel, 'live-activity').length, Number(live));
@@ -661,9 +664,18 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.ok(app.document.getElementById('brief-panel').classList.contains('brief-activity-tab'));
     const [activity] = byClass(app.root, 'live-activity');
     assert.match(activity.textContent, /实时活动流.*检查源码/);
+    assert.deepEqual(byClass(activity, 'live-action').map(action => action.textContent), live ? ['正在检查文件'] : []);
+    assert.equal(activity.textContent.match(/检查源码/g).length, 1);
     assert.equal(byClass(activity, 'live-event-rail').length, 1);
     assert.equal(byClass(app.root, 'brief-overview').length, 0);
     assert.match(app.root.textContent, /工作区契约.*repo.*\/repo.*branch.*task\/activity.*allowed.*src\/.*forbidden.*assets\//);
+    const [allowed, forbidden] = byClass(app.root, 'contract-paths');
+    assert.deepEqual(allowed.children.map(chip => [chip.className, chip.textContent]), [
+      ['contract-path-chip mono', 'src/'], ['contract-path-chip mono', 'lib/<entry>'],
+    ]);
+    assert.deepEqual(forbidden.children.map(chip => [chip.className, chip.textContent]), [
+      ['contract-path-chip mono is-forbidden', 'assets/'],
+    ]);
     assert.match(app.root.textContent, /历史返工指引.*补充说明.*任务事件流.*已入队/);
     const [row] = byClass(app.root, 'event-item');
     const [time, type, message] = row.children;
@@ -681,6 +693,37 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.equal(rawRow.firstChild.title, '2026-11-28 00:01:02');
     app.button('隐藏原始流事件').fire('click');
     assert.doesNotMatch(app.root.textContent, /CLI event #1/);
+  }
+});
+
+test('Brief activity colors event pills and renders empty contract path arrays as chips', async () => {
+  const typesByTone = {
+    ok: ['completed', 'approval_granted', 'auto_approved', 'precheck_completed', 'host_verify_completed', 'commit_preflight_completed'],
+    warn: ['waiting_for_approval', 'rework_requested', 'auto_rework', 'round_rolled_back'],
+    danger: ['failed', 'cancelled', 'merge_failed', 'approval_rejected'],
+    info: ['started', 'queued'],
+    muted: ['custom_event', undefined],
+  };
+  const cases = Object.entries(typesByTone).flatMap(([tone, types]) => types.map(type => [type, tone]));
+  const task = {
+    task_id: 'activity-tones', status: 'completed', cli_spec: { allowed_paths: [], forbidden_paths: [] },
+    events: cases.map(([event_type]) => ({ event_type })),
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-activity').fire('click');
+
+  const rows = byClass(app.root, 'event-item');
+  assert.deepEqual(rows.map(row => {
+    const [, pill] = row.children;
+    return [pill.textContent, pill.className];
+  }), cases.reverse().map(([type, tone]) => [type ?? 'event', `pill mono ${tone}`]));
+  const paths = byClass(app.root, 'contract-paths');
+  assert.equal(paths.length, 2);
+  for (const group of paths) {
+    assert.deepEqual(group.children.map(chip => [chip.className, chip.textContent]), [['contract-path-chip mono', '[]']]);
   }
 });
 
@@ -881,7 +924,37 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
   assert.equal(pills()[3], 'reviewer · older-review-model');
 });
 
-test('Brief header adds a reviewer pill only when review metadata supports it', async () => {
+test('Brief header copies the task ID and shows a success or warning toast', async () => {
+  const task = { task_id: 'copy-<task>', label: '复制任务编号', status: 'completed' };
+  const copied = [];
+  for (const [clipboard, tone, message] of [
+    [{ async writeText(text) { copied.push(text); } }, 'ok', `已复制任务 ID：${task.task_id}`],
+    [undefined, 'warn', '当前环境不支持剪贴板，请手动复制任务 ID。'],
+    [{ async writeText() { throw new Error('Clipboard permission denied'); } }, 'warn', '复制失败，请手动复制任务 ID。'],
+  ]) {
+    const app = mcpHarness(bundle, task, { clipboard });
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+
+    const [button] = byClass(app.root, 'brief-copy-id');
+    assert.equal(button.tag, 'button');
+    assert.equal(button.type, 'button');
+    assert.equal(button.className, 'pill mono muted brief-copy-id');
+    assert.equal(button.title, '点击复制任务 ID');
+    assert.equal(button.getAttribute('aria-label'), `复制任务 ID：${task.task_id}`);
+    assert.equal(button.textContent, task.task_id);
+    assertLineIcon(button.firstChild);
+    button.fire('click');
+    await app.flush();
+    const [toast] = byClass(app.root, 'toast-banner');
+    assert.ok(toast.classList.contains(`tone-${tone}`));
+    assert.equal(byClass(toast, 'toast-message')[0].textContent.trim(), message);
+  }
+  assert.deepEqual(copied, [task.task_id]);
+});
+
+test('Brief header adds reviewer metadata only when review data supports it', async () => {
   const task = { task_id: 'header-review', kind: 'cli_exec', status: 'completed' };
   const coder = { role: 'coder', model: 'coder-model' };
   const standalone = { role: 'reviewer', model: 'review-model', effort: 'high', sandbox: 'read-only' };
@@ -904,6 +977,7 @@ test('Brief header adds a reviewer pill only when review metadata supports it', 
     await app.flush();
     const [header] = byClass(app.root, 'top-bar');
     assert.deepEqual(byClass(header, 'pill').map(pill => pill.textContent), ['已完成', task.task_id, ...expected]);
+    assert.deepEqual(byClass(header, 'brief-role-meta').map(pill => pill.textContent), expected);
   }
 });
 
@@ -912,7 +986,7 @@ test('Brief live activity renders one SVG rail node and a trailing 24-hour time 
     ['message', '消息', 'coder', 'Coder', '执行命令 后继续查看任务'],
     ['command', '命令', 'coder', 'Coder', 'git status --short'],
     ['command', '命令', 'coder', 'Coder', '执行命令 git status --short', true],
-    ['command', '命令', 'coder', 'Coder', '命令结束 git status --short'],
+    ['command', '命令', 'coder', 'Coder', '命令结束 git diff --check'],
     ['edit', '编辑', 'coder', 'Coder', '更新说明'],
     ['read', '读取', 'coder', 'Coder', '查看说明'],
     ['search', '搜索', 'coder', 'Coder', '查找活动记录'],
@@ -977,6 +1051,51 @@ test('Brief live activity renders one SVG rail node and a trailing 24-hour time 
   assert.equal(new Set(paths.values()).size, 7);
 });
 
+test('Brief activity pairs adjacent matching commands and only shows valid durations', async () => {
+  const command = (seq, summary, ts, source = 'coder', target = null) => ({ kind: 'command', seq, summary, ts, source, target });
+  const recent = [
+    command(1, '执行命令 git status', 0),
+    command(3, '执行命令 echo test', 5, 'reviewer'),
+    command(2, '命令结束 git status', 1.8),
+    command(4, '命令结束 echo test', 6),
+    command(5, '执行命令 git diff', 8),
+    { kind: 'message', seq: 6, summary: '处理中', ts: 9, source: 'coder' },
+    command(7, '命令结束 git diff', 10),
+    command(8, '执行命令 npm test…', 12, 'reviewer', 'npm test -- --runInBand'),
+    command(9, '命令结束 npm test -- …', 14.25, 'reviewer', 'npm test -- --runInBand'),
+    command(10, '执行命令 git log', 17),
+    command(11, '命令结束 git log', 16),
+    command(12, '执行命令 git show', null),
+    command(13, '命令结束 git show', 18),
+  ];
+  const task = { task_id: 'paired-activity', status: 'completed', live_activity: { current_action: '命令结束 git show', recent } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-activity').fire('click');
+  const [activity] = byClass(app.root, 'live-activity');
+  assert.equal(byClass(activity, 'live-action').length, 0);
+  const rows = byClass(activity, 'live-event');
+  assert.deepEqual(rows.map(row => [
+    byClass(row, 'live-event-summary')[0].textContent,
+    byClass(row, 'live-event-duration')[0]?.textContent ?? null,
+    row.classList.contains('is-command-start'),
+  ]), [
+    ['git show', null, false],
+    ['git log', null, false],
+    ['npm test -- --runInBand', '2.3s', false],
+    ['命令结束 git diff', null, false],
+    ['处理中', null, false],
+    ['执行命令 git diff', null, true],
+    ['命令结束 echo test', null, false],
+    ['执行命令 echo test', null, true],
+    ['git status', '1.8s', false],
+  ]);
+  assert.ok(byClass(activity, 'live-event-duration').every(duration => duration.classList.contains('mono')));
+  assert.equal(byClass(rows[0], 'live-event-time')[0].textContent, new Date(18_000).toTimeString().slice(0, 8));
+});
+
 test('Brief live activity formats local midnight and Unix epoch, with a dash for unavailable times', async () => {
   const midnight = new Date(2026, 10, 27, 0, 1, 2).getTime() / 1000;
   const cases = [midnight, 0, null, undefined, NaN, Infinity, 1e13];
@@ -1003,6 +1122,8 @@ test('Brief activity CSS keeps separate stream heights and wraps narrow event me
   assert.match(css, /\.brief-activity-tab \.live-event-list\s*\{\s*max-height: 30rem;/);
   assert.match(css, /\.live-event\.is-command-start\s*\{\s*opacity: 0\.68;/);
   assert.match(css, /\.live-event\.is-command-start:hover\s*\{\s*opacity: 1;/);
+  assert.match(css, /\.brief-meta \.pill\.brief-role-meta\s*\{[^}]*background: transparent;/);
+  assert.match(css, /\.contract-path-chip\.is-forbidden\s*\{[^}]*color: var\(--danger-text\);/);
   assert.match(css, /\.event-item\s*\{[^}]*grid-template-columns: auto auto minmax\(0, 1fr\);/);
   assert.match(css, /@media \(width >= 640px\)\s*\{\s*\.event-item\s*\{\s*grid-template-columns: 8ch minmax\(156px, auto\) minmax\(0, 1fr\);\s*\}\s*\.event-item > \.pill\s*\{\s*justify-self: start;/);
   assert.match(css, /@media \(width < 480px\)\s*\{[^}]*grid-template-columns: auto minmax\(0, 1fr\);/);
@@ -2339,7 +2460,14 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
   running.live_activity = { phase: 'coding', phase_started_at: updatedAt };
   Object.assign(completed, {
     title: 'polish(mcp-app): 优化历史列表',
-    final_message: '  ## **【通过】**\r\n- 更新 `src/main.ts`\n  1. __核对__ <内容>  ',
+    final_message: [
+      '  ## **【通过】**',
+      '- 更新 [`src/main.ts`](https://example.test/src_(new)/main.ts)',
+      '  1. __核对__ <内容>',
+      '| 检查 | 结果 |',
+      '| :--- | ---: |',
+      '| [单测](/results) |   通过 |',
+    ].join('\r\n'),
     approval: { changed_files: ['a', 'b', 'c', 'd', 'e'] },
     rounds: [{ changed_files: ['older'] }],
   });
@@ -2416,7 +2544,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
       assertLineIcon(status.firstChild);
       const [summary] = byClass(card, 'task-excerpt');
       assert.deepEqual(main.children, [...byClass(card, 'ctype'), heading, summary]);
-      assert.equal(summary.textContent, task === completed ? '【通过】 更新 src/main.ts 核对 <内容>' : '执行摘要');
+      assert.equal(summary.textContent, task === completed ? '【通过】 更新 src/main.ts 核对 <内容> 检查 结果 单测 通过' : '执行摘要');
       assert.equal(summary.children.length, 0);
       assert.equal(byClass(card, 'task-title-chevron').length, 0);
       assert.equal(byClass(card, 'task-id').length, 0);
@@ -2639,6 +2767,9 @@ test('Dashboard CSS keeps history times aligned and moves recovery actions below
   assert.match(css, /@media \(width < 640px\)\s*\{\s*\.history-main \.task-excerpt\s*\{\s*display:\s*none;/);
   assert.match(css, /\.history-row > \.task-card-actions\s*\{[^}]*grid-column:\s*2 \/ -1;[^}]*grid-row:\s*2;[^}]*justify-content:\s*flex-start;/);
   assert.match(css, /\.history-row:is\(:hover, :focus-within\)\s*\{\s*background:\s*var\(--surface-hover\);/);
+  assert.match(css, /\bbody\s*\{[^}]*font-variant-numeric: tabular-nums;/);
+  assert.match(css, /\.seg-count\s*\{[^}]*font-variant-numeric: tabular-nums;/);
+  assert.match(css, /\.seg-tab\[aria-pressed="true"\], \.brief-rounds \.chip-btn\.active\s*\{\s*box-shadow: var\(--rim\), 0 1px 2px light-dark\(/);
 });
 
 test('Dashboard translates known history reasons and keeps other error messages', async () => {

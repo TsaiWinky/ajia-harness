@@ -89,8 +89,11 @@ function getTaskPreview(task: DashboardTask) {
 
 function cleanHistoryExcerpt(text: string): string {
   const excerpt = text
+    .replace(/^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$/gm, "")
     .replace(/^[ \t]*(?:#{1,6}|[-+*>]|\d+[.)])[ \t]+/gm, "")
+    .replace(/!?\[([^\[\]\r\n]+)\]\((?:<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))*)\)/g, "$1")
     .replace(/\*\*|__|`/g, "")
+    .replace(/\\?\|/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return HISTORY_EXCERPT_LABELS.get(excerpt) ?? excerpt;

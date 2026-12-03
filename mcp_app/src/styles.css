@@ -153,7 +153,29 @@ button, input, textarea, select {
   font-weight: 550;
   line-height: 1.45;
 }
-.brief-meta .pill.muted { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.brief-meta .pill.brief-copy-id {
+  gap: 4px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  cursor: pointer;
+}
+
+.brief-meta .brief-copy-id:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.brief-copy-id > svg {
+  flex: none;
+  width: 11px;
+  height: 11px;
+}
+
+.brief-meta .pill.brief-role-meta {
+  padding-inline: 3px;
+  background: transparent;
+  color: var(--meta-text);
+  font-weight: 500;
+}
 
 .icon-label {
   display: inline-flex;
@@ -574,9 +596,14 @@ button, input, textarea, select {
   color: var(--text);
 }
 
+.seg-tab[aria-pressed="true"], .brief-rounds .chip-btn.active {
+  box-shadow: var(--rim), 0 1px 2px light-dark(rgba(16, 24, 40, 0.08), rgba(0, 0, 0, 0.35));
+}
+
 .seg-count {
   color: var(--meta-text);
   font: 12px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .seg-count:is(.tone-warn, .tone-info) {
@@ -985,6 +1012,18 @@ button, input, textarea, select {
 .live-event-summary.is-command {
   color: var(--secondary-text);
   font-size: 13px;
+}
+
+.live-event-duration {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--secondary-text);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .live-event-time {
@@ -1623,6 +1662,28 @@ button, input, textarea, select {
 }
 
 .brief-contract dd { margin: 0; }
+.contract-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.contract-path-chip {
+  max-width: 100%;
+  padding: 0 5px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--secondary-text);
+  font-size: 12px;
+}
+
+.contract-path-chip.is-forbidden {
+  border-color: color-mix(in srgb, var(--danger-border) 25%, var(--hairline));
+  background: color-mix(in srgb, var(--danger-bg) 55%, var(--surface));
+  color: var(--danger-text);
+}
+
 .brief-activity-card .row-between { padding-bottom: 6px; }
 .brief-activity-card .row-between .brief-section-title { margin: 0; }
 .brief-activity-card > .brief-section:first-child {

@@ -56,6 +56,24 @@ const ACTIVITY_SOURCES: Record<LiveActivityItem["source"], string> = {
   reviewer: "Reviewer",
   system: "系统",
 };
+const TASK_EVENT_TONES = new Map([
+  ["completed", "ok"],
+  ["approval_granted", "ok"],
+  ["auto_approved", "ok"],
+  ["precheck_completed", "ok"],
+  ["host_verify_completed", "ok"],
+  ["commit_preflight_completed", "ok"],
+  ["waiting_for_approval", "warn"],
+  ["rework_requested", "warn"],
+  ["auto_rework", "warn"],
+  ["round_rolled_back", "warn"],
+  ["failed", "danger"],
+  ["cancelled", "danger"],
+  ["merge_failed", "danger"],
+  ["approval_rejected", "danger"],
+  ["started", "info"],
+  ["queued", "info"],
+]);
 
 const ACTIVITY_ICON_PATHS: Record<LiveActivityItem["kind"], string> = {
   message: "M4 2.5h8A2.5 2.5 0 0 1 14.5 5v4a2.5 2.5 0 0 1-2.5 2.5H6l-3 2.75v-3A2.5 2.5 0 0 1 1.5 9V5A2.5 2.5 0 0 1 4 2.5Z",
@@ -270,9 +288,25 @@ function renderActivityIcon(kind: LiveActivityItem["kind"]): SVGSVGElement {
   return svg;
 }
 
+function pairActivityCommand(end: LiveActivityItem, start?: LiveActivityItem) {
+  if (end.kind !== "command" || start?.kind !== "command" || end.source !== start.source) return null;
+  const endBody = /^命令结束 (\S.*)$/.exec(end.summary)?.[1];
+  const startBody = /^执行命令 (\S.*)$/.exec(start.summary)?.[1];
+  if (!endBody || !startBody) return null;
+  const sharedTarget = end.target && end.target === start.target ? end.target : null;
+  if (endBody !== startBody && !sharedTarget) return null;
+
+  const duration = end.ts - start.ts;
+  return {
+    text: sharedTarget ?? startBody,
+    duration: Number.isFinite(end.ts) && Number.isFinite(start.ts) && Number.isFinite(duration) && duration >= 0
+      ? duration : null,
+  };
+}
+
 function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   const activity = task.live_activity;
-  const recent = activity?.recent || [];
+  const recent = [...(activity?.recent ?? [])].sort((a, b) => b.seq - a.seq);
   const card = el("section", "card live-activity");
   const top = card.appendChild(el("div", "row-between"));
   top.appendChild(el("h2", "card-title", "实时活动流"));
@@ -282,15 +316,21 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   const clock = isLive ? renderPhaseClock(activity?.phase_started_at) : null;
   if (clock) status.appendChild(clock);
 
-  const action = activity?.current_action || (!isLive ? recent.at(-1)?.summary : null);
-  if (action) card.appendChild(el("p", "live-action", action));
+  const action = activity?.current_action;
+  const firstCommand = recent.length ? pairActivityCommand(recent[0], recent[1]) : null;
+  if (action && (isLive || (action !== recent[0]?.summary && action !== firstCommand?.text))) {
+    card.appendChild(el("p", "live-action", action));
+  }
   if (!recent.length) {
     card.appendChild(el("p", "live-action muted", "等待活动上报"));
     return card;
   }
   const list = card.appendChild(el("ol", "live-event-list"));
   list.setAttribute("aria-label", "最近活动，最新在前");
-  for (const item of [...recent].sort((a, b) => b.seq - a.seq)) {
+  for (let index = 0; index < recent.length; index += 1) {
+    const item = recent[index];
+    const command = index === 0 ? firstCommand : pairActivityCommand(item, recent[index + 1]);
+    if (command) index += 1;
     const kind = Object.hasOwn(ACTIVITY_LABELS, item.kind) ? item.kind : null;
     const label = kind ? ACTIVITY_LABELS[kind] : "活动";
     const source = Object.hasOwn(ACTIVITY_SOURCES, item.source) ? ACTIVITY_SOURCES[item.source] : item.source;
@@ -305,8 +345,11 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
 
     const detail = row.appendChild(el("span", "live-event-detail"));
     detail.appendChild(el("span", `live-event-source${item.source === "reviewer" ? " is-reviewer" : ""}`, source));
-    const summary = detail.appendChild(el("span", `live-event-summary${kind === "command" ? " mono is-command" : ""}`, item.summary));
+    const summary = detail.appendChild(el("span", `live-event-summary${kind === "command" ? " mono is-command" : ""}`, command?.text ?? item.summary));
     if (item.target) summary.title = item.target;
+    if (command?.duration != null) {
+      detail.appendChild(el("span", "live-event-duration mono", `${command.duration.toFixed(1)}s`));
+    }
 
     const time = row.appendChild(el("time", "live-event-time muted mono", formatTime24(item.ts)));
     const fullTime = formatFullDateTime(item.ts);
@@ -1197,15 +1240,25 @@ function renderActivityTab(
   const contract = [
     ["repo", spec.repo_root],
     ["branch", task.worktree_branch],
-    ["allowed", spec.allowed_paths && (spec.allowed_paths.join(", ") || "[]")],
-    ["forbidden", spec.forbidden_paths && (spec.forbidden_paths.join(", ") || "[]")],
-  ].filter(([, value]) => value);
-  if (contract.length) {
+    ["allowed", spec.allowed_paths],
+    ["forbidden", spec.forbidden_paths],
+  ] as const;
+  const contractFields = contract.filter(([, value]) => value);
+  if (contractFields.length) {
     const section = tabBody.appendChild(el("section", "workspace-contract"));
     section.appendChild(el("h2", "brief-section-title", "工作区契约"));
     const fields = section.appendChild(el("dl", "brief-contract mono"));
-    for (const [name, value] of contract) {
-      fields.append(el("dt", "muted", name), el("dd", "", value));
+    for (const [name, value] of contractFields) {
+      fields.appendChild(el("dt", "muted", name));
+      if (Array.isArray(value)) {
+        const paths = fields.appendChild(el("dd", "contract-paths"));
+        const tone = name === "forbidden" && value.length ? " is-forbidden" : "";
+        for (const path of value.length ? value : ["[]"]) {
+          paths.appendChild(el("span", `contract-path-chip mono${tone}`, path));
+        }
+      } else {
+        fields.appendChild(el("dd", "", value));
+      }
     }
   }
 
@@ -1241,7 +1294,8 @@ function renderActivityTab(
       const time = li.appendChild(el("time", "mono muted", formatTime24(ev.timestamp)));
       const fullTime = formatFullDateTime(ev.timestamp);
       if (fullTime) time.title = fullTime;
-      li.appendChild(el("span", "pill mono muted", ev.event_type || "event"));
+      const type = ev.event_type || "event";
+      li.appendChild(el("span", `pill mono ${TASK_EVENT_TONES.get(type) ?? "muted"}`, type));
       li.appendChild(el("span", "", ev.message || ""));
     }
   }
@@ -1420,9 +1474,26 @@ export function renderBriefView(
   heading.title = title;
   const subPills = titleWrap.appendChild(el("div", "pill-row brief-meta"));
   subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
-  subPills.appendChild(el("span", "pill mono muted", task.task_id));
+  const copyId = subPills.appendChild(el("button", "pill mono muted brief-copy-id", task.task_id));
+  copyId.type = "button";
+  copyId.title = "点击复制任务 ID";
+  copyId.setAttribute("aria-label", `复制任务 ID：${task.task_id}`);
+  copyId.appendChild(icons.copy());
+  copyId.addEventListener("click", async () => {
+    try {
+      const copy = navigator.clipboard?.writeText?.(task.task_id);
+      if (!copy) {
+        setNotice("warn", "当前环境不支持剪贴板，请手动复制任务 ID。");
+        return;
+      }
+      await copy;
+      setNotice("ok", `已复制任务 ID：${task.task_id}`);
+    } catch {
+      setNotice("warn", "复制失败，请手动复制任务 ID。");
+    }
+  });
   const agentTag = [spec.role, spec.model || spec.agent, spec.effort].filter(Boolean).join(" · ");
-  if (agentTag) subPills.appendChild(el("span", "pill muted", agentTag));
+  if (agentTag) subPills.appendChild(el("span", "pill muted brief-role-meta", agentTag));
   if (spec.role !== "reviewer") {
     const hasReviewerModel = (review?: AiReview | null) => Boolean(review?.reviewer_model || review?.model);
     const review = [active.ai_review, task.ai_review].find(hasReviewerModel)
@@ -1437,7 +1508,7 @@ export function renderBriefView(
       const reviewerRole = (typeof role === "string" && role.trim()) || "reviewer";
       const reviewerEffort = review?.reviewer_effort || review?.effort;
       const reviewerTag = [reviewerRole, reviewerModel, reviewerEffort].filter(Boolean).join(" · ");
-      subPills.appendChild(el("span", "pill muted", reviewerTag));
+      subPills.appendChild(el("span", "pill muted brief-role-meta", reviewerTag));
     }
   }
   if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));

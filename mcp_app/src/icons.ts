@@ -23,6 +23,7 @@ function lineIcon(d: string): SVGSVGElement {
 const circle = "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0Z";
 
 export const trash = () => lineIcon("M2.5 4.5h11m-7.5 0V2.5h4v2M4 4.5l.65 9h6.7l.65-9M7 7v3.5M9 7v3.5");
+export const copy = () => lineIcon("M6.5 5.5H12a1.5 1.5 0 0 1 1.5 1.5v5.5A1.5 1.5 0 0 1 12 14H6.5A1.5 1.5 0 0 1 5 12.5V7a1.5 1.5 0 0 1 1.5-1.5ZM2.5 10V3.5A1.5 1.5 0 0 1 4 2h6.5");
 export const refresh = () => lineIcon("M13.5 6A5.8 5.8 0 0 0 3 4.8L2 6m0-3v3h3m-2.5 4a5.8 5.8 0 0 0 10.5 1.2l1-1.2m0 3v-3h-3");
 export const search = () => lineIcon("M11 6.75a4.25 4.25 0 1 1-8.5 0 4.25 4.25 0 1 1 8.5 0ZM10 10l3.5 3.5");
 export const chevronRight = () => lineIcon("m6 3.75 4.25 4.25L6 12.25");
