@@ -293,6 +293,45 @@ test('Brief Diff totals handle one-sided changes and skip unrecognized or count-
   }
 });
 
+test('Brief Diff shows archive warnings only for the affected selection and copies its patch', async () => {
+  const changed_files = ['icons.ts', 'large.ts', 'missing.ts'];
+  const task = { task_id: 'archive-preview', status: 'completed', approval: { changed_files } };
+  const copied = [];
+  const app = mcpHarness(bundle, task, {
+    clipboard: { async writeText(text) { copied.push(text); } },
+    getDiff({ file_path }) {
+      const missing = file_path === 'missing.ts';
+      const parsedFiles = file_path ? [file_path] : changed_files.slice(0, 2);
+      return {
+        archive_status: file_path === 'large.ts' ? 'partial' : missing ? 'missing' : 'complete',
+        diff: missing ? '' : `patch:${file_path ?? 'all'}`,
+        truncated: !file_path || file_path === 'large.ts',
+        parsed_diff: { files: missing ? [] : parsedFiles.map(path => ({ path, status: 'modified', hunks: [] })) },
+      };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+  assert.doesNotMatch(app.root.textContent, /已截断|可能不完整/);
+  app.button('复制 Diff').fire('click');
+  await app.flush();
+  assert.deepEqual(copied, ['patch:icons.ts']);
+
+  app.button('large.ts').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /此文件 Diff 可能不完整/);
+  app.button('missing.ts').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /归档中未保留此文件的 Diff/);
+  assert.equal(app.button('复制 Diff').disabled, true);
+  app.button('全部').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /已截断显示。可在上方切换文件/);
+});
+
 test('Brief Diff stat preserves commit notes and selects the matching text, binary, or renamed file', async () => {
   const notes = 'Commits on branch (2):\n123abcd change text\n234bcde rename the file';
   const files = ['src/main.ts', 'assets/icon.bin', 'src/old.ts', 'src/new.ts', 'src/文件.ts', 'very/long/path/other.ts'];
@@ -1231,6 +1270,39 @@ test('Brief live activity renders one SVG rail node and a trailing 24-hour time 
   }
   assert.equal(paths.get('unknown'), paths.get('tool'));
   assert.equal(new Set(paths.values()).size, 7);
+});
+
+test('Brief activity shortens worktree paths and folds only adjacent matching edits', async () => {
+  const worktree_path = `/checkout/${'long-directory/'.repeat(8)}worktree`;
+  const target = `${worktree_path}/src/code.ts`;
+  const external = `${worktree_path}-other/src/code.ts`;
+  const summary = `修改文件 ${target}`.slice(0, 119) + '…';
+  const edit = (seq, ts, fields = {}) => ({ seq, ts, source: 'coder', kind: 'edit', summary, target, ...fields });
+  const recent = [
+    edit(1, 12.1), edit(2, 12.5), edit(3, 12.6, { source: 'reviewer' }),
+    edit(4, 12.8), edit(5, 13.1),
+    edit(6, 13.3, { kind: 'read', summary: `Read ${external}`, target: external }),
+    edit(7, 13.4, { summary: `编辑 ${target} 等 3 个文件` }),
+    edit(8, 13.5, { summary: `编辑 ${target} 等 3 个文件` }),
+  ];
+  const task = { task_id: 'compact-activity', status: 'running', worktree_path,
+    live_activity: { phase: 'coding', recent, current_action: recent.at(-1).summary } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const [activity] = byClass(app.root, 'live-activity');
+  const rows = byClass(activity, 'live-event');
+  assert.equal(rows.length, 7);
+  const [deduplicated] = byClass(activity, 'live-event-repeat');
+  assert.equal(deduplicated.textContent, '×2');
+  assert.equal(byClass(activity, 'live-event-repeat').length, 1);
+  const [shortPath] = byClass(rows.at(-1), 'live-event-summary');
+  assert.equal(shortPath.textContent, '修改文件 src/code.ts');
+  assert.equal(shortPath.title, target);
+  assert.equal(byClass(rows[2], 'live-event-summary')[0].textContent, `Read ${external}`);
+  assert.equal(byClass(activity, 'live-action')[0].textContent, '编辑 src/code.ts 等 3 个文件');
 });
 
 test('Brief activity pairs adjacent matching commands and only shows valid durations', async () => {
@@ -2757,7 +2829,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     const buttons = descendants(card).filter(node => node.tag === 'button');
     const [actions] = byClass(card, 'task-card-actions');
     const canRecover = task.status === 'failed' || task.status === 'cancelled';
-    assert.deepEqual(buttons.map(button => button.textContent.trim()), canRecover ? ['Retry', 'Resume'] : []);
+    assert.deepEqual(buttons.map(button => button.textContent.trim()), canRecover ? ['重新执行', '继续执行'] : []);
     assert.ok(buttons.every(button => button.type === 'button'));
     assert.deepEqual(actions?.children, canRecover ? buttons : undefined);
   }
@@ -2999,7 +3071,35 @@ test('Dashboard translates known history reasons and keeps other error messages'
   assert.deepEqual(rows.map(row => byClass(row, 'task-excerpt')[0].textContent), cases.map(([, , text]) => text));
 });
 
-test('Dashboard Retry and Resume handle clicks and keyboard activation without opening a brief', async () => {
+test('Dashboard translates review report fields while keeping the report and existing search terms', async () => {
+  const legacy = '结论。 `verdict="rework"`, risk_level="medium", tests_passed=false。发现缺陷。';
+  const tasks = [
+    { task_id: 'legacy-review', label: 'review: 历史任务', final_message: legacy },
+    { task_id: 'structured-review', cli_spec: { role: 'reviewer' }, final_message: '检查完成。',
+      ai_review: { verdict: 'rework', risk_level: 'high', tests_passed: false },
+      rounds: [{ ai_review: { verdict: 'approve', risk_level: 'low', tests_passed: true } }] },
+    { task_id: 'other-task', label: '文档示例', final_message: legacy },
+  ].map(task => ({ ...task, status: 'completed' }));
+  const app = mcpHarness(bundle, tasks[0]);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+  const summaries = () => byClass(app.root, 'task-excerpt').map(node => node.textContent);
+  assert.deepEqual(summaries(), [
+    '结论。 建议返工 · 中风险 · 测试未通过。发现缺陷。',
+    '建议批准 · 低风险 · 测试通过 · 检查完成。',
+    legacy.replaceAll('`', ''),
+  ]);
+  const [search] = byClass(app.root, 'search-input');
+  search.value = '测试未通过';
+  search.fire('input');
+  assert.equal(summaries().length, 1);
+  search.value = 'risk_level';
+  search.fire('input');
+  assert.equal(summaries().length, 2);
+});
+
+test('Dashboard recovery buttons handle clicks and keyboard activation without opening a brief', async () => {
   const tasks = [
     { task_id: 'failed', kind: 'cli_exec', status: 'failed', worktree_path: '/worktree' },
     { task_id: 'cancelled', kind: 'cli_exec', status: 'cancelled', thread_id: 'thread' },
@@ -3018,8 +3118,8 @@ test('Dashboard Retry and Resume handle clicks and keyboard activation without o
 
   for (const task of tasks) {
     for (const [label, name, args] of [
-      ['Retry', 'app_retry_task', { task_id: task.task_id }],
-      ['Resume', 'app_resume_task', { task_id: task.task_id, instruction: null }],
+      ['重新执行', 'app_retry_task', { task_id: task.task_id }],
+      ['继续执行', 'app_resume_task', { task_id: task.task_id, instruction: null }],
     ]) {
       for (const trigger of ['click', 'Enter', ' ']) {
         const card = byClass(app.root, 'task-card').find(node => node.dataset.taskId === task.task_id);

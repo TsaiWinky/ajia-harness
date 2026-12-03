@@ -28,7 +28,7 @@ from .cli_orchestrator import (
     CliTaskDispatcher, WorktreeManager, load_roles, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
 from .task_engine import ROLLBACK_VERSION_CONFLICT, TaskEngine
-from .diff_parser import parse_unified_diff
+from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 
 WEB_DIR = BASE_DIR / "web"
@@ -524,26 +524,12 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     self._send_json(HTTPStatus.OK, result)
                 elif want_parsed and mode == "diff" and (rec.get("approval") or {}).get("diff_preview") is not None:
                     apr = rec["approval"]
-                    preview = apr.get("diff_preview") or ""
-                    changed = apr.get("changed_files") or []
-                    parsed_diff = parse_unified_diff(preview, changed)
-                    if file_path:
-                        parsed_diff = {
-                            **parsed_diff,
-                            "files": [f for f in parsed_diff["files"] if f["path"] == file_path or f.get("old_path") == file_path],
-                        }
-                        parsed_diff["total_files"] = len(parsed_diff["files"])
-                        parsed_diff["total_additions"] = sum(f["additions"] for f in parsed_diff["files"])
-                        parsed_diff["total_deletions"] = sum(f["deletions"] for f in parsed_diff["files"])
                     self._send_json(HTTPStatus.OK, {
                         "task_id": task_id,
                         "mode": "diff",
-                        "file_path": file_path,
-                        "changed_files": changed,
-                        "diff": preview[offset:offset + max_chars],
-                        "truncated": len(preview) > offset + max_chars or bool(parsed_diff.get("truncated")),
-                        "source": "approval_preview_fallback",
-                        "parsed_diff": parsed_diff,
+                        **read_approval_diff_preview(
+                            apr["diff_preview"] or "", apr.get("changed_files") or [], file_path, offset, max_chars,
+                        ),
                     })
                 else:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": result})

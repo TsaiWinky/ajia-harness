@@ -307,6 +307,7 @@ export interface DiffPayload {
   diff?: string;
   truncated?: boolean;
   source?: string;
+  archive_status?: "complete" | "partial" | "missing";
   parsed_diff?: ParsedDiff;
   error?: string;
 }

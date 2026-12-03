@@ -33,6 +33,8 @@ import {
   renderLazyDiffPanel, type LazyDiffState,
 } from "./diff";
 import {
+  RISK_LABELS,
+  VERDICT_LABELS,
   renderPhaseClock,
   renderUsageLedger,
   resolveApprovalReason,
@@ -90,13 +92,6 @@ const QUICK_STEERS = [
   "请缩小修改范围，严格遵守施工契约路径边界",
   "请修复边界条件与错误处理逻辑",
 ];
-
-const VERDICT_LABELS: Record<string, string> = {
-  approve: "建议批准",
-  rework: "建议返工",
-  escalate: "建议升级人工",
-  reject: "建议拒绝",
-};
 
 const DECISION_LABELS: Record<string, string> = {
   auto_approved: "AI 自动批准",
@@ -349,6 +344,27 @@ function pairActivityCommand(end: LiveActivityItem, start?: LiveActivityItem) {
   };
 }
 
+function sameFileEdit(item: LiveActivityItem, next?: LiveActivityItem): boolean {
+  return item.kind === "edit" && next?.kind === "edit" && !!item.target && item.target === next.target
+    && item.source === next.source && item.summary === next.summary && !/ 等 \d+ 个文件/.test(item.summary)
+    && Number.isFinite(item.ts) && Number.isFinite(next.ts) && Math.floor(item.ts) === Math.floor(next.ts);
+}
+
+function formatActivitySummary(item: LiveActivityItem, worktree?: string | null): string {
+  const { kind, summary, target } = item;
+  if ((kind !== "read" && kind !== "edit") || !worktree || !target) return summary;
+  const root = worktree.replaceAll("\\", "/").replace(/\/+$/, "");
+  const path = target.replaceAll("\\", "/");
+  if (!root || !path.startsWith(`${root}/`)) return summary;
+
+  const relative = path.slice(root.length + 1);
+  const compact = target.replace(/\s+/g, " ");
+  if (summary.includes(compact)) return summary.replace(compact, () => relative);
+  // The activity summary can be shortened before the end of the original target.
+  const cut = /^(\S+ )(.+)…$/.exec(summary);
+  return cut && compact.startsWith(cut[2]) ? cut[1] + relative : summary;
+}
+
 function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   const activity = task.live_activity;
   const recent = [...(activity?.recent ?? [])].sort((a, b) => b.seq - a.seq);
@@ -364,7 +380,10 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   const action = activity?.current_action;
   const firstCommand = recent.length ? pairActivityCommand(recent[0], recent[1]) : null;
   if (action && (isLive || (action !== recent[0]?.summary && action !== firstCommand?.text))) {
-    card.appendChild(el("p", "live-action", action));
+    const latest = recent[0];
+    const displayAction = action === latest?.summary ? formatActivitySummary(latest, task.worktree_path) : action;
+    const line = card.appendChild(el("p", "live-action", displayAction));
+    if (displayAction !== action && latest?.target) line.title = latest.target;
   }
   if (!recent.length) {
     card.appendChild(el("p", "live-action muted", "等待活动上报"));
@@ -376,6 +395,11 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
     const item = recent[index];
     const command = index === 0 ? firstCommand : pairActivityCommand(item, recent[index + 1]);
     if (command) index += 1;
+    let repeats = 1;
+    while (sameFileEdit(item, recent[index + 1])) {
+      index += 1;
+      repeats += 1;
+    }
     const kind = Object.hasOwn(ACTIVITY_LABELS, item.kind) ? item.kind : null;
     const label = kind ? ACTIVITY_LABELS[kind] : "活动";
     const source = Object.hasOwn(ACTIVITY_SOURCES, item.source) ? ACTIVITY_SOURCES[item.source] : item.source;
@@ -390,8 +414,13 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
 
     const detail = row.appendChild(el("span", "live-event-detail"));
     detail.appendChild(el("span", `live-event-source${item.source === "reviewer" ? " is-reviewer" : ""}`, source));
-    const summary = detail.appendChild(el("span", `live-event-summary${kind === "command" ? " mono is-command" : ""}`, command?.text ?? item.summary));
+    const summaryText = command?.text ?? formatActivitySummary(item, task.worktree_path);
+    const summary = detail.appendChild(el("span", `live-event-summary${kind === "command" ? " mono is-command" : ""}`, summaryText));
     if (item.target) summary.title = item.target;
+    if (repeats > 1) {
+      const count = detail.appendChild(el("span", "live-event-repeat mono", `×${repeats}`));
+      count.title = `同一秒内重复编辑 ${repeats} 次`;
+    }
     if (command?.duration != null) {
       detail.appendChild(el("span", "live-event-duration mono", `${command.duration.toFixed(1)}s`));
     }
@@ -660,7 +689,6 @@ type CheckTone = "ok" | "warn" | "danger" | "muted";
 const CHECK_ICONS: Record<CheckTone, () => SVGSVGElement> = {
   ok: icons.checkCircle, warn: icons.alertTriangle, danger: icons.xCircle, muted: icons.infoCircle,
 };
-const RISK_LABELS: Record<string, string> = { low: "低风险", medium: "中风险", high: "高风险" };
 
 function checkDuration(seconds?: number): string {
   return seconds != null && Number.isFinite(seconds) && seconds >= 0

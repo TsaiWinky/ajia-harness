@@ -30,7 +30,7 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from . import __version__ as APP_VERSION
-from .diff_parser import parse_unified_diff
+from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import resolve_commit_subject, validate_commit_subject
@@ -1059,23 +1059,12 @@ async def run_server(
                         return _text_result(payload_d, structured=payload_d)
                     apr = rec.get("approval") or {}
                     if apr.get("diff_preview") is not None:
-                        preview = apr.get("diff_preview") or ""
-                        changed = apr.get("changed_files") or []
-                        pd = parse_unified_diff(preview, changed)
-                        if file_path:
-                            pd["files"] = [f for f in pd["files"] if f["path"] == file_path or f.get("old_path") == file_path]
-                            pd["total_files"] = len(pd["files"])
-                            pd["total_additions"] = sum(f["additions"] for f in pd["files"])
-                            pd["total_deletions"] = sum(f["deletions"] for f in pd["files"])
                         payload_d = {
                             "mode": mode_tag,
                             "task_id": tid,
-                            "file_path": file_path,
-                            "changed_files": changed,
-                            "diff": preview[offset:offset + max_chars],
-                            "truncated": len(preview) > offset + max_chars or bool(pd.get("truncated")),
-                            "source": "approval_preview_fallback",
-                            "parsed_diff": pd,
+                            **read_approval_diff_preview(
+                                apr["diff_preview"] or "", apr.get("changed_files") or [], file_path, offset, max_chars,
+                            ),
                         }
                         return _text_result(payload_d, structured=payload_d)
                     err = {"mode": mode_tag, "error": res_i}

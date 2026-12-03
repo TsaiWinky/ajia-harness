@@ -1,6 +1,14 @@
 import { el, taskStatusLabel } from "../markdown";
 import type { AiReview, ApprovalRecord, LiveActivity, TaskRecord, TaskUsage, UsageBucket } from "../types";
 
+export const VERDICT_LABELS: Record<string, string> = {
+  approve: "建议批准",
+  rework: "建议返工",
+  escalate: "建议升级人工",
+  reject: "建议拒绝",
+};
+export const RISK_LABELS: Record<string, string> = { low: "低风险", medium: "中风险", high: "高风险" };
+
 export interface ApprovalReason {
   kind: "escalation" | "manual";
   label: string;

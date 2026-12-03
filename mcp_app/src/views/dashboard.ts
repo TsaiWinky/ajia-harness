@@ -1,8 +1,10 @@
 import * as icons from "../icons";
 import { el, formatDateTime, formatFullDateTime, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
 import type { HarnessRpc } from "../rpc";
-import type { DashboardPayload, TaskCounts, TaskRecord } from "../types";
-import { renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel } from "./observability";
+import type { AiReview, DashboardPayload, TaskCounts, TaskRecord } from "../types";
+import {
+  RISK_LABELS, VERDICT_LABELS, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
+} from "./observability";
 
 export interface DashboardViewState {
   payload: DashboardPayload | null;
@@ -91,10 +93,19 @@ function getTaskPreview(task: DashboardTask) {
   const excerpt = reason && summary.trim() === reason.text
     ? [task.final_message, promptSummary].find((text) => text?.trim() && text.trim() !== reason.text)
     : summary;
-  return { running, liveCli, reason, currentAction, excerpt };
+  const historySummary = !running && task.status !== "waiting_for_approval" && excerpt
+    ? cleanHistoryExcerpt(excerpt, task) : "";
+  return { running, liveCli, reason, currentAction, excerpt, historySummary };
 }
 
-function cleanHistoryExcerpt(text: string): string {
+function reviewSummaryLabels({ verdict, risk_level, tests_passed }: AiReview): string {
+  const risk = risk_level && Object.hasOwn(RISK_LABELS, risk_level) ? RISK_LABELS[risk_level] : "";
+  const outcome = verdict && Object.hasOwn(VERDICT_LABELS, verdict) ? VERDICT_LABELS[verdict] : "";
+  const tests = tests_passed === true ? "测试通过" : tests_passed === false ? "测试未通过" : "";
+  return [outcome, risk, tests].filter(Boolean).join(" · ");
+}
+
+function cleanHistoryExcerpt(text: string, task: DashboardTask): string {
   const excerpt = text
     .replace(/^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$/gm, "")
     .replace(/^[ \t]*(?:#{1,6}|[-+*>]|\d+[.)])[ \t]+/gm, "")
@@ -103,7 +114,24 @@ function cleanHistoryExcerpt(text: string): string {
     .replace(/\\?\|/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return HISTORY_EXCERPT_LABELS.get(excerpt) ?? excerpt;
+  if (text !== task.final_message || historyBadgeType(task, task.title || task.label || "") !== "review") {
+    return HISTORY_EXCERPT_LABELS.get(excerpt) ?? excerpt;
+  }
+  const latest = task.rounds?.at(-1);
+  const review = latest ? latest.ai_review : task.ai_review;
+  const structured = review ? reviewSummaryLabels(review) : "";
+  const localized = excerpt.replace(
+    /\bverdict\s*=\s*["']?(approve|rework|escalate|reject)["']?\s*[,，·]\s*risk_level\s*=\s*["']?(low|medium|high)["']?\s*[,，·]\s*tests_passed\s*=\s*(true|false|null)\b/g,
+    (_, verdict: string, risk: string, tests: string) => {
+      const reportedTests = tests === "null" ? null : tests === "true";
+      return reviewSummaryLabels({
+        verdict: review?.verdict ?? verdict,
+        risk_level: review?.risk_level ?? risk,
+        tests_passed: review?.tests_passed !== undefined ? review.tests_passed : reportedTests,
+      });
+    },
+  );
+  return localized === excerpt && structured ? [structured, excerpt].filter(Boolean).join(" · ") : localized;
 }
 
 function captureTaskSelection(root: HTMLElement) {
@@ -147,7 +175,7 @@ function renderTaskCard(
   state: DashboardViewState
 ): HTMLElement {
   const tone = task.status === "cancelled" ? "muted" : statusTone(task.status);
-  const { running, liveCli, reason, currentAction, excerpt } = preview;
+  const { running, liveCli, reason, currentAction, excerpt, historySummary } = preview;
   const history = !running && task.status !== "waiting_for_approval";
   const titleText = task.title || task.label || task.task_id;
   const openTask = () => cb.onOpenTask(task.task_id, task.approval?.approval_id ?? null);
@@ -201,8 +229,7 @@ function renderTaskCard(
   time.title = formatFullDateTime(task.created_at);
 
   if (history) {
-    const summary = excerpt ? cleanHistoryExcerpt(excerpt) : "";
-    if (summary) main.appendChild(el("p", "task-excerpt", summary));
+    if (historySummary) main.appendChild(el("p", "task-excerpt", historySummary));
     appendRecoveryActions(card, task, cb, state);
     const meta = card.appendChild(el("div", "history-meta"));
     const fileCount = task.approval?.changed_files?.length ?? task.rounds?.at(-1)?.changed_files?.length ?? 0;
@@ -273,7 +300,7 @@ function renderHistoryRows(
 function appendRecoveryActions(card: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
   if ((task.status === "failed" || task.status === "cancelled") && task.kind === "cli_exec") {
     const actions = card.appendChild(el("div", "task-card-actions"));
-    const retryBtn = el("button", "btn btn-xs dashboard-action", "Retry");
+    const retryBtn = el("button", "btn btn-xs dashboard-action", "重新执行");
     retryBtn.type = "button";
     retryBtn.dataset.dashboardFocus = `retry-${task.task_id}`;
     retryBtn.appendChild(icons.rotateCcw());
@@ -288,7 +315,7 @@ function appendRecoveryActions(card: HTMLElement, task: DashboardTask, cb: Dashb
     actions.appendChild(retryBtn);
 
     if (task.worktree_path || task.thread_id) {
-      const resumeBtn = el("button", "btn btn-xs dashboard-action", "Resume");
+      const resumeBtn = el("button", "btn btn-xs dashboard-action", "继续执行");
       resumeBtn.type = "button";
       resumeBtn.dataset.dashboardFocus = `resume-${task.task_id}`;
       resumeBtn.appendChild(icons.play());
@@ -512,8 +539,8 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
   const visible = tasks.filter((task) => state.filter === "all" ||
     (state.filter === "running" ? isInProgress(task.status) : task.status === state.filter))
     .map((task) => ({ task, preview: getTaskPreview(task) }))
-    .filter(({ task, preview }) => !query || [task.title, task.label, task.task_id, preview.excerpt, preview.reason?.text]
-      .some((field) => field?.toLowerCase().includes(query)));
+    .filter(({ task, preview }) => !query || [task.title, task.label, task.task_id, preview.excerpt,
+      preview.historySummary, preview.reason?.text].some((field) => field?.toLowerCase().includes(query)));
 
   if (!visible.length) {
     const message = state.filter === "all" && !query ? "当前没有 CLI 任务。可在对话中派发 coder / reviewer 任务。"

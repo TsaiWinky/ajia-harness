@@ -991,6 +991,44 @@ def test_http_json_timeout_in_memory(monkeypatch):
     assert urlopen.call_args.kwargs["timeout"] == 315
 
 
+def test_archived_file_diff_keeps_copy_and_truncation_scoped_to_the_selected_file(api):
+    state, _, request = api
+    task = state.engine.start_cli_task(prompt="edit", repo_root=".")
+    tid = task["task_id"]
+    partial = (
+        'diff --git "a/old name.ts" "b/large file.ts"\n'
+        'rename from old name.ts\nrename to large file.ts\n'
+        '--- a/old name.ts\n+++ b/large file.ts\n@@ -1 +1,4 @@\n-old\n+first\n+par'
+    )
+    preview = DIFF + partial + "\n... [truncated 500 chars]"
+    files = ["example.txt", "large file.ts", "missing.ts"]
+    state.engine.set_cli_waiting_approval(tid, "edit", files, "stat", preview)
+
+    def inspect(**params):
+        query = urlencode({"mode": "diff", "parsed": 1, **params})
+        code, _, raw = request("GET", f"/tasks/{tid}/inspect?{query}")
+        assert code == 200
+        return json.loads(raw)
+
+    whole = inspect()
+    assert whole["diff"] == preview and whole["truncated"] is True
+    assert whole["changed_files"] == files
+    for file_path, status, patch, paths, truncated in [
+        ("example.txt", "complete", DIFF, ["example.txt"], False),
+        ("large file.ts", "partial", partial, ["large file.ts"], True),
+        ("old name.ts", "partial", partial, ["large file.ts"], True),
+        ("missing.ts", "missing", "", [], False),
+    ]:
+        result = inspect(file_path=file_path)
+        assert result["archive_status"] == status and result["truncated"] is truncated
+        assert result["diff"] == patch
+        assert [f["path"] for f in result["parsed_diff"]["files"]] == paths
+
+    limited = inspect(file_path="example.txt", max_chars=100)
+    assert limited["archive_status"] == "complete" and limited["truncated"] is True
+    assert limited["diff"] == DIFF[:100]
+
+
 def test_approval_api_include_diff_zero_and_source_allowlist(api):
     state, _, request = api
     task = approval_task(state)

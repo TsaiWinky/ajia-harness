@@ -465,20 +465,21 @@ export function renderLazyDiffPanel(
 
   const parsed = currentPayload?.parsed_diff;
   const files = parsed?.files || [];
-  if (!files.length) {
-    container.appendChild(el("div", "empty-box", "当前任务或所选文件暂无代码 Diff。"));
-    return;
-  }
-
   if (currentPayload?.truncated) {
-    container.appendChild(
-      el(
-        "div",
-        "alert warn",
-        paths.length > 1 ? "Diff 超过单次预览上限，已截断显示。可在上方切换文件，逐个查看改动。"
-          : "Diff 超过单次预览上限，已截断显示。"
-      )
-    );
+    let message = "Diff 超过单次预览上限，已截断显示。";
+    if (currentPayload.archive_status === "partial") {
+      message = "归档中的此文件 Diff 可能不完整，已显示可用内容。";
+    } else if (selectedFile === null && paths.length > 1) {
+      message += "可在上方切换文件，逐个查看改动。";
+    }
+    container.appendChild(el("div", "alert warn", message));
+  }
+  if (!files.length) {
+    const message = currentPayload?.archive_status === "missing"
+      ? "归档中未保留此文件的 Diff。"
+      : "当前任务或所选文件暂无代码 Diff。";
+    container.appendChild(el("div", "empty-box", message));
+    return;
   }
 
   const stack = container.appendChild(el("div", "diff-stack"));
