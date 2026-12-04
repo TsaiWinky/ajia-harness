@@ -645,8 +645,6 @@ button, input, textarea, select {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--hairline);
 }
 
 .seg-tabs {
@@ -770,7 +768,10 @@ button, input, textarea, select {
 .group-section {
   display: grid;
   min-width: 0;
-  gap: 8px;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
 }
 
 .group-header {
@@ -778,11 +779,9 @@ button, input, textarea, select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 34px;
-  padding: 2px 2px 6px;
-  border-bottom: 1px solid var(--divider);
-  border-radius: 0;
-  background: transparent;
+  min-height: 37px;
+  padding: 3px 15px;
+  background: color-mix(in srgb, var(--tone-text) 10%, var(--surface));
 }
 
 .section-label {
@@ -790,31 +789,42 @@ button, input, textarea, select {
   align-items: center;
   gap: 5px;
   margin: 0;
-  color: var(--secondary-text);
-  font-size: 13.5px;
-  font-weight: 650;
-  letter-spacing: 0.02em;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
 }
 
 .section-label::before {
+  width: 5px;
+  height: 13px;
+  border-radius: 2px;
   background: var(--tone-text);
   margin-inline-end: 3px;
 }
 
 .group-count {
   color: var(--meta-text);
-  font-weight: 500;
+  font: 500 12px/1.3 var(--mono);
+}
+
+.task-grid, .history-list {
+  border-top: 1px solid var(--divider);
 }
 
 .task-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
-  gap: 10px;
+  gap: 1px;
 }
 
 .task-card.is-focus {
-  gap: 11px;
-  padding: 18px 20px;
+  gap: 9px;
+  padding: 16px;
+  border: 0;
+  border-radius: 0;
+  /* Draw only the cell edges so an incomplete row keeps the panel background. */
+  box-shadow: 1px 0 var(--divider), 0 1px var(--divider);
 }
 
 .task-card.card-clickable {
@@ -824,37 +834,20 @@ button, input, textarea, select {
 }
 
 .task-card.card-clickable:focus-visible {
-  outline-offset: 2px;
+  outline-offset: -3px;
 }
 
-.task-card.is-focus:not(.tone-warn):is(:hover, :focus-within) {
+.task-card.is-focus:is(:hover, :focus-within) {
   background: var(--surface-hover);
-}
-
-.task-card.is-focus.tone-warn {
-  border-color: color-mix(in srgb, var(--warn-border) 42%, var(--hairline-strong));
-  background: linear-gradient(180deg, color-mix(in srgb, var(--warn-bg) 28%, var(--surface)), var(--surface) 70%);
-}
-
-.task-card.is-focus.tone-warn:is(:hover, :focus-within) {
-  border-color: color-mix(in srgb, var(--warn-border) 62%, var(--hairline-strong));
-}
-
-.history-list {
-  overflow: clip;
-  border: 1px solid var(--hairline-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--rim);
 }
 
 .history-list[hidden] { display: none; }
 
 .history-date-divider {
-  padding: 3px 16px;
-  background: var(--panel-head);
+  padding: 7px 16px 2px;
   color: var(--meta-text);
   font-size: 12px;
+  font-weight: 600;
 }
 
 .history-row {
@@ -862,7 +855,7 @@ button, input, textarea, select {
   grid-template-columns: 18px minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 10px 16px;
+  padding: 8px 16px;
 }
 
 .history-row + .history-row {
@@ -891,7 +884,8 @@ button, input, textarea, select {
 .history-main .ctype {
   min-width: calc(8ch + 6px);
   padding-inline: 3px;
-  text-align: center;
+  background: transparent;
+  text-align: start;
 }
 
 .history-main .card-title, .history-main .task-excerpt {
@@ -1157,6 +1151,8 @@ button, input, textarea, select {
 }
 
 .is-focus .task-title-row > .card-title {
+  font-size: 16px;
+  line-height: 1.4;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -1223,10 +1219,9 @@ button, input, textarea, select {
   display: flex;
   align-items: flex-start;
   gap: 7px;
-  padding: 8px 11px;
-  border: 1px solid color-mix(in srgb, var(--warn-border) 28%, var(--hairline));
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--tone-bg) 45%, var(--surface));
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn-text) 7%, var(--surface));
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
@@ -1240,8 +1235,7 @@ button, input, textarea, select {
 }
 
 .task-escalation-reason.is-manual {
-  --tone-text: color-mix(in srgb, var(--warn-text) 34%, var(--secondary-text));
-  background: color-mix(in srgb, var(--warn-bg) 14%, var(--panel));
+  --tone-text: var(--warn-text);
 }
 
 .task-escalation-icon, .task-escalation-reason strong {
@@ -2256,6 +2250,7 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
 
 @media (max-width: 480px) {
   .app-root { gap: 10px; }
+  .task-card.is-focus { padding: 12px; }
   .brief-panel { gap: 10px; }
   .pr-tabs { margin-top: -10px; }
   .card:where(:not(.task-card)) { padding: 10px; }
