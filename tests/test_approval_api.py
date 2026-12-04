@@ -991,6 +991,50 @@ def test_http_json_timeout_in_memory(monkeypatch):
     assert urlopen.call_args.kwargs["timeout"] == 315
 
 
+def test_round_diff_reads_the_recorded_git_tree_without_falling_back_to_current_preview(api, tmp_path, monkeypatch):
+    state, _, request = api
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q")
+    (repo / "example.txt").write_text("base\n")
+    git("add", "--", "example.txt")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (repo / "example.txt").write_text("historical round content\n")
+    git("add", "--", "example.txt")
+    tree = git("write-tree")
+    (repo / "example.txt").write_text("uncommitted current content\n")
+
+    task = {
+        "task_id": "task_history", "kind": "cli_exec", "status": "completed", "base_commit": base,
+        "cli_spec": {"repo_root": str(repo)}, "rounds": [
+            {"round": 1, "snapshot": [base, tree]}, {"round": 2, "changed_files": ["example.txt"]},
+        ],
+        "approval": {"diff_preview": DIFF, "changed_files": ["example.txt"]},
+    }
+    monkeypatch.setattr(state.engine, "get_task", lambda tid: task if tid == task["task_id"] else None)
+    path = "/tasks/task_history/inspect?mode=diff&parsed=1&file_path=example.txt"
+
+    code, _, raw = request("GET", path + "&round=1")
+    result = json.loads(raw)
+    assert code == 200 and result["round"] == 1
+    assert result["snapshot"] == [base, tree]
+    assert "+historical round content" in result["diff"]
+    assert "current content" not in result["diff"]
+    assert result["parsed_diff"]["files"][0]["additions"] == 1
+
+    for round_num in (0, 2, 999):
+        code, _, raw = request("GET", path + f"&round={round_num}")
+        assert code == 400 and "diff" not in json.loads(raw)
+
+    code, _, raw = request("GET", path)
+    assert code == 200 and json.loads(raw)["diff"] == DIFF
+
+
 def test_archived_file_diff_keeps_copy_and_truncation_scoped_to_the_selected_file(api):
     state, _, request = api
     task = state.engine.start_cli_task(prompt="edit", repo_root=".")

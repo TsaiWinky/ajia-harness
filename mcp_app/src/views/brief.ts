@@ -29,12 +29,13 @@ import type {
   TaskRound,
 } from "../types";
 import {
-  createLazyDiffState, parseDiffStat, renderDiffStatBar, renderDiffStatBody, renderDiffStatSummary,
+  createLazyDiffState, parseDiffStat, renderDiffStatBody, renderDiffStatSummary, renderDiffStatValues,
   renderLazyDiffPanel, type LazyDiffState,
 } from "./diff";
 import {
   RISK_LABELS,
   VERDICT_LABELS,
+  formatActivitySummary,
   renderPhaseClock,
   renderUsageLedger,
   resolveApprovalReason,
@@ -169,7 +170,6 @@ export function createBriefViewState(
   payload: BriefPayload | null,
   inlineMode: boolean
 ): BriefViewState {
-  const changed = payload?.approval?.changed_files || payload?.task?.approval?.changed_files || [];
   const prefs = paneNotifyPrefs.get(taskId) ?? {};
   if (payload?.notify_after_merge && prefs.notifyAfterMerge === undefined) {
     prefs.notifyAfterMerge = true;
@@ -202,7 +202,7 @@ export function createBriefViewState(
     settledFeedback: null,
     animateResolved: false,
     feedback: null,
-    diffState: createLazyDiffState(taskId, changed),
+    diffState: null,
   };
 }
 
@@ -299,7 +299,7 @@ function resolveRound(task: TaskRecord, approval: ApprovalRecord | null, selecte
     selected === "latest"
       ? current
       : rounds.find((r) => r.round === selected) || current;
-  return { rounds, active, isCurrent: active.round === currentNum, hasOtherRounds: rounds.some((r) => r.round !== currentNum) };
+  return { rounds, active, current, isCurrent: active.round === currentNum, hasOtherRounds: rounds.some((r) => r.round !== currentNum) };
 }
 
 type PipelineState = "done" | "current" | "warn" | "stopped" | "idle";
@@ -348,21 +348,6 @@ function sameFileEdit(item: LiveActivityItem, next?: LiveActivityItem): boolean 
   return item.kind === "edit" && next?.kind === "edit" && !!item.target && item.target === next.target
     && item.source === next.source && item.summary === next.summary && !/ 等 \d+ 个文件/.test(item.summary)
     && Number.isFinite(item.ts) && Number.isFinite(next.ts) && Math.floor(item.ts) === Math.floor(next.ts);
-}
-
-function formatActivitySummary(item: LiveActivityItem, worktree?: string | null): string {
-  const { kind, summary, target } = item;
-  if ((kind !== "read" && kind !== "edit") || !worktree || !target) return summary;
-  const root = worktree.replaceAll("\\", "/").replace(/\/+$/, "");
-  const path = target.replaceAll("\\", "/");
-  if (!root || !path.startsWith(`${root}/`)) return summary;
-
-  const relative = path.slice(root.length + 1);
-  const compact = target.replace(/\s+/g, " ");
-  if (summary.includes(compact)) return summary.replace(compact, () => relative);
-  // The activity summary can be shortened before the end of the original target.
-  const cut = /^(\S+ )(.+)…$/.exec(summary);
-  return cut && compact.startsWith(cut[2]) ? cut[1] + relative : summary;
 }
 
 function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
@@ -961,7 +946,7 @@ function renderRollbackActions(
       state.reworkOpen = false;
       state.steerDraft = "";
       state.rejectArmed = false;
-      state.diffState = createLazyDiffState(task.task_id, result.task?.approval?.changed_files || []);
+      state.diffState = null;
       const outcome = mode === "rework"
         ? `已回退至 R${round} 并排队返工。`
         : `已恢复 R${round} 快照并生成新审批单。`;
@@ -1299,7 +1284,7 @@ function renderPendingApproval(
 function renderApprovalStamp(
   task: TaskRecord & { finished_at?: number | null }, active: TaskRound, approval: ApprovalRecord,
   status: string, animate: boolean
-): HTMLSpanElement {
+) {
   const autoApproved = status === "approved" &&
     (active.ai_review?.decision === "auto_approved" || task.ai_review?.decision === "auto_approved");
   const { label, subtitle, tone } = autoApproved
@@ -1322,7 +1307,7 @@ function renderApprovalStamp(
     return parent.appendChild(node);
   }
 
-  const svg = appendSvg(stamp, "svg", { viewBox: "0 0 88 88", width: "98", height: "98", "aria-hidden": "true" });
+  const svg = appendSvg(stamp, "svg", { viewBox: "0 0 88 88", width: "90", height: "90", "aria-hidden": "true" });
   const defs = appendSvg(svg, "defs", {});
   const filterId = "approval-stamp-ink";
   const filter = appendSvg(defs, "filter", { id: filterId });
@@ -1349,7 +1334,7 @@ function renderApprovalStamp(
   // Drop the year and seconds to fit the date inside the inner ring.
   appendSvg(text, "text", { class: "approval-stamp-time", x: "44", y: "67.5" }).textContent =
     fullTime.slice(-14, -3) || "★ ★ ★";
-  return stamp;
+  return { stamp, label, tone };
 }
 
 function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
@@ -1457,6 +1442,21 @@ function renderActivityTab(
   }
 }
 
+function showBriefTab(state: BriefViewState, key: BriefViewState["activeTab"], rerender: () => void): void {
+  const wasScrolled = window.scrollY > 0;
+  state.activeTab = key;
+  rerender();
+  const tab = document.getElementById(`brief-tab-${key}`);
+  tab?.focus({ preventScroll: true });
+  const tabs = tab?.parentElement;
+  const panel = document.getElementById("brief-panel");
+  if (wasScrolled && tabs && panel) {
+    const delta = panel.getBoundingClientRect().top - tabs.offsetHeight;
+    // Keep the beginning of the new panel below the sticky tab bar without jumping downward.
+    if (delta < 0) window.scrollBy({ top: delta, behavior: "instant" });
+  }
+}
+
 function renderPrTabs(
   tabs: HTMLElement, state: BriefViewState, fileCount: number, activityCount: number,
   rerender: () => void
@@ -1469,10 +1469,7 @@ function renderPrTabs(
     { key: "activity", label: "活动轨迹", icon: icons.activity, count: activityCount },
   ] as const;
   const activate = (key: BriefViewState["activeTab"]) => {
-    if (state.activeTab === key) return;
-    state.activeTab = key;
-    rerender();
-    document.getElementById(`brief-tab-${key}`)?.focus({ preventScroll: true });
+    if (state.activeTab !== key) showBriefTab(state, key, rerender);
   };
   for (const [index, { key, label, icon, ...badge }] of items.entries()) {
     const selected = state.activeTab === key;
@@ -1498,10 +1495,12 @@ function renderChangedFiles(
   container: HTMLElement, files: string[], statText: string, onDiff: (file: string) => void, onOpenFile: FileClickHandler
 ): void {
   if (!files.length) return;
-  const stats = new Map(parseDiffStat(statText, files)?.entries.map((entry) => [entry.path, entry]));
+  const stat = parseDiffStat(statText, files);
+  const stats = new Map(stat?.entries.map((entry) => [entry.path, entry]));
   const section = container.appendChild(el("section", "brief-section"));
   section.appendChild(el("h3", "brief-section-title", `变更文件 · ${files.length}`));
   const list = section.appendChild(el("ul", "brief-file-list"));
+  if (stat) list.setAttribute("style", `--diff-stat-number-width: ${stat.numberWidth}ch`);
   for (const path of files) {
     const row = list.appendChild(el("li", "brief-file-row"));
     const diff = row.appendChild(iconButton("brief-file-link mono", path, icons.fileText()));
@@ -1513,29 +1512,8 @@ function renderChangedFiles(
 
     const entry = stats.get(path);
     if (entry) {
-      const stat = row.appendChild(el("span", "brief-file-stat mono"));
-      stat.addEventListener("click", () => onDiff(path));
-      if ("binary" in entry) {
-        stat.textContent = "Bin";
-        stat.title = entry.binary;
-      } else {
-        const { count, addedMarks, deletedMarks } = entry;
-        const marks = addedMarks + deletedMarks;
-        if (!marks) {
-          stat.textContent = String(count);
-        } else {
-          // Git can scale mixed +/- graphs to fit its output width.
-          const approximate = addedMarks > 0 && deletedMarks > 0 && count !== marks;
-          const added = Math.round(count * addedMarks / marks);
-          if (approximate) {
-            stat.appendChild(el("span", "", "≈"));
-            stat.title = `共 ${count} 行变动，增删数为估算`;
-          }
-          stat.append(el("span", "stat-add", `+${added}`), el("span", "stat-del", `-${count - added}`));
-          const bar = renderDiffStatBar(addedMarks, deletedMarks);
-          if (bar) stat.appendChild(bar);
-        }
-      }
+      const values = row.appendChild(renderDiffStatValues(entry, true));
+      values.addEventListener("click", () => onDiff(path));
     }
 
     const open = row.appendChild(el("button", "btn btn-xs brief-file-open"));
@@ -1593,9 +1571,10 @@ export function renderBriefView(
   const isLive = task.status === "running" || task.status === "queued";
   const spec = task.cli_spec || {};
   const round = resolveRound(task, approval, state.selectedRound);
-  const { rounds, active, isCurrent, hasOtherRounds } = round;
+  const { rounds, active, current, isCurrent, hasOtherRounds } = round;
+  const currentNum = current.round;
   const repoRoot = spec.repo_root || null;
-  const roundFiles = active.changed_files ?? approval?.changed_files;
+  const roundFiles = active.changed_files ?? (isCurrent ? approval?.changed_files : undefined);
   const statText = (active.diff_stat ?? (isCurrent ? approval?.diff_stat : ""))?.trim() ?? "";
   const tabs = !state.inlineMode ? root.appendChild(el("div", "pr-tabs")) : null;
 
@@ -1615,7 +1594,20 @@ export function renderBriefView(
     }
   };
 
-  const diffState = state.diffState ??= createLazyDiffState(task.task_id, roundFiles ?? []);
+  const diffScope = JSON.stringify([task.task_id, active.round, isCurrent, isCurrent ? approval?.approval_id : active.snapshot,
+    isCurrent ? [task.status, active.snapshot] : active.checkpoint_ref, roundFiles]);
+  if (state.diffState?.scope !== diffScope) {
+    const previous = state.diffState;
+    const next = createLazyDiffState(task.task_id, roundFiles ?? [], diffScope, isCurrent ? undefined : active.round);
+    if (previous) {
+      next.viewMode = previous.viewMode;
+      if (previous.selectedFile ? next.changedFiles.includes(previous.selectedFile) : previous.changedFiles.length > 0) {
+        next.selectedFile = previous.selectedFile;
+      }
+    }
+    state.diffState = next;
+  }
+  const diffState = state.diffState;
   const files = roundFiles ?? diffState.changedFiles;
 
   const headerRight = header.appendChild(el("div", "top-bar-right"));
@@ -1672,7 +1664,8 @@ export function renderBriefView(
   if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));
   if (approval && resolvedStatus !== null) {
     titleWrap.classList.add("has-approval-stamp");
-    const stamp = titleWrap.appendChild(renderApprovalStamp(task, active, approval, resolvedStatus, animateResolved));
+    const { stamp } = renderApprovalStamp(task, current, approval, resolvedStatus, animateResolved);
+    titleWrap.appendChild(stamp);
     statusPill.title = stamp.title;
   }
   state.animateResolved = false;
@@ -1733,6 +1726,7 @@ export function renderBriefView(
     return;
   }
   if (tabs && state.activeTab === "diff") {
+    if (hasOtherRounds) panel.appendChild(el("h2", "brief-section-title", `R${active.round} · 代码变更`));
     if (statText) {
       const stat = panel.appendChild(el("details", "diff-stat"));
       stat.open = state.diffStatOpen;
@@ -1787,15 +1781,22 @@ export function renderBriefView(
   sumTop.appendChild(el("h2", "card-title", "执行概览"));
   if (hasOtherRounds) {
     const switcher = sumTop.appendChild(el("div", "pill-row brief-rounds"));
-    for (const key of ["latest" as const, ...rounds.map((r) => r.round)]) {
-      const btn = el(
-        "button",
-        `chip-btn ${state.selectedRound === key ? "active" : ""}`,
-        key === "latest" ? "最新" : `R${key}`
-      );
+    switcher.setAttribute("role", "group");
+    switcher.setAttribute("aria-label", "执行轮次");
+    const roundNumbers = [...new Set([...rounds.map((r) => r.round), currentNum])].sort((a, b) => a - b);
+    for (const number of roundNumbers) {
+      const isCurrentRound = number === currentNum;
+      const key = isCurrentRound ? "latest" : number;
+      const selected = number === active.round;
+      const btn = el("button", `chip-btn${selected ? " active" : ""}`, `R${number}${isCurrentRound ? " " : ""}`);
+      if (isCurrentRound) {
+        btn.appendChild(el("span", "brief-round-current", "· 当前"));
+        btn.setAttribute("aria-label", `R${number}，当前轮次`);
+        btn.title = "跟随当前轮次";
+      }
       btn.type = "button";
       btn.disabled = state.submitting;
-      btn.setAttribute("aria-pressed", String(state.selectedRound === key));
+      btn.setAttribute("aria-pressed", String(selected));
       btn.addEventListener("click", () => {
         if (state.selectedRound !== key) state.rollbackRequest = null;
         state.selectedRound = key;
@@ -1831,9 +1832,7 @@ export function renderBriefView(
   const openDiff = (file?: string) => {
     if (file) diffState.selectedFile = file;
     state.inlineMode = false;
-    state.activeTab = "diff";
-    cb.onRerender();
-    document.getElementById("brief-tab-diff")?.focus({ preventScroll: true });
+    showBriefTab(state, "diff", cb.onRerender);
   };
   renderChangedFiles(summaryCard, files, statText, openDiff, handleOpenFile);
 

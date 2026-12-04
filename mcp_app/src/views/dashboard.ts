@@ -3,7 +3,7 @@ import { el, formatDateTime, formatFullDateTime, renderTaskProgress, statusTone,
 import type { HarnessRpc } from "../rpc";
 import type { AiReview, DashboardPayload, TaskCounts, TaskRecord } from "../types";
 import {
-  RISK_LABELS, VERDICT_LABELS, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
+  RISK_LABELS, VERDICT_LABELS, formatActivitySummary, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
 } from "./observability";
 
 export interface DashboardViewState {
@@ -86,9 +86,11 @@ function getTaskPreview(task: DashboardTask) {
   const liveCli = running && task.kind === "cli_exec";
   const reason = task.status === "waiting_for_approval" ? resolveApprovalReason(task, task.approval) : null;
   const currentAction = liveCli ? task.live_activity?.current_action : null;
+  const latest = task.live_activity?.recent?.at(-1);
+  const actionSummary = latest && latest.summary === currentAction ? formatActivitySummary(latest, task.worktree_path) : currentAction;
   const prompt = task.cli_spec?.prompt;
   const promptSummary = prompt && prompt.trim() !== reason?.text ? prompt : "";
-  const summary = currentAction || resolveExplicitEscalationReason(task, task.approval) ||
+  const summary = actionSummary || resolveExplicitEscalationReason(task, task.approval) ||
     task.error || task.final_message || promptSummary;
   const excerpt = reason && summary.trim() === reason.text
     ? [task.final_message, promptSummary].find((text) => text?.trim() && text.trim() !== reason.text)
@@ -262,7 +264,8 @@ function renderTaskCard(
   if (running && !liveCli) card.appendChild(renderTaskProgress(task.status, task.progress));
 
   if (excerpt) {
-    card.appendChild(el("p", currentAction ? "task-excerpt live-action" : "task-excerpt", excerpt));
+    const summary = card.appendChild(el("p", currentAction ? "task-excerpt live-action" : "task-excerpt", excerpt));
+    if (currentAction && excerpt !== currentAction) summary.title = currentAction;
   }
 
   return card;
@@ -540,12 +543,24 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     (state.filter === "running" ? isInProgress(task.status) : task.status === state.filter))
     .map((task) => ({ task, preview: getTaskPreview(task) }))
     .filter(({ task, preview }) => !query || [task.title, task.label, task.task_id, preview.excerpt,
-      preview.historySummary, preview.reason?.text].some((field) => field?.toLowerCase().includes(query)));
+      preview.historySummary, preview.currentAction, preview.reason?.text].some((field) => field?.toLowerCase().includes(query)));
 
   if (!visible.length) {
-    const message = state.filter === "all" && !query ? "当前没有 CLI 任务。可在对话中派发 coder / reviewer 任务。"
-      : "当前筛选条件下没有任务。";
-    root.appendChild(el("div", "card empty-box", message)).setAttribute("role", "status");
+    const filtered = tasks.length > 0 && (state.filter !== "all" || Boolean(query));
+    const empty = root.appendChild(el("div", "card empty-box dashboard-empty"));
+    const message = filtered ? "当前筛选条件下没有任务。" : "当前没有 CLI 任务。可在对话中派发 coder / reviewer 任务。";
+    empty.appendChild(el("div", "", message)).setAttribute("role", "status");
+    if (filtered) {
+      const clear = empty.appendChild(el("button", "btn btn-sm", "清空筛选"));
+      clear.type = "button";
+      clear.dataset.dashboardFocus = "clear-filters";
+      clear.addEventListener("click", () => {
+        state.filter = "all";
+        state.searchQuery = "";
+        cb.onRerender();
+        document.querySelector<HTMLInputElement>(".search-input")?.focus({ preventScroll: true });
+      });
+    }
     return;
   }
 

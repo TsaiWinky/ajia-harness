@@ -302,6 +302,8 @@ export interface BriefPayload {
 
 export interface DiffPayload {
   task_id: string;
+  round?: number;
+  round_unavailable?: boolean;
   file_path?: string | null;
   changed_files?: string[];
   diff?: string;

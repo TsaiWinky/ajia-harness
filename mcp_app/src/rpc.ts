@@ -34,7 +34,8 @@ export interface HarnessRpc {
     taskId: string,
     filePath?: string | null,
     offset?: number,
-    maxChars?: number
+    maxChars?: number,
+    round?: number,
   ): Promise<DiffPayload>;
   resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload>;
   rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload>;
@@ -125,7 +126,8 @@ export class McpAppRpc implements HarnessRpc {
     taskId: string,
     filePath?: string | null,
     offset = 0,
-    maxChars = 60000
+    maxChars = 60000,
+    round?: number,
   ): Promise<DiffPayload> {
     const args: Record<string, unknown> = {
       task_id: taskId,
@@ -133,6 +135,7 @@ export class McpAppRpc implements HarnessRpc {
       max_chars: maxChars,
     };
     if (filePath) args.file_path = filePath;
+    if (round !== undefined) args.round = round;
     return this.call<DiffPayload>("app_get_task_diff", args);
   }
 
@@ -260,7 +263,8 @@ export class HttpDaemonRpc implements HarnessRpc {
     taskId: string,
     filePath?: string | null,
     offset = 0,
-    maxChars = 60000
+    maxChars = 60000,
+    round?: number,
   ): Promise<DiffPayload> {
     const params = new URLSearchParams({
       mode: "diff",
@@ -269,6 +273,7 @@ export class HttpDaemonRpc implements HarnessRpc {
       max_chars: String(maxChars),
     });
     if (filePath) params.set("file_path", filePath);
+    if (round !== undefined) params.set("round", String(round));
     const { data } = await this.requestJson(
       `/tasks/${encodeURIComponent(taskId)}/inspect?${params.toString()}`
     );

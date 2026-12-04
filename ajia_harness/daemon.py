@@ -499,6 +499,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     end_line = int(qs["end_line"][0]) if qs.get("end_line") else None
                     offset = int(qs.get("offset", ["0"])[0])
                     max_chars = int(qs.get("max_chars", ["30000"])[0])
+                    round_num = int(qs["round"][0]) if "round" in qs else None
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid integer parameter in inspect query"})
                     return
@@ -510,6 +511,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     end_line=end_line,
                     offset=offset,
                     max_chars=max_chars,
+                    round_num=round_num,
                 )
                 want_parsed = qs.get("parsed", ["0"])[0] in {"1", "true", "True"}
                 if ok and isinstance(result, dict):
@@ -522,7 +524,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                             ),
                         }
                     self._send_json(HTTPStatus.OK, result)
-                elif want_parsed and mode == "diff" and (rec.get("approval") or {}).get("diff_preview") is not None:
+                elif round_num is None and want_parsed and mode == "diff" and (rec.get("approval") or {}).get("diff_preview") is not None:
                     apr = rec["approval"]
                     self._send_json(HTTPStatus.OK, {
                         "task_id": task_id,

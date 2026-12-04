@@ -615,7 +615,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         types.Tool(
             name="app_get_task_diff",
             title="App Get Task Diff",
-            description="App-only: lazily fetch parsed diff for a task or a single file from its bound Git snapshot.",
+            description="App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -623,6 +623,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "file_path": {"type": ["string", "null"]},
                     "offset": {"type": "integer", "default": 0, "minimum": 0},
                     "max_chars": {"type": "integer", "default": 50000, "minimum": 100, "maximum": 100000},
+                    "round": {"type": "integer", "minimum": 1},
                 },
                 "required": ["task_id"],
             },
@@ -1039,13 +1040,14 @@ async def run_server(
                 file_path = args.get("file_path")
                 offset = int(args.get("offset", 0))
                 max_chars = int(args.get("max_chars", 50000))
+                round_num = args.get("round")
                 if engine is not None:
                     rec = engine.get_task(tid)
                     if not rec:
                         err = {"mode": mode_tag, "error": f"Task not found: {tid}"}
                         return _text_result(err, is_error=True, structured=err)
                     ok_i, res_i = WorktreeManager.inspect_task_content(
-                        rec, mode="diff", file_path=file_path, offset=offset, max_chars=max_chars,
+                        rec, mode="diff", file_path=file_path, offset=offset, max_chars=max_chars, round_num=round_num,
                     )
                     if ok_i and isinstance(res_i, dict):
                         payload_d = {
@@ -1058,7 +1060,7 @@ async def run_server(
                         }
                         return _text_result(payload_d, structured=payload_d)
                     apr = rec.get("approval") or {}
-                    if apr.get("diff_preview") is not None:
+                    if round_num is None and apr.get("diff_preview") is not None:
                         payload_d = {
                             "mode": mode_tag,
                             "task_id": tid,
@@ -1077,6 +1079,8 @@ async def run_server(
                 }
                 if file_path:
                     q_params["file_path"] = str(file_path)
+                if round_num is not None:
+                    q_params["round"] = round_num
                 code_d, body_d = await anyio.to_thread.run_sync(
                     _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/inspect?{urlencode(q_params)}"
                 )

@@ -395,11 +395,9 @@ async function refreshBrief(silent: boolean, approvalId?: string | null, afterDe
   try {
     const data = await rpc.getTaskBrief(cur.taskId, approvalId);
     if (refreshRequest !== request || cur.submittingPhase) return;
-    const files = data.approval?.changed_files || data.task?.approval?.changed_files || [];
-    if (cur.diffState && files.length) {
-      if (!cur.payload) cur.diffState.selectedFile = files[0];
-      cur.diffState.changedFiles = [...files];
+    if (cur.diffState && (cur.diffState.round === undefined || !silent)) {
       cur.diffState.cache.clear();
+      cur.diffState.errors.clear();
     }
     cur.payload = data;
     if (standaloneWeb && data.task?.task_id) {

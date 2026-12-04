@@ -51,7 +51,7 @@ type DiffStatEntry = { displayPath: string; path: string | undefined } & (
   { binary: string } | { count: number; addedMarks: number; deletedMarks: number }
 );
 
-export function parseDiffStat(statText: string, files: string[] = []): { header: string; entries: DiffStatEntry[] } | null {
+export function parseDiffStat(statText: string, files: string[] = []) {
   const lines = statText.trim().split(/\r?\n/);
   const firstFile = lines[0].startsWith("Commits on branch ") ? lines.indexOf("") + 1 : 0;
   const lastLine = lines.at(-1)?.trim() ?? "";
@@ -72,16 +72,44 @@ export function parseDiffStat(statText: string, files: string[] = []): { header:
       entries.push({ displayPath, path, count: Number(count), addedMarks, deletedMarks: (marks?.length ?? 0) - addedMarks });
     }
   }
-  return { header: firstFile ? lines.slice(0, firstFile - 1).join("\n") : "", entries };
+  const numberWidth = entries.reduce((width, entry) =>
+    "binary" in entry ? width : Math.max(width, String(entry.count).length + 1), 2);
+  return { header: firstFile ? lines.slice(0, firstFile - 1).join("\n") : "", entries, numberWidth };
 }
 
-export function renderDiffStatBar(added: number, deleted: number): HTMLSpanElement | null {
-  if (!added && !deleted) return null;
+function renderDiffStatBar(added: number, deleted: number): HTMLSpanElement {
   const bar = el("span", "diff-stat-bar");
   bar.setAttribute("aria-hidden", "true");
   if (added) bar.appendChild(el("span", "diff-stat-add")).style.flexGrow = String(added);
   if (deleted) bar.appendChild(el("span", "diff-stat-del")).style.flexGrow = String(deleted);
   return bar;
+}
+
+export function renderDiffStatValues(entry: DiffStatEntry, compact = false): HTMLSpanElement {
+  const isPlain = "binary" in entry || !(entry.addedMarks + entry.deletedMarks);
+  const values = el("span", `diff-stat-values mono${compact ? " brief-file-stat" : ""}${isPlain ? " is-plain" : ""}`);
+  if ("binary" in entry) {
+    values.appendChild(el("span", "diff-stat-count", compact ? "Bin" : entry.binary));
+    values.title = entry.binary;
+    return values;
+  }
+
+  const { count, addedMarks, deletedMarks } = entry;
+  const marks = addedMarks + deletedMarks;
+  if (!marks) {
+    values.appendChild(el("span", "diff-stat-count", count));
+    return values;
+  }
+
+  // Git can scale mixed +/- graphs to fit its output width.
+  if (addedMarks && deletedMarks && count !== marks) {
+    values.appendChild(el("span", "diff-stat-estimate", "≈"));
+    values.title = `共 ${count} 行变动，增删数为估算`;
+  }
+  const added = Math.round(count * addedMarks / marks);
+  values.append(el("span", "stat-add", `+${added}`), el("span", "stat-del", `-${count - added}`),
+    renderDiffStatBar(addedMarks, deletedMarks));
+  return values;
 }
 
 export function renderDiffStatBody(
@@ -91,6 +119,7 @@ export function renderDiffStatBody(
   if (!stat) return el("pre", "raw-pre", statText);
 
   const list = el("ul", "diff-stat-list");
+  list.setAttribute("style", `--diff-stat-number-width: ${stat.numberWidth}ch`);
   for (const [index, entry] of stat.entries.entries()) {
     const { displayPath, path } = entry;
     const item = list.appendChild(el("li"));
@@ -103,11 +132,7 @@ export function renderDiffStatBody(
     const row = item.appendChild(button ?? el("span", "diff-stat-row mono"));
     const label = row.appendChild(el("span", "diff-stat-path", path ?? displayPath));
     label.title = displayPath;
-    row.appendChild(el("span", "diff-stat-count", "binary" in entry ? entry.binary : entry.count));
-    if (!("binary" in entry)) {
-      const bar = renderDiffStatBar(entry.addedMarks, entry.deletedMarks);
-      if (bar) row.appendChild(bar);
-    }
+    row.appendChild(renderDiffStatValues(entry));
   }
 
   if (!stat.header) return list;
@@ -290,6 +315,8 @@ function formatFileDiffForContext(taskId: string, file: ParsedDiffFile): string 
 
 export interface LazyDiffState {
   taskId: string;
+  scope: string;
+  round?: number;
   changedFiles: string[];
   selectedFile: string | null;
   viewMode: "unified" | "split";
@@ -298,9 +325,11 @@ export interface LazyDiffState {
   cache: Map<string | null, DiffPayload>;
 }
 
-export function createLazyDiffState(taskId: string, changedFiles: string[]): LazyDiffState {
+export function createLazyDiffState(taskId: string, changedFiles: string[], scope: string, round?: number): LazyDiffState {
   return {
     taskId,
+    scope,
+    round,
     changedFiles: [...changedFiles],
     selectedFile: changedFiles.length > 0 ? changedFiles[0] : null,
     viewMode: "unified",
@@ -333,9 +362,16 @@ export function renderLazyDiffPanel(
   const loadDiff = async () => {
     diffState.loading.add(selectedFile);
     try {
-      const res = await rpc.getTaskDiff(diffState.taskId, selectedFile, 0, 60000);
+      const res = await rpc.getTaskDiff(diffState.taskId, selectedFile, 0, 60000, diffState.round);
       if (res.error) {
-        diffState.errors.set(selectedFile, res.error);
+        if (diffState.round !== undefined && /has no (?:valid )?recorded snapshot|checkpoint is unavailable/i.test(res.error)) {
+          diffState.cache.set(selectedFile, { task_id: diffState.taskId, round_unavailable: true });
+        } else {
+          diffState.errors.set(selectedFile, res.error);
+        }
+      } else if (diffState.round !== undefined && res.round !== diffState.round) {
+        // Older servers can ignore the round parameter and return the current patch.
+        diffState.cache.set(selectedFile, { task_id: diffState.taskId, round_unavailable: true });
       } else {
         diffState.cache.set(selectedFile, res);
         if (Array.isArray(res.changed_files) && res.changed_files.length && !diffState.changedFiles.length) {
@@ -365,7 +401,6 @@ export function renderLazyDiffPanel(
   };
 
   const toolbar = container.appendChild(el("div", "diff-toolbar"));
-  // A file selected from an earlier round can still be inspected by path.
   const paths = selectedFile && !filesForPicker.includes(selectedFile)
     ? [...filesForPicker, selectedFile] : filesForPicker;
   if (paths.length > 8) {
@@ -463,6 +498,11 @@ export function renderLazyDiffPanel(
     return;
   }
 
+  if (currentPayload?.round_unavailable) {
+    container.appendChild(el("div", "empty-box", `未能读取 R${diffState.round} 的 Diff 快照。`)).setAttribute("role", "status");
+    return;
+  }
+
   const parsed = currentPayload?.parsed_diff;
   const files = parsed?.files || [];
   if (currentPayload?.truncated) {
@@ -505,8 +545,9 @@ export function renderLazyDiffPanel(
       if (file.status !== "deleted") {
         const openBtn = el("button", "btn btn-xs icon-label");
         openBtn.type = "button";
-        openBtn.append(icons.externalLink(), document.createTextNode("打开源码"));
-        openBtn.title = "在 IDE 侧边栏打开源码";
+        const label = diffState.round === undefined ? "打开源码" : "打开当前源码";
+        openBtn.append(icons.externalLink(), document.createTextNode(label));
+        openBtn.title = `在 IDE 侧边栏${label}`;
         openBtn.addEventListener("click", () => void hostOpts.onOpenFile(file.path));
         actions.appendChild(openBtn);
       }
@@ -516,9 +557,10 @@ export function renderLazyDiffPanel(
         attachBtn.type = "button";
         attachBtn.title = "将该文件 Diff 附带为下一条对话消息的上下文";
         attachBtn.addEventListener("click", async () => {
+          const roundLabel = diffState.round === undefined ? "" : `R${diffState.round} `;
           const ok = await hostOpts.host.attachModelContext(
-            `Diff: ${file.path}`,
-            formatFileDiffForContext(diffState.taskId, file)
+            `${roundLabel}Diff: ${file.path}`,
+            roundLabel + formatFileDiffForContext(diffState.taskId, file)
           );
           if (ok) {
             hostOpts.onNotice("ok", `已将 ${file.path} 的 Diff 附带到输入框上下文。`);

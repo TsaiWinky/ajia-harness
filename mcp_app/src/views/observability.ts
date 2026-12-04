@@ -1,5 +1,5 @@
 import { el, taskStatusLabel } from "../markdown";
-import type { AiReview, ApprovalRecord, LiveActivity, TaskRecord, TaskUsage, UsageBucket } from "../types";
+import type { AiReview, ApprovalRecord, LiveActivity, LiveActivityItem, TaskRecord, TaskUsage, UsageBucket } from "../types";
 
 export const VERDICT_LABELS: Record<string, string> = {
   approve: "建议批准",
@@ -68,6 +68,21 @@ const PHASE_LABELS: Record<LiveActivity["phase"], string> = {
   failed: "失败",
   cancelled: "已取消",
 };
+
+export function formatActivitySummary(item: LiveActivityItem, worktree?: string | null): string {
+  const { kind, summary, target } = item;
+  if ((kind !== "read" && kind !== "edit") || !worktree || !target) return summary;
+  const root = worktree.replaceAll("\\", "/").replace(/\/+$/, "");
+  const path = target.replaceAll("\\", "/");
+  if (!root || !path.startsWith(`${root}/`)) return summary;
+
+  const relative = path.slice(root.length + 1);
+  const compact = target.replace(/\s+/g, " ");
+  if (summary.includes(compact)) return summary.replace(compact, () => relative);
+  // The activity summary can be shortened before the end of the original target.
+  const cut = /^(\S+ )(.+)…$/.exec(summary);
+  return cut && compact.startsWith(cut[2]) ? cut[1] + relative : summary;
+}
 
 export function taskPhaseLabel(task: TaskRecord): string {
   const phase = task.live_activity?.phase;

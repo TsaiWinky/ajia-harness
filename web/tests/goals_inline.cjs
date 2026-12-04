@@ -257,7 +257,10 @@ test('Brief PR tabs precede the content, expose selection, and support keyboard 
   assert.equal(byClass(totals, 'stat-add')[0].textContent, '+350');
   assert.equal(byClass(totals, 'stat-del')[0].textContent, '-214');
   assert.equal(byClass(stat, 'diff-stat-path')[0].textContent, 'src/a.ts');
-  assert.equal(byClass(stat, 'diff-stat-count')[0].textContent, '564');
+  const [rowValues] = byClass(stat, 'diff-stat-values');
+  assert.equal(byClass(rowValues, 'diff-stat-estimate')[0].textContent, '≈');
+  assert.equal(byClass(rowValues, 'stat-add')[0].textContent, '+282');
+  assert.equal(byClass(rowValues, 'stat-del')[0].textContent, '-282');
 
   const keypress = tab('diff').fire('keydown', { key: 'ArrowRight' });
   assert.equal(keypress.defaultPrevented, true);
@@ -332,6 +335,91 @@ test('Brief Diff shows archive warnings only for the affected selection and copi
   assert.match(app.root.textContent, /已截断显示。可在上方切换文件/);
 });
 
+test('Brief Diff keeps same-path patches scoped to the selected round and rejects unscoped responses', async () => {
+  const task = { task_id: 'round-diff', status: 'completed', rework_count: 1,
+    approval: { changed_files: ['shared.ts', 'current.ts'] }, rounds: [
+      { round: 1, changed_files: ['shared.ts', 'old-only.ts'], diff_stat: 'shared.ts | 1 +' },
+      { round: 2, changed_files: ['shared.ts', 'current.ts'], diff_stat: 'shared.ts | 2 ++' },
+    ] };
+  const requests = [];
+  const app = mcpHarness(bundle, task, {
+    getDiff({ file_path, round }) {
+      requests.push([file_path, round]);
+      const content = round === 1 && file_path === 'shared.ts' ? 'from round one' : 'from round two';
+      return {
+        ...(round === 1 && file_path === 'shared.ts' ? { round } : {}),
+        diff: content,
+        parsed_diff: { files: [{ path: file_path, status: 'modified', hunks: [{ lines: [
+          { type: 'add', old_line: null, new_line: 1, content },
+        ] }] }] },
+      };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  const tab = key => app.document.getElementById(`brief-tab-${key}`);
+  tab('diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /R2 · 代码变更.*from round two/);
+
+  tab('overview').fire('click');
+  app.button('R1').fire('click');
+  tab('diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /R1 · 代码变更.*from round one/);
+  assert.doesNotMatch(app.root.textContent, /current\.ts|from round two/);
+
+  app.button('old-only.ts').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /未能读取 R1 的 Diff 快照/);
+  assert.doesNotMatch(app.root.textContent, /from round two/);
+  assert.equal(app.button('复制 Diff').disabled, true);
+
+  tab('overview').fire('click');
+  app.button('R2 · 当前').fire('click');
+  tab('diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /R2 · 代码变更.*from round two/);
+  assert.deepEqual(requests, [['shared.ts', undefined], ['shared.ts', 1], ['old-only.ts', 1], ['shared.ts', undefined]]);
+});
+
+test('Brief historical round Diff preserves transient errors with retry while handling missing snapshots cleanly', async () => {
+  const task = {
+    task_id: 'round-diff-err', status: 'completed', rework_count: 1,
+    rounds: [
+      { round: 1, changed_files: ['a.ts', 'b.ts'], snapshot: ['0'.repeat(40), '1'.repeat(40)] },
+      { round: 2, changed_files: ['a.ts'], snapshot: ['0'.repeat(40), '2'.repeat(40)] },
+    ],
+    approval: { approval_id: 'a-2', status: 'approved', is_pending: false, changed_files: ['a.ts'] },
+  };
+  let calls = 0;
+  const app = mcpHarness(bundle, task, {
+    getDiff({ file_path, round }) {
+      calls += 1;
+      if (round === 1 && file_path === 'a.ts' && calls === 1) return { error: 'daemon timeout' };
+      if (round === 1 && file_path === 'b.ts') return { error: 'Round 1 has no recorded snapshot' };
+      return {
+        round, diff: '+ok',
+        parsed_diff: { files: [{ path: file_path, status: 'modified', hunks: [{ lines: [{ type: 'add', old_line: null, new_line: 1, content: 'ok' }] }] }] },
+      };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('R1').fire('click');
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /加载 Diff 失败：daemon timeout/);
+  app.button('重试').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /ok/);
+  app.button('b.ts').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /未能读取 R1 的 Diff 快照/);
+});
+
 test('Brief Diff stat preserves commit notes and selects the matching text, binary, or renamed file', async () => {
   const notes = 'Commits on branch (2):\n123abcd change text\n234bcde rename the file';
   const files = ['src/main.ts', 'assets/icon.bin', 'src/old.ts', 'src/new.ts', 'src/文件.ts', 'very/long/path/other.ts'];
@@ -362,6 +450,7 @@ test('Brief Diff stat preserves commit notes and selects the matching text, bina
   const overviewStats = byClass(app.root, 'brief-file-row').map(row => byClass(row, 'brief-file-stat')[0]);
   const [mixed, binaryStat, missing, renamedStat, addedStat, deletedStat] = overviewStats;
   const counts = stat => ['stat-add', 'stat-del'].map(name => byClass(stat, name)[0].textContent);
+  assert.match(byClass(app.root, 'brief-file-list')[0].getAttribute('style'), /--diff-stat-number-width: 4ch/);
   assert.deepEqual(counts(mixed), ['+75', '-32']);
   assert.equal(mixed.firstChild.textContent, '≈');
   assert.match(mixed.title, /107 行变动/);
@@ -372,9 +461,11 @@ test('Brief Diff stat preserves commit notes and selects the matching text, bina
   assert.equal(mixed.parent.children.at(-2), mixed);
   assert.ok(mixed.parent.children.at(-1).classList.contains('brief-file-open'));
   assert.equal(binaryStat.textContent, 'Bin');
+  assert.ok(binaryStat.classList.contains('is-plain'));
   assert.equal(binaryStat.title, 'Bin 2 -> 7 bytes');
   assert.equal(missing, undefined);
   assert.equal(renamedStat.textContent, '0');
+  assert.ok(renamedStat.classList.contains('is-plain'));
   assert.deepEqual(counts(addedStat), ['+1', '-0']);
   assert.deepEqual(counts(deletedStat), ['+0', '-2']);
   for (const stat of [binaryStat, renamedStat]) assert.equal(byClass(stat, 'diff-stat-bar').length, 0);
@@ -387,8 +478,11 @@ test('Brief Diff stat preserves commit notes and selects the matching text, bina
   const rows = () => byClass(stat(), 'diff-stat-row');
   const [text, binary, rename, quoted, shortened] = rows();
   assert.deepEqual(rows().map(row => row.tag), Array(5).fill('button'));
-  assert.deepEqual(rows().map(row => byClass(row, 'diff-stat-count')[0].textContent),
-    ['107', 'Bin 2 -> 7 bytes', '0', '1', '2']);
+  assert.match(byClass(stat(), 'diff-stat-list')[0].getAttribute('style'), /--diff-stat-number-width: 4ch/);
+  assert.equal(byClass(text, 'diff-stat-estimate')[0].textContent, '≈');
+  assert.match(byClass(text, 'diff-stat-values')[0].title, /107 行变动/);
+  assert.deepEqual([text, quoted, shortened].map(counts), [['+75', '-32'], ['+1', '-0'], ['+0', '-2']]);
+  assert.deepEqual([binary, rename].map(row => byClass(row, 'diff-stat-count')[0].textContent), ['Bin 2 -> 7 bytes', '0']);
   const [bar] = byClass(text, 'diff-stat-bar');
   assert.deepEqual(bar.children.map(segment => [segment.className, segment.style.flexGrow]),
     [['diff-stat-add', '7'], ['diff-stat-del', '3']]);
@@ -423,6 +517,7 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.match(css, /\.dashboard-action\s*\{[^}]*min-height: 32px;/);
   assert.match(css, /\.dashboard-action\.refresh-action\s*\{[^}]*width: 32px;[^}]*height: 32px;/);
   assert.match(css, /\.dashboard-action\.brief-back-btn\s*\{[^}]*min-height: 32px;/);
+  assert.match(css, /\.pr-tabs\s*\{[^}]*position: sticky;[^}]*top: 0;[^}]*background: var\(--canvas\);/);
   assert.match(css, /\.pr-tab\[aria-selected="true"\]\s*\{[^}]*border-bottom-color: var\(--text\);/);
   assert.match(css, /\.pr-tab \.count-badge\s*\{[^}]*border: 0;[^}]*background: var\(--tertiary\);/);
   assert.match(css, /\.row-between[^{}]*\{[^}]*flex-wrap: wrap;/);
@@ -442,7 +537,7 @@ test('Brief CSS uses a vertical stepper, shared refresh sizing, and a wrapping a
   assert.doesNotMatch(css, /font(?:-size)?:[^;]*\b11\.5px/);
 });
 
-test('Brief CSS layers the approval stamp over the full-width title with theme-aware ink', () => {
+test('Brief CSS layers the 90x90 approval stamp over the full-width title with theme-aware ink', () => {
   const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
   assert.match(css, /^\.brief-header \.title-wrap\.has-approval-stamp\s*\{\s*position: relative;\s*\}/m);
   assert.doesNotMatch(css, /\.brief-header \.title-wrap[^{}]*\{[^}]*\b(?:padding-inline-end|min-height):/);
@@ -452,13 +547,14 @@ test('Brief CSS layers the approval stamp over the full-width title with theme-a
   assert.match(stamp, /transform: translateY\(-50%\) rotate\(-14deg\);/);
   assert.match(stamp, /pointer-events: none;[^}]*user-select: none;/);
   assert.match(stamp, /--stamp-opacity: 0\.72;[^}]*opacity: var\(--stamp-opacity\);[^}]*mix-blend-mode: multiply;/);
+  assert.match(css, /\.approval-stamp svg\s*\{\s*display: block;\s*width: 90px;\s*height: 90px;\s*\}/);
   assert.match(css, /:root\[data-theme="dark"\] \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
   assert.match(css, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-theme\]\) \.approval-stamp\s*\{\s*--stamp-opacity: 0\.74;\s*mix-blend-mode: normal;/);
-  assert.match(css, /@media \(width <= 540px\)\s*\{\s*\.approval-stamp\s*\{\s*inset-inline-end: calc\(10% \+ 6px\);\s*\}\s*\.approval-stamp svg\s*\{\s*width: 80px;\s*height: 80px;/);
-
+  assert.match(css, /@media \(width <= 540px\)\s*\{\s*\.approval-stamp\s*\{\s*inset-inline-end: calc\(10% \+ 6px\);\s*\}\s*\.approval-stamp svg\s*\{\s*width: 74px;\s*height: 74px;/);
   assert.match(css, /\.title-wrap:has\(\.approval-stamp\.is-stamping\)\s*\{\s*overflow-x: clip;\s*overflow-y: visible;/);
   assert.match(css, /\.approval-stamp\.is-stamping\s*\{\s*animation: approval-stamp-slam 380ms/);
   assert.match(css, /@keyframes approval-stamp-slam\s*\{[^]*?\bto\s*\{\s*transform: translateY\(-50%\) scale\(1\) rotate\(-14deg\);\s*opacity: var\(--stamp-opacity\);/);
+  assert.match(css, /\.diff-stat-values\.is-plain\s*\{\s*display: inline-flex;\s*\}/);
 });
 
 test('Brief changed-file rows open the matching lazy Diff, while the source buttons open the IDE', async () => {
@@ -722,6 +818,7 @@ test('Brief renders one circular approval stamp in the header for each resolved 
     const stamps = byClass(app.root, 'approval-stamp');
     assert.equal(stamps.length, 1);
     const [stamp] = stamps;
+    assert.ok(stamp.parent.classList.contains('title-wrap'));
     assert.ok(stamp.parent.classList.contains('has-approval-stamp'));
     assert.ok(stamp.parent.parent.classList.contains('brief-header'));
     assert.ok(stamp.classList.contains(`tone-${tone}`));
@@ -739,7 +836,7 @@ test('Brief renders one circular approval stamp in the header for each resolved 
     const [svg] = stamp.children;
     assert.equal(svg.tag, 'svg');
     assert.ok(descendants(svg).every(node => node.namespaceURI === 'http://www.w3.org/2000/svg'));
-    assert.deepEqual(['viewBox', 'width', 'height'].map(name => svg.getAttribute(name)), ['0 0 88 88', '98', '98']);
+    assert.deepEqual(['viewBox', 'width', 'height'].map(name => svg.getAttribute(name)), ['0 0 88 88', '90', '90']);
     const [defs, ink] = svg.children;
     const [filter] = defs.children;
     assert.equal(filter.getAttribute('id'), 'approval-stamp-ink');
@@ -971,7 +1068,7 @@ test('Brief toast shows status or alert and dismisses without replacing the acti
   assert.notEqual(icons[0], icons[1]);
 });
 
-test('Brief checkpoint restore still requires confirmation and returns to the latest round', async () => {
+test('Brief checkpoint restore still requires confirmation and marks the restored round as current', async () => {
   const task = {
     task_id: 'pr-rollback', status: 'waiting_for_approval', rework_count: 1, last_event_seq: 42,
     worktree_path: '/worktree', worktree_exists: true,
@@ -1005,7 +1102,8 @@ test('Brief checkpoint restore still requires confirmation and returns to the la
   assert.deepEqual({ ...args }, {
     task_id: task.task_id, target_round: 1, mode: 'prepare_approval', steer_note: null, expected_event_seq: 42,
   });
-  assert.equal(app.button('最新').getAttribute('aria-pressed'), 'true');
+  assert.equal(app.button('R1 · 当前').getAttribute('aria-pressed'), 'true');
+  assert.equal(app.button('R2').getAttribute('aria-pressed'), 'false');
   assert.match(byClass(app.root, 'toast-banner')[0].textContent, /已恢复 R1 快照并生成新审批单/);
   assert.ok(app.button('批准并合并'));
 });
@@ -1126,7 +1224,8 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
   const [overviewTitle, roundsControl, ledger] = overviewHead.children;
   assert.equal(overviewTitle.textContent, '执行概览');
   assert.ok(overviewTitle.classList.contains('card-title'));
-  assert.deepEqual(roundsControl.children.map(button => button.textContent), ['最新', 'R1', 'R2', 'R3']);
+  assert.deepEqual(roundsControl.children.map(button => button.textContent), ['R1', 'R2', 'R3 · 当前']);
+  assert.equal(roundsControl.children.at(-1).getAttribute('aria-pressed'), 'true');
   assert.equal(ledger, roundLedger);
   assert.deepEqual(byClass(roundLedger, 'usage-entry').map(entry => entry.textContent), [
     'Coder 100 in · 20 out', 'Reviewer 50 in · 10 out',
@@ -1173,6 +1272,35 @@ test('Brief header copies the task ID and shows a success or warning toast', asy
     assert.equal(byClass(toast, 'toast-message')[0].textContent.trim(), message);
   }
   assert.deepEqual(copied, [task.task_id]);
+});
+
+test('Brief rounds follow the current round while leaving a historical selection in place', async () => {
+  const task = {
+    task_id: 'follow-round', kind: 'cli_exec', status: 'running', rework_count: 1,
+    rounds: [{ round: 1, coder_summary: '第一轮结论' }, { round: 2, coder_summary: '第二轮结论' }],
+  };
+  let polled = task;
+  const app = mcpHarness(bundle, task, { getBrief: () => ({ view: 'brief', task: polled }) });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const buttons = () => byClass(app.root, 'brief-rounds')[0].children.map(button =>
+    [button.textContent, button.getAttribute('aria-pressed')]);
+  assert.deepEqual(buttons(), [['R1', 'false'], ['R2 · 当前', 'true']]);
+  app.button('R1').fire('click');
+  polled = { ...task, rework_count: 2 };
+  [...app.intervals.values()].find(timer => timer.ms === 3000).fn();
+  await app.flush();
+  assert.deepEqual(buttons(), [['R1', 'true'], ['R2', 'false'], ['R3 · 当前', 'false']]);
+  assert.match(byClass(app.root, 'brief-conclusion')[0].textContent, /第一轮结论/);
+
+  app.button('R3 · 当前').fire('click');
+  assert.deepEqual(buttons().at(-1), ['R3 · 当前', 'true']);
+  polled = { ...polled, rework_count: 3, rounds: [...polled.rounds, { round: 3 }] };
+  [...app.intervals.values()].find(timer => timer.ms === 3000).fn();
+  await app.flush();
+  assert.deepEqual(buttons(), [['R1', 'false'], ['R2', 'false'], ['R3', 'false'], ['R4 · 当前', 'true']]);
 });
 
 test('Brief header adds reviewer metadata only when review data supports it', async () => {
@@ -1540,7 +1668,7 @@ test('Brief pipeline shows the decision for the current approval and the histori
 
   app.button('R1').fire('click');
   assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
-  app.button('最新').fire('click');
+  app.button('R2 · 当前').fire('click');
 
   app.result({ view: 'brief', task: {
     ...task, status: 'completed',
@@ -1556,7 +1684,7 @@ test('Brief pipeline shows the decision for the current approval and the histori
   assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
   app.button('R2').fire('click');
   assert.deepEqual(pipelineSteps(app.root)['人工定夺'], timedStep('人工定夺', '曾进入审批', supersededAt));
-  app.button('R1').fire('click');
+  app.button('R1 · 当前').fire('click');
   assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
 });
 
@@ -2115,7 +2243,7 @@ test('Brief check disclosure choices persist through polling and reset for anoth
   assert.match(rows()[0].textContent, /调整上轮代码/);
   assert.deepEqual(open(), [true]);
   toggleCheck(rows()[0], false);
-  app.button('最新').fire('click');
+  app.button('R2 · 当前').fire('click');
   assert.deepEqual(open(), [false, false]);
   assert.equal(byClass(app.root, 'checks-card')[0].firstChild.textContent, '自动化检查');
   assert.equal(rows().length, 2);
@@ -2472,9 +2600,18 @@ test('Dashboard renders Commit badges and combines all status segments with live
   tab('failed').fire('click');
   assert.deepEqual(ids(), ['job-failed']);
   search('worker', []);
-  assert.equal(byClass(app.root, 'empty-box')[0].textContent, '当前筛选条件下没有任务。');
-  tab('all').fire('click');
-  assert.deepEqual(ids(), ['job-running']);
+  const [empty] = byClass(app.root, 'dashboard-empty');
+  assert.equal(empty.firstChild.textContent, '当前筛选条件下没有任务。');
+  assert.equal(empty.firstChild.getAttribute('role'), 'status');
+  const clearFilters = app.button('清空筛选');
+  clearFilters.focus();
+  clearFilters.fire('click');
+  assert.equal(tab('all').getAttribute('aria-pressed'), 'true');
+  assert.equal(input().value, '');
+  assert.equal(app.document.activeElement, input());
+  assert.deepEqual(ids(), tasks.map(task => task.task_id));
+  assert.equal(app.button('清空筛选'), undefined);
+  search('worker', ['job-running']);
 
   input().focus();
   input().setSelectionRange(3, 3, 'none');
@@ -2501,6 +2638,18 @@ test('Dashboard renders Commit badges and combines all status segments with live
   await app.afterFallbackDelay();
   assert.deepEqual(ids(), ['job-completed']);
   assert.equal(app.document.activeElement, input());
+});
+
+test('Dashboard keeps the global empty state free of the clear filters action', async () => {
+  const app = mcpHarness(bundle, {}, { dashboardTasks: [] });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [] });
+  await app.flush();
+  const [search] = byClass(app.root, 'search-input');
+  search.value = '不存在';
+  search.fire('input');
+  assert.match(byClass(app.root, 'dashboard-empty')[0].textContent, /当前没有 CLI 任务/);
+  assert.equal(app.button('清空筛选'), undefined);
 });
 
 test('Dashboard hides empty secondary filters unless selected and sums the server active counts', async () => {
@@ -3046,12 +3195,32 @@ test('Dashboard CSS keeps history times aligned and moves recovery actions below
   assert.match(css, /\.history-main\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;/);
   assert.match(css, /\.history-main \.card-title, \.history-main \.task-excerpt\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
   assert.match(css, /\.history-meta \.task-meta-time\s*\{[^}]*min-width:\s*11ch;[^}]*text-align:\s*end;/);
-  assert.match(css, /@media \(width < 640px\)\s*\{\s*\.history-main \.task-excerpt\s*\{\s*display:\s*none;/);
-  assert.match(css, /\.history-row > \.task-card-actions\s*\{[^}]*grid-column:\s*2 \/ -1;[^}]*grid-row:\s*2;[^}]*justify-content:\s*flex-start;/);
+  assert.match(css, /\.history-main \.card-title\s*\{[^}]*-webkit-line-clamp:\s*2;[^}]*white-space:\s*normal;/);
+  assert.match(css, /\.history-row > \.history-meta\s*\{\s*grid-area:\s*2 \/ 2;/);
+  assert.match(css, /\.history-row > \.task-card-actions\s*\{[^}]*grid-area:\s*3 \/ 2;[^}]*justify-content:\s*flex-start;/);
   assert.match(css, /\.history-row:is\(:hover, :focus-within\)\s*\{\s*background:\s*var\(--surface-hover\);/);
   assert.match(css, /\bbody\s*\{[^}]*font-variant-numeric: tabular-nums;/);
   assert.match(css, /\.seg-count\s*\{[^}]*font-variant-numeric: tabular-nums;/);
   assert.match(css, /\.seg-tab\[aria-pressed="true"\], \.brief-rounds \.chip-btn\.active\s*\{\s*box-shadow: var\(--rim\), 0 1px 2px light-dark\(/);
+});
+
+test('Dashboard shows a relative path for the current edit and still finds the full path in search', async () => {
+  const worktree_path = '/repo/runtime/worktrees/task-001';
+  const target = `${worktree_path}/src/main.ts`;
+  const summary = `修改文件 ${target}`;
+  const task = { task_id: 'live-dashboard-path', kind: 'cli_exec', status: 'running', worktree_path,
+    live_activity: { phase: 'coding', current_action: summary, recent: [{ summary, target, kind: 'edit' }] } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+  const [excerpt] = byClass(app.root, 'live-action');
+  assert.equal(excerpt.textContent, '修改文件 src/main.ts');
+  assert.equal(excerpt.title, summary);
+  const [search] = byClass(app.root, 'search-input');
+  search.value = '/repo/runtime';
+  search.fire('input');
+  assert.equal(byClass(app.root, 'task-card').length, 1);
 });
 
 test('Dashboard translates known history reasons and keeps other error messages', async () => {

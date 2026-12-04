@@ -793,20 +793,17 @@ class WorktreeManager:
         end_line: int | None = None,
         offset: int = 0,
         max_chars: int = 30000,
+        round_num: int | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
-        """Inspect a pending approval's snapshot, or the current worktree for other tasks."""
+        """Inspect a recorded round, a pending approval, or the current worktree."""
         if task.get("kind") != "cli_exec":
             return False, "inspect_cli_task is only supported for cli_exec tasks"
-        wt_raw = task.get("worktree_path")
-        if not wt_raw:
-            return False, "Task has no active worktree to inspect"
-        wt = Path(str(wt_raw))
-        if not (wt / ".git").exists():
-            return False, f"Worktree is not available on disk: {wt}"
 
         norm_mode = (mode or "diff").strip().lower()
         if norm_mode not in {"diff", "file"}:
             return False, f"Invalid mode: {mode!r} (expected 'diff' or 'file')"
+        if round_num is not None and (type(round_num) is not int or round_num < 1 or norm_mode != "diff"):
+            return False, "round must be a positive integer and requires mode='diff'"
         if offset < 0:
             return False, "offset must be >= 0"
         if not 100 <= max_chars <= 100000:
@@ -823,20 +820,42 @@ class WorktreeManager:
                     return False, f"Invalid file_path: {file_path!r}"
                 norm_path = "/".join(parts)
 
-        apr = task.get("approval") or {}
-        raw_snap = apr.get("snapshot")
-        if (
-            task.get("status") == "waiting_for_approval" and apr.get("status") == "pending"
-            and isinstance(raw_snap, (list, tuple))
-            and len(raw_snap) == 2
-            and all(isinstance(s, str) and s.strip() for s in raw_snap)
-        ):
-            head_sha, tree_sha = raw_snap[0].strip(), raw_snap[1].strip()
+        if round_num is not None:
+            record = next((r for r in task.get("rounds") or [] if r.get("round") == round_num), None)
+            repo_root = (task.get("cli_spec") or {}).get("repo_root")
+            if record is None or not repo_root:
+                return False, f"Round {round_num} has no recorded snapshot"
+            wt = Path(repo_root)
+            snapshot = record.get("snapshot")
+            if snapshot is None and record.get("checkpoint_ref"):
+                try:
+                    ref = cls.checkpoint_ref(task["task_id"], round_num)
+                    if record["checkpoint_ref"] == ref:
+                        snapshot = cls.checkpoint_snapshot(wt, ref)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                    return False, f"Round {round_num} checkpoint is unavailable"
+            if not (isinstance(snapshot, (list, tuple)) and len(snapshot) == 2
+                    and all(isinstance(sha, str) and _OBJECT_ID.fullmatch(sha) for sha in snapshot)):
+                return False, f"Round {round_num} has no valid recorded snapshot"
+            head_sha, tree_sha = snapshot
         else:
-            try:
-                head_sha, tree_sha = cls.review_snapshot(wt)
-            except Exception as exc:
-                return False, str(exc)
+            wt_raw = task.get("worktree_path")
+            if not wt_raw:
+                return False, "Task has no active worktree to inspect"
+            wt = Path(str(wt_raw))
+            if not (wt / ".git").exists():
+                return False, f"Worktree is not available on disk: {wt}"
+            apr = task.get("approval") or {}
+            raw_snap = apr.get("snapshot")
+            if (task.get("status") == "waiting_for_approval" and apr.get("status") == "pending"
+                    and isinstance(raw_snap, (list, tuple)) and len(raw_snap) == 2
+                    and all(isinstance(s, str) and s.strip() for s in raw_snap)):
+                head_sha, tree_sha = raw_snap[0].strip(), raw_snap[1].strip()
+            else:
+                try:
+                    head_sha, tree_sha = cls.review_snapshot(wt)
+                except Exception as exc:
+                    return False, str(exc)
 
         diff_ref = task.get("base_commit") or head_sha
 
@@ -910,6 +929,7 @@ class WorktreeManager:
             "total_chars": total_chars,
             "truncated": truncated,
             "diff": chunk,
+            **({"round": round_num} if round_num is not None else {}),
         }
 
     @classmethod
