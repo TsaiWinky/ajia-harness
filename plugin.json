@@ -3,7 +3,7 @@
   "name": "ajia-harness",
   "displayName": "Ajia Harness",
   "version": "0.3.4",
-  "description": "Contract-enforced local CLI agent harness for Codex & Claude with git worktree isolation, read-only AI review, checkpoints, and an MCP App approval gate.",
+  "description": "Plan with Gemini, code with local Codex & Claude. Run parallel tasks in isolated git worktrees with automated tests, read-only AI review, one-click rollback, and a built-in approval control tower.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Ajia Harness Control Tower to inspect active and waiting CLI tasks",
