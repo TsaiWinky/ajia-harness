@@ -100,7 +100,7 @@ class DaemonState:
         self.started_at = time.time()
         self.stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
-        env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN") or os.environ.get("MOCK_APPROVAL_TOKEN")
+        env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN")
         self.approval_token = (
             approval_token.strip()
             if isinstance(approval_token, str) and approval_token.strip()
@@ -1199,7 +1199,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
 def main() -> int:
     parser = argparse.ArgumentParser(description="ajia_harness MCP Mode B Daemon")
     parser.add_argument("--host", default=DEFAULT_HOST)
-    port = os.environ.get("AJIA_HARNESS_PORT") or os.environ.get("MOCK_DAEMON_PORT") or DEFAULT_PORT
+    port = os.environ.get("AJIA_HARNESS_PORT") or DEFAULT_PORT
     parser.add_argument("--port", type=int, default=port)
     parser.add_argument("--state-file", default=str(RUNTIME_DIR / "daemon_state.json"))
     parser.add_argument("--pid-file", default=str(RUNTIME_DIR / "daemon.pid"))

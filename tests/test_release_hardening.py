@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import anyio
@@ -17,7 +19,7 @@ from mcp.client.stdio import stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ajia_harness import server
+from ajia_harness import daemon, server
 
 
 def _start_stub_server(handler_cls: type[BaseHTTPRequestHandler]):
@@ -122,9 +124,68 @@ def test_http_json_does_not_retry_post_on_timeout_after_connect(tmp_path, monkey
 
 def test_default_daemon_url_honors_ajia_harness_port(monkeypatch):
     monkeypatch.delenv("AJIA_HARNESS_URL", raising=False)
-    monkeypatch.delenv("MOCK_DAEMON_URL", raising=False)
     monkeypatch.setenv("AJIA_HARNESS_PORT", "19999")
     assert server._default_daemon_url() == "http://127.0.0.1:19999"
+
+
+@pytest.mark.parametrize("legacy_url", ["", "http://127.0.0.1:29991"])
+def test_server_and_ctl_ignore_mock_daemon_url_and_port(monkeypatch, legacy_url):
+    monkeypatch.delenv("AJIA_HARNESS_URL", raising=False)
+    monkeypatch.delenv("AJIA_HARNESS_PORT", raising=False)
+    monkeypatch.setenv("MOCK_DAEMON_URL", legacy_url)
+    monkeypatch.setenv("MOCK_DAEMON_PORT", "29992")
+    assert server._default_daemon_url() == "http://127.0.0.1:18923"
+
+    ctl_url = subprocess.check_output(
+        [sys.executable, "-c", "from ajia_harness.ctl import DEFAULT_URL; print(DEFAULT_URL)"],
+        cwd=server.BASE_DIR,
+        text=True,
+    )
+    assert ctl_url.strip() == "http://127.0.0.1:18923"
+
+
+@pytest.mark.parametrize("configured_port", [None, "19999"])
+def test_daemon_main_ignores_mock_daemon_port(tmp_path, monkeypatch, configured_port):
+    monkeypatch.setenv("MOCK_DAEMON_PORT", "29992")
+    if configured_port is None:
+        monkeypatch.delenv("AJIA_HARNESS_PORT", raising=False)
+    else:
+        monkeypatch.setenv("AJIA_HARNESS_PORT", configured_port)
+    monkeypatch.setattr(sys, "argv", ["daemon.py"])
+    monkeypatch.setattr(daemon, "RUNTIME_DIR", tmp_path / "runtime")
+    monkeypatch.setattr(daemon, "LOG_DIR", tmp_path / "logs")
+    http_server = Mock(side_effect=RuntimeError("stop before binding"))
+    monkeypatch.setattr(daemon, "ThreadingHTTPServer", http_server)
+
+    with pytest.raises(RuntimeError, match="stop before binding"):
+        daemon.main()
+    http_server.assert_called_once()
+    assert http_server.call_args.args[0] == ("127.0.0.1", int(configured_port or "18923"))
+
+
+def test_server_ignores_mock_approval_token(tmp_path, monkeypatch):
+    monkeypatch.delenv("AJIA_HARNESS_APPROVAL_TOKEN", raising=False)
+    monkeypatch.setenv("MOCK_APPROVAL_TOKEN", "legacy-token")
+    monkeypatch.setattr(server, "get_runtime_dir", lambda: tmp_path)
+    assert server._read_local_approval_token() is None
+    (tmp_path / "approval.token").write_text("file-token\n", encoding="utf-8")
+    assert server._read_local_approval_token() == "file-token"
+
+    monkeypatch.setenv("AJIA_HARNESS_APPROVAL_TOKEN", " env-token ")
+    assert server._read_local_approval_token() == "env-token"
+
+
+def test_daemon_state_ignores_mock_approval_token(tmp_path, monkeypatch):
+    monkeypatch.delenv("AJIA_HARNESS_APPROVAL_TOKEN", raising=False)
+    monkeypatch.setenv("MOCK_APPROVAL_TOKEN", "legacy-token")
+    monkeypatch.setattr(daemon.secrets, "token_urlsafe", lambda _: "generated-token")
+    state = daemon.DaemonState(Mock(), Mock(), Mock(), "127.0.0.1", 18923, data_dir=tmp_path)
+    assert state.is_valid_token("generated-token")
+    assert not state.is_valid_token("legacy-token")
+
+    monkeypatch.setenv("AJIA_HARNESS_APPROVAL_TOKEN", " env-token ")
+    state = daemon.DaemonState(Mock(), Mock(), Mock(), "127.0.0.1", 18923, data_dir=tmp_path)
+    assert state.is_valid_token("env-token")
 
 
 def test_upgraded_adapter_blocks_old_daemon_and_reports_invalid_success_payloads(tmp_path, monkeypatch):

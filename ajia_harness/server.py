@@ -55,10 +55,10 @@ class PaneReceipt:
 
 
 def _default_daemon_url() -> str:
-    explicit = os.environ.get("AJIA_HARNESS_URL") or os.environ.get("MOCK_DAEMON_URL")
+    explicit = os.environ.get("AJIA_HARNESS_URL")
     if explicit and explicit.strip():
         return explicit.strip()
-    port = os.environ.get("AJIA_HARNESS_PORT") or os.environ.get("MOCK_DAEMON_PORT") or "18923"
+    port = os.environ.get("AJIA_HARNESS_PORT") or "18923"
     return f"http://127.0.0.1:{port.strip()}"
 
 
@@ -100,7 +100,7 @@ APP_ONLY_TOOLS = {
 
 
 def _read_local_approval_token() -> str | None:
-    env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN") or os.environ.get("MOCK_APPROVAL_TOKEN")
+    env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN")
     if isinstance(env_token, str) and env_token.strip():
         return env_token.strip()
     token_path = get_runtime_dir() / "approval.token"
@@ -378,6 +378,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     tools = [
         types.Tool(
             name="get_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description=(
                 "Read task status, approval and recent state changes since after_seq. "
                 "Use detail=full for all incremental events."
@@ -393,6 +399,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="wait_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description=(
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
@@ -415,6 +427,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="list_cli_tasks",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description="Read-only list of CLI tasks.",
             inputSchema={
                 "type": "object",
@@ -428,6 +446,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="cancel_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description="Explicitly cancel a running/queued/waiting task by task_id.",
             inputSchema={
                 "type": "object",
@@ -440,6 +464,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="steer_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
             description="Append a steering instruction verbatim to a specific task_id.",
             inputSchema={
                 "type": "object",
@@ -452,6 +482,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="start_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             description=(
                 "提交由任务引擎管理的异步本地 CLI 编码任务。"
                 "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
@@ -500,6 +536,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="rework_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             description=(
                 "Send a waiting_for_approval cli_exec task back to its isolated worktree "
                 "with feedback, preserving thread_id and existing changes. Omit approval_id to use the pending approval."
@@ -516,6 +558,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="resume_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             description=(
                 "Resume a failed or cancelled cli_exec task in-place using its preserved worktree and thread_id "
                 "(e.g. after a timeout), optionally supplying a continuation instruction and larger timeout_sec."
@@ -532,6 +580,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="inspect_cli_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description=(
                 "Read-only inspection of a cli_exec task's bound Git snapshot (full/per-file diff or file contents) "
                 "over MCP without reading cross-workspace worktree files directly."
@@ -552,11 +606,23 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="list_cli_roles",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description="只读列出 agents.json 中的 CLI 角色与自动审查策略。",
             inputSchema={"type": "object", "properties": {}},
         ),
         types.Tool(
             name="open_harness_ui",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
             title="Ajia Harness",
             description=(
                 "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App "
@@ -575,6 +641,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_watch_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             description="App-only: read a watched task's status and acknowledge a message-capable pane.",
             inputSchema={"type": "object", "properties": {
                 "task_id": {"type": "string"}, "watch_id": {"type": "string"},
@@ -585,6 +657,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_list_tasks",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             title="App List Tasks",
             description="App-only: list tasks, status counts, and daemon info for the MCP App UI.",
             inputSchema={
@@ -600,6 +678,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_get_task_brief",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             title="App Get Task Brief",
             description="App-only: fetch compact decision brief for a task without raw large diff payload.",
             inputSchema={
@@ -614,6 +698,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_get_task_diff",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             title="App Get Task Diff",
             description="App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
             inputSchema={
@@ -631,6 +721,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_resolve_approval",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             title="App Resolve Approval",
             description="App-only: human-triggered approve, reject, rework, or continue_review decision from the MCP App UI.",
             inputSchema={
@@ -649,6 +745,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_rollback_round",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             title="App Rollback Round",
             description="App-only: restore a CLI round checkpoint for rework or a new human approval.",
             inputSchema={
@@ -668,6 +770,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_prune_tasks",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
             title="App Prune Tasks",
             description="App-only: prune terminal tasks and clean up their worktrees.",
             inputSchema={"type": "object", "properties": {}},
@@ -675,6 +783,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_retry_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             title="App Retry Task",
             description="App-only: retry a failed or cancelled CLI task in a fresh worktree.",
             inputSchema={
@@ -686,6 +800,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="app_resume_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
             title="App Resume Task",
             description="App-only: resume a failed or cancelled CLI task in its preserved worktree.",
             inputSchema={

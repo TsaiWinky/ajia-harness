@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
@@ -22,8 +23,88 @@ SERVER_SCRIPT = str(BASE_DIR / "server.py")
 DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
+from ajia_harness import server  # noqa: E402
 from ajia_harness.task_engine import TaskEngine, TaskStatus  # noqa: E402
 from ajia_harness.model_view import summarize_tool_result  # noqa: E402
+
+
+HINT_FIELDS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+TOOL_HINTS = {
+    "get_cli_task": (True, False, True, False),
+    "wait_cli_task": (True, False, True, False),
+    "list_cli_tasks": (True, False, True, False),
+    "inspect_cli_task": (True, False, True, False),
+    "list_cli_roles": (True, False, True, False),
+    "app_list_tasks": (True, False, True, False),
+    "app_get_task_brief": (True, False, True, False),
+    "app_get_task_diff": (True, False, True, False),
+    "open_harness_ui": (False, False, False, False),
+    "app_watch_task": (False, False, True, False),
+    "steer_cli_task": (False, False, False, False),
+    "start_cli_task": (False, False, False, True),
+    "rework_cli_task": (False, False, False, True),
+    "resume_cli_task": (False, False, False, True),
+    "app_retry_task": (False, False, False, True),
+    "app_resume_task": (False, False, False, True),
+    "cancel_cli_task": (False, True, True, False),
+    "app_prune_tasks": (False, True, True, False),
+    "app_resolve_approval": (False, True, False, True),
+    "app_rollback_round": (False, True, False, True),
+}
+
+
+def _expected_tool_annotations(cli_only):
+    return {
+        name: dict(zip(HINT_FIELDS, hints, strict=True))
+        for name, hints in TOOL_HINTS.items()
+        if not cli_only or name not in {"cancel_cli_task", "steer_cli_task"}
+    }
+
+
+@pytest.mark.parametrize("cli_only", [False, True])
+def test_build_tools_declares_explicit_annotation_hints(cli_only):
+    tools = server.build_tools(cli_only=cli_only)
+    expected = _expected_tool_annotations(cli_only)
+    assert sorted(tool.name for tool in tools) == sorted(expected)
+    for tool in tools:
+        assert tool.annotations is not None, tool.name
+        hints = tool.annotations.model_dump(by_alias=True, exclude_none=True)
+        assert all(isinstance(hints.get(field), bool) for field in HINT_FIELDS), tool.name
+        assert hints == expected[tool.name], tool.name
+
+
+@pytest.mark.parametrize("cli_only", [False, True])
+def test_mcp_list_tools_serializes_annotation_hints(tmp_path, monkeypatch, cli_only):
+    async def run():
+        client_write, server_read = anyio.create_memory_object_stream(10)
+        server_write, client_read = anyio.create_memory_object_stream(10)
+
+        @asynccontextmanager
+        async def stdio_streams():
+            yield server_read, server_write
+
+        monkeypatch.setattr(server, "stdio_server", stdio_streams)
+        monkeypatch.setattr(server.signal, "signal", lambda *_: None)
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(server.run_server, "b", server.DEFAULT_DAEMON_URL, tmp_path, cli_only)
+                async with client_write, client_read, ClientSession(client_read, client_write) as session:
+                    await session.initialize()
+                    result = await session.list_tools()
+                    assert all(tool.annotations is not None for tool in result.tools)
+
+    anyio.run(run)
+    protocol_log = tmp_path / "protocol_mode_b.jsonl"
+    entries = [json.loads(line) for line in protocol_log.read_text(encoding="utf-8").splitlines()]
+    tools, = [
+        entry["message"]["result"]["tools"]
+        for entry in entries
+        if "tools" in entry["message"].get("result", {})
+    ]
+    annotations = {tool["name"]: tool["annotations"] for tool in tools}
+    assert annotations == _expected_tool_annotations(cli_only)
+    for hints in annotations.values():
+        assert all(isinstance(hints[field], bool) for field in HINT_FIELDS)
 
 
 def test_model_status_reports_current_checks_without_replaying_output():

@@ -27,8 +27,7 @@ PID_FILE = RUNTIME_DIR / "daemon.pid"
 STATE_FILE = RUNTIME_DIR / "daemon_state.json"
 DEFAULT_URL = (
     os.environ.get("AJIA_HARNESS_URL")
-    or os.environ.get("MOCK_DAEMON_URL")
-    or f"http://127.0.0.1:{(os.environ.get('AJIA_HARNESS_PORT') or os.environ.get('MOCK_DAEMON_PORT') or '18923').strip()}"
+    or f"http://127.0.0.1:{(os.environ.get('AJIA_HARNESS_PORT') or '18923').strip()}"
 )
 
 
