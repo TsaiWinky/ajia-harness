@@ -5,3 +5,5 @@ __pycache__/
 runtime/
 logs/
 mcp_app/node_modules/
+/docs/agent-architecture-qa.html
+/docs/antigravity-routing-trial.md

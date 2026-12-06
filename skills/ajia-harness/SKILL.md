@@ -37,6 +37,7 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
      - `prompt`: State the change and its acceptance checks in a few sentences for routine work. Reference tracked design files, examples and repository instructions by path. Include essential details from chat or unavailable mockups directly. Put paths and commands in their contract fields once. Keep complex requirements as detailed as needed.
      - `repo_root`: **Absolute path** of the target Git repository.
      - `role`: `researcher` for read-only investigation, `coder` for implementation, or `reviewer` for read-only review.
+     - For a `workspace-write` task, set `label` to the planned squash commit subject using the [commit message rules](#commit-message-rules) below. Harness uses this value as the default commit subject.
      - `allowed_paths`: File or directory patterns the worker is permitted to modify (e.g. `["scripts/", "tests/test_*.py"]`). An empty list permits no file changes.
      - `forbidden_paths`: Frozen/forbidden paths that must not be touched (e.g. `["reports/", "vendor/", "weights/"]`).
      - `verify_commands`: Host verification commands for write tasks, supplied as shell strings or argument lists (must be authorized in trusted `agents.json`). Explicit commands also run with `auto_review=False`.
@@ -52,3 +53,13 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
    - Human-triggered approval, rejection, rework, rollback, lazy per-file Diff loading, and cleanup run through `visibility: ["app"]` tools (`app_*`, invisible to the model), preserving the strict security invariant that the model cannot self-approve merges.
    - Inside the MCP App, the user can jump directly to workspace source files (`toggle-aux-pane`), attach Diff/verification/review snippets into the next chat message (`updateModelContext`), and request a conversation follow-up. Successful final merges are quiet by default. Pass `notify_after_merge=true` to `open_harness_ui` when another planned phase needs a coordinator turn, or select the merge notification in the pane. Rework and review continuation normally notify the coordinator.
    - The standalone localhost Web UI (`http://127.0.0.1:18923/approve?task_id=...&approval_id=...`) remains available as a fallback for external browsers and `ctl.py`. With `auto_review=True`, eligible low-risk changes can merge automatically under the review policy.
+
+## Commit message rules
+
+Use `<type>(<scope>): <subject>` unless the user specifies a format or the target repository has a more specific written rule. Use `<type>: <subject>` when there is no clear module.
+
+- Choose the type by the main purpose. Use `feat` (new behavior), `fix` (bug fix), `refactor` (restructure without behavior changes), `perf` (performance), `docs` (documentation), `test` (tests), `build` (build, dependencies, or containers), `ci` (CI/CD), `chore` (maintenance), `style` (formatting only), or `revert` (reversal). If the user is planning commits, suggest splitting independent changes.
+- Use one short, recognizable module name for the scope. Prefer names already used in the target repository and avoid generic scopes such as `misc` or `changes`.
+- Keep the subject concise and specific. Base it on the intended change at dispatch and the actual diff when reviewing the commit. Follow the repository's language convention, defaulting to an English imperative, and omit the trailing period.
+
+For example, use `fix(tracker): handle occlusion timeout` or `docs: clarify installation requirements`. If the actual change differs from the planned subject, update it in the approval UI before a human merge.
