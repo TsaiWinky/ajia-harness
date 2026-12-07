@@ -162,8 +162,13 @@ export interface BriefViewState {
   diffState: LazyDiffState | null;
 }
 
-type NotifyPrefs = Pick<BriefViewState, "notifyAfterMerge" | "notifyAfterIntervention">;
-const paneNotifyPrefs = new Map<string, Partial<NotifyPrefs>>();
+interface NotifyPrefs {
+  notifyAfterMerge?: boolean;
+  notifyAfterMergeHint?: boolean;
+  notifyAfterIntervention?: boolean;
+}
+
+const paneNotifyPrefs = new Map<string, NotifyPrefs>();
 
 export function createBriefViewState(
   taskId: string,
@@ -171,8 +176,8 @@ export function createBriefViewState(
   inlineMode: boolean
 ): BriefViewState {
   const prefs = paneNotifyPrefs.get(taskId) ?? {};
-  if (payload?.notify_after_merge && prefs.notifyAfterMerge === undefined) {
-    prefs.notifyAfterMerge = true;
+  if (typeof payload?.notify_after_merge === "boolean") {
+    prefs.notifyAfterMergeHint = payload.notify_after_merge;
     paneNotifyPrefs.set(taskId, prefs);
   }
   return {
@@ -188,7 +193,7 @@ export function createBriefViewState(
     showRawEvents: false,
     reworkOpen: false,
     steerDraft: "",
-    notifyAfterMerge: prefs.notifyAfterMerge ?? false,
+    notifyAfterMerge: prefs.notifyAfterMerge ?? prefs.notifyAfterMergeHint ?? true,
     notifyAfterIntervention: prefs.notifyAfterIntervention ?? true,
     rejectArmed: false,
     skipReviewApprovalId: null,

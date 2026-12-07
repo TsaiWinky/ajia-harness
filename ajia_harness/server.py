@@ -665,7 +665,10 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                             "notify this chat at the next approval or terminal state."
                         ),
                     },
-                    "notify_after_merge": {"type": "boolean", "description": "Enable only when the coordinator has a follow-up after human approval."},
+                    "notify_after_merge": {
+                        "type": "boolean",
+                        "description": "Merge notification is enabled by default in the pane. Pass false for a quiet final merge.",
+                    },
                 },
             },
             meta=HARNESS_PANE_META,
@@ -1110,12 +1113,13 @@ async def run_server(
             if name == "open_harness_ui":
                 tid_opt = args.get("task_id")
                 req_view = args.get("view")
+                notify_after_merge = args.get("notify_after_merge")
                 if args.get("watch") and (not isinstance(tid_opt, str) or not tid_opt.strip() or req_view == "dashboard"):
                     return _text_result({"error": "watch requires a task brief and task_id"}, is_error=True)
                 if isinstance(tid_opt, str) and tid_opt.strip() and req_view != "dashboard":
-                    if args.get("watch") or args.get("notify_after_merge"):
-                        # The host may discard large UI tool results. Deliver the receipt
-                        # with just the status and let the pane load its brief separately.
+                    if args.get("watch") or isinstance(notify_after_merge, bool):
+                        # The host may discard large UI tool results. Send the compact
+                        # result and let the pane load its brief separately.
                         code_u, state = await watch_status(tid_opt.strip())
                         if code_u == 200:
                             payload_u = {"view": "brief", "task": state, "load_brief": True}
@@ -1131,8 +1135,8 @@ async def run_server(
                         else f"Ajia Harness UI error ({code_u}): {payload_u.get('error', 'unknown')}"
                     )
                     if code_u < 400:
-                        if args.get("notify_after_merge") is True:
-                            payload_u["notify_after_merge"] = True
+                        if isinstance(notify_after_merge, bool):
+                            payload_u["notify_after_merge"] = notify_after_merge
                         if args.get("watch") is True:
                             status = payload_u["task"]["status"]
                             summary += f" Status: {status}."

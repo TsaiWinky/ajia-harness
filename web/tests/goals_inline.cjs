@@ -4054,9 +4054,8 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
 
     if (decision === 'approve') {
       const toggle = descendants(app.root).find(node => node.tag === 'input' && node.type === 'checkbox');
-      assert.equal(toggle.checked, false);
-      toggle.checked = true;
-      toggle.fire('change');
+      assert.equal(toggle.parent.textContent.trim(), '合入后通知主对话继续');
+      assert.equal(toggle.checked, true);
     }
     const checkNoSubjectField = () => {
       assert.equal(byClass(app.root, 'commit-subject-field').length, 0);
@@ -4126,6 +4125,9 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
     assert.match(settled.textContent, /正在同步最新状态…/);
     assert.equal(byClass(settled, 'is-spinning').length, 0);
     assert.equal(app.messages.length, 1);
+    if (decision === 'approve') {
+      assert.equal(app.messages[0], `[Ajia Harness] 已批准并合并任务 ${task.task_id}（${label}），请继续后续步骤。`);
+    }
     assert.equal(briefRequests, decision === 'approve' ? 1 : 0);
     assert.equal(renderCount, beforeSubmit + 2);
 
@@ -4205,8 +4207,9 @@ for (const decision of ['continue_review', 'approve', 'regular']) {
       task_id: task.task_id, approval_id: approval.approval_id, decision: decision === 'regular' ? 'approve' : decision,
       steer_note: null, ...(decision === 'approve' ? { confirm_skip_review: true } : {}),
     }]);
+    assert.equal(app.messages.length, 1);
     if (decision === 'continue_review') assert.match(app.messages[0], /wait_cli_task.*验证与 AI Reviewer 审查/);
-    else assert.deepEqual(app.messages, []);
+    else assert.match(app.messages[0], /已批准并合并任务 gate-task/);
   });
 }
 
@@ -4610,19 +4613,45 @@ test('Two mounted panes retry a lost ACK and only the notification owner sends',
   assert.deepEqual([...a.messages, ...b.messages], ['[Ajia Harness] 任务 two-panes 已完成，可读取任务摘要。']);
 });
 
-test('A rework notification preference leaves a later merge opt-in effective', async () => {
+test('An explicit merge notification opt-out survives loading the full brief and keeps approval quiet', async () => {
+  const task = { task_id: 'quiet-merge', label: 'Quiet merge', status: 'waiting_for_approval',
+    approval: { approval_id: 'apr-quiet', status: 'pending', is_pending: true } };
+  const app = mcpHarness(bundle, task, { hostCapabilities: { message: {} } });
+  await app.flush();
+  app.result({
+    view: 'brief', task: { task_id: task.task_id, status: task.status },
+    notify_after_merge: false, load_brief: true,
+  });
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+
+  const toggle = () => descendants(app.root).find(n => n.tag === 'input' && n.type === 'checkbox');
+  assert.equal(toggle().checked, false);
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.equal(toggle().checked, false);
+
+  app.button('批准并合并').fire('click');
+  await app.flush();
+  assert.ok(app.outgoing.includes('app_resolve_approval'));
+  assert.deepEqual(app.messages, []);
+});
+
+test('Merge hints update until a manual toggle, independently of rework notification', async () => {
   const task = { task_id: 'two-switches', label: 'UI change', status: 'waiting_for_approval',
     approval: { approval_id: 'apr-switch', status: 'pending', is_pending: true } };
   const app = mcpHarness(bundle, task, { hostCapabilities: { message: {} } });
   await app.flush();
-  const open = async optIn => {
-    app.result({ view: 'brief', task, notify_after_merge: optIn });
+  const open = async hint => {
+    app.result({ view: 'brief', task, notify_after_merge: hint });
     await app.flush();
   };
   const toggle = () => descendants(app.root).find(n => n.tag === 'input' && n.type === 'checkbox');
   const uncheck = () => { toggle().checked = false; toggle().fire('change'); };
   await open(false);
+  assert.equal(toggle().checked, false);
   app.button('打回返工').fire('click');
+  assert.equal(toggle().parent.textContent.trim(), '操作后通知主对话');
   assert.equal(toggle().checked, true);
   uncheck();
   await open(true);
@@ -4630,13 +4659,14 @@ test('A rework notification preference leaves a later merge opt-in effective', a
   app.button('打回返工').fire('click');
   assert.equal(toggle().checked, false);
   app.button('收起返工指引').fire('click');
-  app.button('批准并合并').fire('click');
-  await app.flush();
-  assert.equal(app.messages.length, 1);
-  await open(true);
+  assert.equal(toggle().checked, true);
   uncheck();
   await open(true);
   assert.equal(toggle().checked, false);
+  app.button('批准并合并').fire('click');
+  await app.flush();
+  assert.ok(app.outgoing.includes('app_resolve_approval'));
+  assert.deepEqual(app.messages, []);
 });
 
 test('A pane does not notify for a receipt returned to an ordinary filtered wait', async () => {

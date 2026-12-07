@@ -917,11 +917,18 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             assert body["task"]["final_message"] == "Done."
             assert "watch_ui" not in body
 
-            opened = await ui("open_harness_ui", watch=True, notify_after_merge=True)
+            for notify_after_merge in (True, False):
+                opened = await ui("open_harness_ui", notify_after_merge=notify_after_merge)
+                assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
+                assert opened.structured_content["load_brief"] is True
+                assert opened.structured_content["notify_after_merge"] is notify_after_merge
+
+            opened = await ui("open_harness_ui", watch=True)
             assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
             assert opened.structured_content["load_brief"] is True
             receipt = opened.structured_content["watch_id"]
-            assert opened.structured_content["notify_after_merge"]
+            assert "notify_after_merge" not in opened.structured_content
+
             async def poll(receipt, client):
                 return (await ui("app_watch_task", watch_id=receipt, client_id=client)).structured_content
 
