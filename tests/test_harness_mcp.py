@@ -298,10 +298,9 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
     fake_cli = tmp_path / "fake_codex.py"
     fake_cli.write_text(
         f"#!{sys.executable}\n"
-        "import json, time\n"
+        "import json, threading\n"
         "print(json.dumps({'thread_id': 'mode-a-thread'}), flush=True)\n"
-        "time.sleep(5)\n"
-        "print(json.dumps({'type': 'result', 'result': 'ok'}), flush=True)\n",
+        "threading.Event().wait()\n",
         encoding="utf-8",
     )
     fake_cli.chmod(0o755)
