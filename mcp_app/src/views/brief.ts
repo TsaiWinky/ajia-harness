@@ -1543,17 +1543,22 @@ export function renderBriefView(
   ));
   backBtn.addEventListener("click", cb.onBackToDashboard);
 
-  if (!payload || payload.error || !payload.task) {
+  if (!payload || payload.daemon_conflict || payload.error || !payload.task) {
     headerLeft.appendChild(el("h1", "top-title title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
-    root.appendChild(
-      el(
-        "div",
-        "alert danger",
+    const alert = root.appendChild(el("div", "alert danger"));
+    if (payload?.daemon_conflict) {
+      alert.setAttribute("role", "alert");
+      const message = alert.appendChild(el("div"));
+      message.appendChild(el("strong", "", "Mode B 守护进程版本或目录冲突"));
+      if (payload.error) message.appendChild(el("p", "", payload.error));
+      message.appendChild(el("p", "", "请停止并重启守护进程，然后重新打开任务简报。"));
+      message.appendChild(el("pre", "raw-pre", "python3 ctl.py daemon-stop\npython3 ctl.py daemon-start"));
+    } else {
+      alert.textContent =
         payload?.daemon_unreachable
           ? `无法连接 Mode B 守护进程（${payload.daemon_url || "http://127.0.0.1:18923"}）。请确认已启动 daemon。`
-          : `加载任务简报失败：${payload?.error || "任务不存在"}`
-      )
-    );
+          : `加载任务简报失败：${payload?.error || "任务不存在"}`;
+    }
     return;
   }
 

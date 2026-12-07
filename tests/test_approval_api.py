@@ -1027,6 +1027,134 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
         assert calls[2][2] == 16
 
 
+@pytest.mark.parametrize("failure", ["version", "data_dir", "refused", "timeout"])
+def test_mode_b_ui_daemon_errors_in_memory(tmp_path, monkeypatch, failure):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import anyio
+    from mcp import types
+    from ajia_harness import server
+
+    daemon_url = "http://127.0.0.1:18923"
+    expected_dir = tmp_path / "expected"
+    conflict = failure in {"version", "data_dir"}
+    health = {"ok": True, "version": server.APP_VERSION, "data_dir": str(expected_dir)}
+    expected_error = {
+        "version": "running version='0.0.0-test'",
+        "data_dir": f"running daemon uses data_dir={str(tmp_path / 'other')!r}",
+        "refused": "connection refused",
+        "timeout": "timed out",
+    }[failure]
+    if conflict:
+        health[failure] = "0.0.0-test" if failure == "version" else str(tmp_path / "other")
+
+    def urlopen(request, *, timeout):
+        if not conflict:
+            error_type = ConnectionRefusedError if failure == "refused" else TimeoutError
+            raise error_type(expected_error)
+        assert request.full_url == f"{daemon_url}/health"
+        response = io.BytesIO(json.dumps(health).encode())
+        response.status = 200
+        return response
+
+    async def run_sync(function, *args):
+        return function(*args)
+
+    @asynccontextmanager
+    async def streams(*args):
+        yield None, None
+
+    class MemoryServer:
+        def __init__(self, **kwargs):
+            self.call = kwargs["on_call_tool"]
+            self.lifespan = kwargs["lifespan"]
+
+        def create_initialization_options(self, **kwargs):
+            return None
+
+        async def run(self, *args):
+            ctx = SimpleNamespace(request_id="daemon-error-test", meta=None)
+            async with self.lifespan(self):
+                for name, arguments, view in [
+                    ("open_harness_ui", {}, "dashboard"),
+                    ("open_harness_ui", {"task_id": "task"}, "brief"),
+                    ("open_harness_ui", {"task_id": "task", "watch": True}, "brief"),
+                    ("open_harness_ui", {"task_id": "task", "notify_after_merge": True}, "brief"),
+                    ("app_list_tasks", {}, "dashboard"),
+                    ("app_get_task_brief", {"task_id": "task"}, "brief"),
+                    ("app_get_task_brief", {"task_id": "task", "approval_id": "approval"}, "brief"),
+                ]:
+                    result = await self.call(ctx, types.CallToolRequestParams(name=name, arguments=arguments))
+                    payload = result.structured_content
+                    assert payload["view"] == view
+                    assert payload["mode"] == "b_adapter"
+                    assert payload["daemon_url"] == daemon_url
+                    assert payload["daemon_unreachable"] is (not conflict)
+                    assert expected_error in payload["error"]
+                    if conflict:
+                        assert payload["daemon_conflict"] is True
+                    else:
+                        assert "daemon_conflict" not in payload
+                        assert payload["error"].startswith("Mode B daemon unreachable at ")
+                    assert result.is_error is (name != "open_harness_ui")
+                    if name == "open_harness_ui" and view == "dashboard":
+                        state = "conflict" if conflict else "unreachable"
+                        assert result.content[0].text == f"Ajia Harness UI daemon {state} (503): {payload['error']}"
+
+    monkeypatch.setattr(server, "get_data_dir", lambda: expected_dir)
+    monkeypatch.setattr(server, "_AUTO_START_CONFIG", None)
+    monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(server.subprocess, "Popen", Mock(side_effect=AssertionError("Unexpected daemon launch")))
+    monkeypatch.setattr(server.signal, "signal", Mock())
+    monkeypatch.setattr(server, "stdio_server", streams)
+    monkeypatch.setattr(server, "logged_stdio_streams", streams)
+    monkeypatch.setattr(server, "Server", MemoryServer)
+    assert anyio.run(server.run_server, "b", daemon_url, tmp_path / "logs", False, conflict) == 0
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/api/tasks"), ("POST", "/cli-tasks")])
+def test_http_json_daemon_conflict_on_connection_retry(tmp_path, monkeypatch, method, path):
+    from ajia_harness import server
+
+    daemon_url = "http://127.0.0.1:18923"
+    conflict = "Mode B daemon conflict: wrong data_dir"
+    monkeypatch.setattr(server, "_AUTO_START_CONFIG", (daemon_url, tmp_path))
+    monkeypatch.setattr(server, "_DAEMON_CONFLICT_ERROR", None)
+    urlopen = Mock(side_effect=ConnectionRefusedError("connection refused"))
+    ensure = Mock(return_value=(False, conflict))
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(server, "_ensure_local_daemon", ensure)
+
+    assert server._http_json(method, daemon_url + path) == (503, {"error": conflict, "daemon_conflict": True})
+    ensure.assert_called_once_with(daemon_url, tmp_path)
+    urlopen.assert_called_once()
+    assert urlopen.call_args.args[0].get_method() == "GET"
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["version-mismatch", "timeout"])
+def test_http_json_pre_submission_health_error_in_memory(monkeypatch, timeout):
+    from ajia_harness import server
+
+    monkeypatch.setattr(server, "_AUTO_START_CONFIG", None)
+    response = io.BytesIO(b'{"ok": true, "version": "0.0.0-test"}')
+    response.status = 200
+    urlopen = Mock(return_value=response, side_effect=TimeoutError("timed out") if timeout else None)
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+
+    code, body = server._http_json("POST", "http://memory/cli-tasks")
+    assert code == 503
+    if timeout:
+        assert "timed out" in body["error"]
+        assert "daemon_conflict" not in body
+    else:
+        assert "Daemon version mismatch: running '0.0.0-test'" in body["error"]
+        assert body["daemon_conflict"] is True
+    urlopen.assert_called_once()
+    assert urlopen.call_args.args[0].full_url == "http://memory/health"
+
+
 def test_http_json_timeout_in_memory(monkeypatch):
     from ajia_harness import server
 

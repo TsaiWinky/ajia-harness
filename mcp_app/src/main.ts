@@ -435,7 +435,7 @@ function handleStructuredPayload(raw: Record<string, unknown>): boolean {
     return true;
   }
   if (view === "dashboard" ||
-    (mode !== "waiting" && !toolTaskId && (Array.isArray(raw.tasks) || raw.daemon_unreachable))) {
+    (mode !== "waiting" && !toolTaskId && (Array.isArray(raw.tasks) || raw.daemon_unreachable || raw.daemon_conflict))) {
     switchView("dashboard");
     dashboardState.payload = raw as unknown as DashboardPayload;
     render();
@@ -546,6 +546,7 @@ function wireMcpHost(mcpApp: App) {
       } else if (toolTaskId || mode === "waiting") {
         handleStructuredPayload({
           view: "brief",
+          daemon_conflict: payload?.daemon_conflict,
           daemon_unreachable: payload?.daemon_unreachable,
           daemon_url: payload?.daemon_url,
           error: payload?.error || textBlock?.text || "未收到任务状态。",

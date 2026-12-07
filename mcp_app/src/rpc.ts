@@ -227,7 +227,8 @@ export class HttpDaemonRpc implements HarnessRpc {
       return {
         view: "dashboard",
         mode: "b_daemon",
-        daemon_unreachable: code === 0 || code === 503 || Boolean(data.daemon_unreachable),
+        daemon_conflict: Boolean(data.daemon_conflict),
+        daemon_unreachable: !data.daemon_conflict && (code === 0 || code === 503 || Boolean(data.daemon_unreachable)),
         daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
         error: typeof data.error === "string" ? data.error : `HTTP ${code}`,
       };
@@ -247,7 +248,8 @@ export class HttpDaemonRpc implements HarnessRpc {
       return {
         view: "brief",
         mode: "b_daemon",
-        daemon_unreachable: code === 0 || code === 503 || Boolean(data.daemon_unreachable),
+        daemon_conflict: Boolean(data.daemon_conflict),
+        daemon_unreachable: !data.daemon_conflict && (code === 0 || code === 503 || Boolean(data.daemon_unreachable)),
         daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
         error: typeof data.error === "string" ? data.error : `HTTP ${code}`,
       };

@@ -2522,6 +2522,56 @@ test('Dashboard uses the repository SVG offline and exposes daemon details in th
   assert.equal(app.button('清除历史').disabled, true);
 });
 
+function assertDaemonConflict(root, error) {
+  assert.match(root.textContent, /Mode B 守护进程版本或目录冲突/);
+  assert.ok(root.textContent.includes(error));
+  assert.doesNotMatch(root.textContent, /Mode B 守护进程未运行|无法连接 Mode B 守护进程/);
+  const [commands] = byClass(root, 'raw-pre');
+  assert.equal(commands.tag, 'pre');
+  assert.equal(commands.textContent, 'python3 ctl.py daemon-stop\npython3 ctl.py daemon-start');
+}
+
+test('MCP dashboard routes a daemon conflict and offers restart commands', async () => {
+  const app = mcpHarness(bundle, {});
+  await app.flush();
+  const error = 'Mode B daemon version mismatch: running 0.3.0, expected 0.3.5';
+  app.result({ daemon_conflict: true, error });
+  await app.flush();
+
+  assertDaemonConflict(app.root, error);
+  assert.equal(byClass(app.root, 'card-title')[0].textContent, 'Mode B 守护进程版本或目录冲突');
+  assert.match(app.root.textContent, /请停止并重启守护进程，然后点击刷新/);
+  const [pill] = byClass(app.root, 'daemon-pill');
+  assert.equal(pill.textContent, '服务冲突');
+  assert.ok(pill.classList.contains('is-offline'));
+  assert.equal(app.button('清除历史').disabled, true);
+
+  app.result({ view: 'dashboard', daemon_unreachable: true });
+  await app.flush();
+  assert.match(app.root.textContent, /服务离线.*Mode B 守护进程未运行/);
+  assert.equal(byClass(app.root, 'raw-pre')[0].textContent, 'python3 ctl.py daemon-start');
+});
+
+test('MCP brief preserves a daemon conflict in the fallback for errors without a view', async () => {
+  const task = { task_id: 'daemon-conflict-task' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.input({ task_id: task.task_id });
+  const error = 'Mode B daemon conflict: running daemon uses data_dir=/other-profile';
+  app.result({ daemon_conflict: true, error });
+  await app.flush();
+
+  const [alert] = byClass(app.root, 'alert');
+  assert.ok(alert.classList.contains('danger'));
+  assertDaemonConflict(alert, error);
+
+  const daemonUrl = 'http://127.0.0.1:18924';
+  app.result({ view: 'brief', daemon_unreachable: true, daemon_url: daemonUrl });
+  await app.flush();
+  assert.ok(app.root.textContent.includes(`无法连接 Mode B 守护进程（${daemonUrl}）。请确认已启动 daemon。`));
+  assert.equal(byClass(app.root, 'raw-pre').length, 0);
+});
+
 test('Dashboard renders Commit badges and combines all status segments with live search', async () => {
   const tasks = [
     { task_id: 'job-waiting', status: 'waiting_for_approval', title: 'feat(api): 新增线路' },
@@ -4243,6 +4293,30 @@ function webHarness(bundle, {
       window.popstate?.({});
     },
   };
+}
+
+for (const [view, search, route, offlineMessage] of [
+  ['dashboard', '', '/api/tasks', /Mode B 守护进程未运行/],
+  ['brief', '?task_id=t_web', '/api/brief?task_id=t_web', /无法连接 Mode B 守护进程/],
+]) {
+  test(`Standalone ${view} distinguishes HTTP daemon conflict from unreachable`, async () => {
+    const error = 'Mode B daemon conflict: data_dir mismatch';
+    let data = { daemon_conflict: true, error };
+    const web = webHarness(bundle, {
+      search,
+      fetchHandler: async () => ({ ok: false, status: 503, json: async () => data }),
+    });
+    await web.flush();
+    assert.equal(web.requests[0].url, route);
+    assertDaemonConflict(web.root, error);
+
+    data = { daemon_unreachable: true };
+    web.popstate('/' + search);
+    await web.flush();
+    assert.equal(web.requests[1].url, route);
+    assert.match(web.root.textContent, offlineMessage);
+    assert.doesNotMatch(web.root.textContent, /daemon-stop/);
+  });
 }
 
 test('Standalone web dashboard boots from bootstrap, navigates via history, and uses HTTP endpoints', async () => {

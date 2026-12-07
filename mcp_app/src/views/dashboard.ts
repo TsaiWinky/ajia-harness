@@ -387,8 +387,9 @@ export function renderDashboardView(
   logo.alt = "Ajia Harness";
   const brand = left.appendChild(el("div", "dashboard-brand"));
   brand.appendChild(el("h1", "top-title", "Ajia Harness"));
-  const online = Boolean(payload && !payload.daemon_unreachable && !payload.error);
-  const daemon = brand.appendChild(el("span", `daemon-pill ${online ? "is-online" : "is-offline"}`, online ? "服务在线" : "服务离线"));
+  const online = Boolean(payload && !payload.daemon_conflict && !payload.daemon_unreachable && !payload.error);
+  const daemonLabel = payload?.daemon_conflict ? "服务冲突" : online ? "服务在线" : "服务离线";
+  const daemon = brand.appendChild(el("span", `daemon-pill ${online ? "is-online" : "is-offline"}`, daemonLabel));
   daemon.title = payload?.daemon
     ? `PID ${payload.daemon.pid ?? "-"} · ${payload.daemon.base_url || "Mode A"}`
     : payload?.daemon_url || payload?.mode || "";
@@ -398,7 +399,7 @@ export function renderDashboardView(
   pruneBtn.type = "button";
   pruneBtn.dataset.dashboardFocus = "prune";
   pruneBtn.appendChild(icons.trash());
-  pruneBtn.disabled = state.busy || Boolean(payload?.daemon_unreachable);
+  pruneBtn.disabled = state.busy || Boolean(payload?.daemon_unreachable || payload?.daemon_conflict);
   pruneBtn.addEventListener("click", async () => {
     state.busy = true;
     cb.onRerender();
@@ -436,7 +437,13 @@ export function renderDashboardView(
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
   right.appendChild(refreshBtn);
 
-  if (payload?.daemon_unreachable) {
+  if (payload?.daemon_conflict) {
+    const card = root.appendChild(el("section", "card"));
+    card.appendChild(el("h2", "card-title", "Mode B 守护进程版本或目录冲突"));
+    if (payload.error) card.appendChild(el("p", "", payload.error));
+    card.appendChild(el("p", "muted", "请停止并重启守护进程，然后点击刷新。"));
+    card.appendChild(el("pre", "raw-pre", "python3 ctl.py daemon-stop\npython3 ctl.py daemon-start"));
+  } else if (payload?.daemon_unreachable) {
     const card = root.appendChild(el("section", "card"));
     card.appendChild(el("h2", "card-title", "Mode B 守护进程未运行"));
     card.appendChild(

@@ -279,6 +279,7 @@ export interface DashboardPayload {
   daemon?: DaemonInfo | null;
   counts?: TaskCounts;
   tasks?: TaskRecord[];
+  daemon_conflict?: boolean;
   daemon_unreachable?: boolean;
   daemon_url?: string | null;
   error?: string;
@@ -296,6 +297,7 @@ export interface BriefPayload {
   has_diff?: boolean;
   approval_url?: string | null;
   daemon_url?: string | null;
+  daemon_conflict?: boolean;
   daemon_unreachable?: boolean;
   error?: string;
 }

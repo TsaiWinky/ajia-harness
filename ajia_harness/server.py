@@ -245,16 +245,22 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
         if url.startswith(auto_url.rstrip("/")):
             ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
             if not ok and conflict:
-                return 503, {"error": conflict}
+                return 503, {"error": conflict, "daemon_conflict": True}
     if method == "POST" and (route := _CLI_EXECUTION_ROUTE.search(url)):
         # A manually managed daemon must support the current sandbox rules before starting another run.
         code, health = _http_json("GET", url[:route.start()] + "/health",
                                   timeout=min(timeout, 5.0), _allow_auto_start=_allow_auto_start)
         if code != 200:
-            return 503, {"error": health.get("error") or "Daemon health check failed before task submission"}
+            error = {"error": health.get("error") or "Daemon health check failed before task submission"}
+            if health.get("daemon_conflict"):
+                error["daemon_conflict"] = True
+            return 503, error
         if not health.get("ok") or health.get("version") != APP_VERSION:
-            return 503, {"error": f"Daemon version mismatch: running {health.get('version')!r}, "
-                                  f"expected {APP_VERSION!r}. Restart the daemon before submitting tasks."}
+            return 503, {
+                "error": f"Daemon version mismatch: running {health.get('version')!r}, "
+                         f"expected {APP_VERSION!r}. Restart the daemon before submitting tasks.",
+                "daemon_conflict": True,
+            }
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = {"Content-Type": "application/json"} if data is not None else {}
     if headers:
@@ -288,7 +294,7 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                         method, url, payload, timeout=timeout, headers=headers, _allow_auto_start=False
                     )
                 if conflict:
-                    return 503, {"error": conflict}
+                    return 503, {"error": conflict, "daemon_conflict": True}
         reason = getattr(err, "reason", err)
         return 503, {"error": f"Mode B daemon unreachable at {url}: {reason}"}
 
@@ -1022,6 +1028,15 @@ async def run_server(
         if name in {"open_harness_ui", *APP_ONLY_TOOLS}:
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
 
+            def daemon_error_payload(view: str, code: int, body: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    **body,
+                    "view": view,
+                    "mode": mode_tag,
+                    "daemon_unreachable": code == 503 and not bool(body.get("daemon_conflict")),
+                    "daemon_url": daemon_url,
+                }
+
             async def _fetch_dashboard(status_filter: str | None = None) -> tuple[int, dict[str, Any]]:
                 if engine is not None:
                     all_tasks = engine.list_tasks()
@@ -1036,13 +1051,7 @@ async def run_server(
                 qs = f"?status={quote(status_filter, safe='')}" if status_filter else ""
                 code_d, body_d = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/api/tasks{qs}")
                 if code_d >= 400:
-                    return code_d, {
-                        "view": "dashboard",
-                        "mode": mode_tag,
-                        "daemon_unreachable": code_d == 503,
-                        "daemon_url": daemon_url,
-                        **body_d,
-                    }
+                    return code_d, daemon_error_payload("dashboard", code_d, body_d)
                 return 200, {
                     "view": "dashboard",
                     "mode": mode_tag,
@@ -1081,12 +1090,12 @@ async def run_server(
                             "daemon_url": daemon_url,
                         }
                     if code_b != 400:
-                        return code_b, {"mode": mode_tag, "daemon_unreachable": code_b == 503, **body_b}
+                        return code_b, daemon_error_payload("brief", code_b, body_b)
                 code_t, body_t = await anyio.to_thread.run_sync(
                     _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?include_worktree=1"
                 )
                 if code_t >= 400:
-                    return code_t, {"mode": mode_tag, "daemon_unreachable": code_t == 503, **body_t}
+                    return code_t, daemon_error_payload("brief", code_t, body_t)
                 compact_t = _compact_task(body_t["task"])
                 apr = compact_t.get("approval")
                 return 200, {
@@ -1108,7 +1117,12 @@ async def run_server(
                         # The host may discard large UI tool results. Deliver the receipt
                         # with just the status and let the pane load its brief separately.
                         code_u, state = await watch_status(tid_opt.strip())
-                        payload_u = {"view": "brief", "task": state, "load_brief": True} if code_u == 200 else state
+                        if code_u == 200:
+                            payload_u = {"view": "brief", "task": state, "load_brief": True}
+                        elif code_u >= 400:
+                            payload_u = daemon_error_payload("brief", code_u, state)
+                        else:
+                            payload_u = state
                     else:
                         code_u, payload_u = await _fetch_brief(tid_opt.strip())
                     summary = (
@@ -1135,11 +1149,12 @@ async def run_server(
                 else:
                     code_u, payload_u = await _fetch_dashboard()
                     counts = payload_u.get("counts") or {}
+                    daemon_state = "conflict" if payload_u.get("daemon_conflict") else "unreachable"
                     summary = (
                         f"Opened Ajia Harness Control Tower ({counts.get('total', 0)} tasks, "
                         f"{counts.get('waiting_for_approval', 0)} waiting for approval)."
                         if code_u < 400
-                        else f"Ajia Harness UI daemon unreachable ({code_u}): {payload_u.get('error', 'unknown')}"
+                        else f"Ajia Harness UI daemon {daemon_state} ({code_u}): {payload_u.get('error', 'unknown')}"
                     )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=summary)],
