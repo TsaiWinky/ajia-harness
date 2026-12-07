@@ -43,6 +43,8 @@ from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
 WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
+INITIAL_WAIT_SEC = 25
+LONG_WAIT_SEC = 150
 
 
 @dataclass
@@ -375,6 +377,17 @@ CLI_ONLY_EXCLUDED_TOOLS = {"cancel_cli_task", "steer_cli_task"}
 
 
 def build_tools(cli_only: bool = False) -> list[types.Tool]:
+    wait_timeout_description = f"Defaults to {LONG_WAIT_SEC} seconds."
+    wait_handoff_description = ""
+    if not cli_only:
+        wait_timeout_description = (
+            f"Defaults to {INITIAL_WAIT_SEC} seconds for an initial wait with the default statuses, "
+            f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds for pane watch fallback, "
+            "continuation waits, or custom statuses."
+        )
+        wait_handoff_description = (
+            "An initial timeout for a queued or running task includes watch_ui to hand off to a pane. "
+        )
     tools = [
         types.Tool(
             name="get_cli_task",
@@ -408,8 +421,9 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             description=(
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
-                "get_cli_task with scheduled wakeups. In Antigravity use 150 seconds per call "
-                "and continue with after_seq=last_event_seq for longer jobs. "
+                "get_cli_task with scheduled wakeups. "
+                f"{wait_timeout_description} {wait_handoff_description}"
+                "Continue with after_seq=last_event_seq after a timeout. "
                 "Returns status, decision and recent state changes."
             ),
             inputSchema={
@@ -417,7 +431,11 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "properties": {
                     "task_id": {"type": "string"},
                     "watch_id": {"type": "string", "description": "Confirm a pane watch for the default statuses. Custom targets, an already-ready task or an unavailable pane use ordinary wait."},
-                    "timeout_sec": {"type": "number", "default": 150, "minimum": 1, "maximum": 300},
+                    "timeout_sec": {
+                        "type": ["number", "null"], "minimum": 1, "maximum": 300,
+                        "description": wait_timeout_description,
+                        **({"default": LONG_WAIT_SEC} if cli_only else {}),
+                    },
                     "after_seq": {"type": "integer", "default": 0},
                     "statuses": {"type": "array", "items": {"type": "string"},
                                  "default": list(WATCH_STATUSES)},
@@ -633,7 +651,14 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "properties": {
                     "task_id": {"type": ["string", "null"], "description": "Optional task_id to open directly in Brief view"},
                     "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
-                    "watch": {"type": "boolean", "description": "For long jobs, let the open pane notify this chat at the next approval or terminal state. Confirm with the returned watch_id."},
+                    "watch": {
+                        "type": "boolean",
+                        "description": (
+                            "Hand off a still-running task to the pane, for example after an initial "
+                            "wait_cli_task timeout. Confirm with the returned watch_id so the pane can "
+                            "notify this chat at the next approval or terminal state."
+                        ),
+                    },
                     "notify_after_merge": {"type": "boolean", "description": "Enable only when the coordinator has a follow-up after human approval."},
                 },
             },
@@ -946,15 +971,22 @@ async def run_server(
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
-            wait_sec = float(args.get("timeout_sec", 150))
+            receipt_id = args.get("watch_id")
+            after_seq = int(args.get("after_seq", 0))
+            statuses = args.get("statuses", WATCH_STATUSES)
+            target_statuses = set(statuses)
+            default_statuses = target_statuses == set(WATCH_STATUSES)
+            initial_wait = not cli_only and receipt_id is None and after_seq == 0 and default_statuses
+            timeout_sec = args.get("timeout_sec")
+            if timeout_sec is None:
+                timeout_sec = INITIAL_WAIT_SEC if initial_wait else LONG_WAIT_SEC
+            wait_sec = float(timeout_sec)
             if not 1 <= wait_sec <= 300:
                 return _text_result({"error": "timeout_sec must be between 1 and 300"}, is_error=True)
-            receipt_id = args.get("watch_id")
-            statuses = args.get("statuses", WATCH_STATUSES)
             receipt = receipts.get(receipt_id) if isinstance(receipt_id, str) else None
             if receipt and receipt.task_id == tid and receipt.expires > time.monotonic():
                 deadline = time.monotonic() + wait_sec
-                if set(statuses) == set(WATCH_STATUSES):
+                if default_statuses:
                     with anyio.move_on_after(min(3.0, wait_sec)):
                         await receipt.ready.wait()
                     if receipt.ready.is_set():
@@ -966,10 +998,9 @@ async def run_server(
                                                  "message": "Pane is watching. End this turn; it will notify the conversation."})
                 receipts.pop(receipt_id, None)
                 wait_sec = max(0.001, deadline - time.monotonic())
-            after_seq = int(args.get("after_seq", 0))
             if engine is not None:
                 ok, result = await anyio.to_thread.run_sync(partial(
-                    engine.wait_for_task, tid, target_statuses=set(statuses),
+                    engine.wait_for_task, tid, target_statuses=target_statuses,
                     after_seq=after_seq, timeout_sec=wait_sec,
                 ))
                 code, body = (200, result) if ok else (404, {"error": result})
@@ -981,6 +1012,10 @@ async def run_server(
                     _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?{query}",
                     timeout=max(15.0, wait_sec + 15.0),
                 ))
+            if initial_wait and code < 400 and body.get("timed_out") is True:
+                task = body.get("task")
+                if isinstance(task, dict) and task.get("status") in ("queued", "running"):
+                    body["watch_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid, "watch": True}}
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
             return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
 

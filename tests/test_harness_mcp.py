@@ -74,7 +74,7 @@ def test_build_tools_declares_explicit_annotation_hints(cli_only):
 
 
 @pytest.mark.parametrize("cli_only", [False, True])
-def test_mcp_list_tools_serializes_annotation_hints(tmp_path, monkeypatch, cli_only):
+def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeypatch, cli_only):
     async def run():
         client_write, server_read = anyio.create_memory_object_stream(10)
         server_write, client_read = anyio.create_memory_object_stream(10)
@@ -105,6 +105,18 @@ def test_mcp_list_tools_serializes_annotation_hints(tmp_path, monkeypatch, cli_o
     assert annotations == _expected_tool_annotations(cli_only)
     for hints in annotations.values():
         assert all(isinstance(hints[field], bool) for field in HINT_FIELDS)
+    wait_tool = next(tool for tool in tools if tool["name"] == "wait_cli_task")
+    timeout = wait_tool["inputSchema"]["properties"]["timeout_sec"]
+    assert timeout["type"] == ["number", "null"]
+    assert (timeout["minimum"], timeout["maximum"]) == (1, 300)
+    if cli_only:
+        assert timeout["default"] == 150
+    else:
+        assert "default" not in timeout
+        assert "watch_ui" in wait_tool["description"]
+        for description in (wait_tool["description"], timeout["description"]):
+            assert "25 seconds" in description
+            assert "150 seconds" in description
 
 
 def test_model_status_reports_current_checks_without_replaying_output():

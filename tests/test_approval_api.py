@@ -794,7 +794,8 @@ def test_task_long_poll_invalid_timeout(api, wait_sec):
 
 
 @pytest.mark.parametrize("mode", ["a", "b"])
-def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("cli_only", [False, True], ids=["ui", "cli-only"])
+def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only):
     import anyio
     from ajia_harness import server
     from contextlib import asynccontextmanager
@@ -805,6 +806,15 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
     state, _, request = api
     engine = state.engine
     tid = engine.start_cli_task("wait", ".")["task_id"]
+    initial_timeout = 150 if cli_only else 25
+    real_wait = engine.wait_for_task
+
+    def immediate_wait(task_id, *, target_statuses, after_seq, timeout_sec):
+        # Exercise the real state matching while recording the requested timeout.
+        return real_wait(task_id, target_statuses=target_statuses, after_seq=after_seq, timeout_sec=0)
+
+    wait_for_task = Mock(side_effect=immediate_wait)
+    monkeypatch.setattr(engine, "wait_for_task", wait_for_task)
     calls = []
     monkeypatch.setattr(server, "TaskEngine", lambda **kwargs: engine)
     monkeypatch.setattr(server, "CliTaskDispatcher", Mock())
@@ -855,7 +865,6 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             schema = tool.input_schema
             assert schema["required"] == ["task_id"]
             props = schema["properties"]
-            assert props["timeout_sec"] == {"type": "number", "default": 150, "minimum": 1, "maximum": 300}
             assert props["after_seq"]["default"] == 0
             assert props["statuses"]["default"] == ["waiting_for_approval", "completed", "failed", "cancelled"]
             assert "get_cli_task" in tool.description
@@ -866,6 +875,47 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
 
             async def ui(name, **kwargs):
                 return await self.call(ctx, types.CallToolRequestParams(name=name, arguments={"task_id": tid, **kwargs}))
+
+            async def timed_wait(expected_timeout, *, status="queued", offer_watch=False, **options):
+                response = await call(**options)
+                assert not response.is_error
+                body = json.loads(response.content[0].text)
+                assert body["timed_out"] is True
+                assert body["task"]["status"] == status
+                assert wait_for_task.call_args.kwargs["timeout_sec"] == expected_timeout
+                if offer_watch:
+                    assert body["watch_ui"] == {
+                        "tool": "open_harness_ui",
+                        "arguments": {"task_id": options.get("task_id", tid), "watch": True},
+                    }
+                    assert body["task"]["next_action"] == "open_harness_ui"
+                else:
+                    assert "watch_ui" not in body
+                    assert body["task"]["next_action"] == "wait_cli_task"
+                return body["task"]
+
+            initial = await timed_wait(initial_timeout, offer_watch=not cli_only)
+            reversed_targets = list(reversed(props["statuses"]["default"]))
+            await timed_wait(initial_timeout, offer_watch=not cli_only, timeout_sec=None, statuses=reversed_targets)
+            cursor = initial["last_event_seq"]
+            assert cursor > 0
+            await timed_wait(150, after_seq=cursor)
+            assert wait_for_task.call_args.kwargs["after_seq"] == cursor
+            await timed_wait(300, after_seq=cursor, timeout_sec=300)
+            await timed_wait(150, statuses=["completed"])
+            await timed_wait(150, watch_id="unavailable")
+
+            other_tid = engine.start_cli_task("finish", ".")["task_id"]
+            assert engine.mark_cli_running(other_tid)[0]
+            await timed_wait(7.5, task_id=other_tid, status="running", offer_watch=not cli_only, timeout_sec=7.5)
+            assert engine.complete_cli_task(other_tid, final_message="Done.")[0]
+            completed = await call(task_id=other_tid)
+            assert not completed.is_error
+            body = json.loads(completed.content[0].text)
+            assert body["timed_out"] is False
+            assert body["task"]["status"] == "completed"
+            assert body["task"]["final_message"] == "Done."
+            assert "watch_ui" not in body
 
             opened = await ui("open_harness_ui", watch=True, notify_after_merge=True)
             assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
@@ -884,7 +934,6 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             assert not (await poll(receipt, "pane-B"))["accepted"]
             second = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
             assert (await poll(second, "pane-B"))["accepted"]
-            reversed_targets = list(reversed(props["statuses"]["default"]))
             assert json.loads((await call(watch_id=second, statuses=reversed_targets)).content[0].text)["background_wait"]
             custom = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
             assert (await poll(custom, "pane-C"))["accepted"]
@@ -947,8 +996,9 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             assert json.loads(response.content[0].text)["timed_out"] is True
             response = await call(task_id="missing")
             assert response.is_error and json.loads(response.content[0].text)["error"] == "Task not found: missing"
-            response = await call(timeout_sec=301)
-            assert response.is_error
+            for timeout_sec in (0, 301):
+                response = await call(timeout_sec=timeout_sec)
+                assert response.is_error
 
             opened = await self.call(ctx, types.CallToolRequestParams(
                 name="open_harness_ui", arguments={"task_id": tid}))
@@ -961,17 +1011,19 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode):
             assert "diff_preview" not in brief["approval"]
 
     monkeypatch.setattr(server, "Server", MemoryServer)
-    assert anyio.run(server.run_server, mode, "http://memory", tmp_path / "logs") == 0
+    assert anyio.run(server.run_server, mode, "http://memory", tmp_path / "logs", cli_only) == 0
     if mode == "a":
         assert len(worker_calls) == 4
         assert worker_calls[0].func == engine.wait_for_task
-        assert worker_calls[0].keywords["timeout_sec"] == 150
+        assert worker_calls[0].keywords["timeout_sec"] == initial_timeout
+        assert worker_calls[1].keywords["timeout_sec"] == 150
     if mode == "b":
         assert len(worker_calls) == 5
-        assert calls[0][0] == "GET" and calls[0][2] == 165
+        assert calls[0][0] == "GET" and calls[0][2] == initial_timeout + 15
         query = parse_qs(urlparse(calls[0][1]).query)
-        assert float(query["wait_sec"][0]) == 150
+        assert float(query["wait_sec"][0]) == initial_timeout
         assert query["statuses"] == ["waiting_for_approval,completed,failed,cancelled"]
+        assert calls[1][2] == 165
         assert calls[2][2] == 16
 
 

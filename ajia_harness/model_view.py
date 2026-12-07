@@ -125,6 +125,8 @@ def summarize_tool_result(name: str, payload: dict[str, Any]) -> dict[str, Any]:
         view.update(_fields(task.get("cli_spec") or {}, "role", "agent", "model"))
     else:
         view = _task_status(task)
+    if name == "wait_cli_task" and payload.get("watch_ui") and view.get("status") in {"queued", "running"}:
+        view["next_action"] = "open_harness_ui"
     return {**payload, "task": view}
 
 

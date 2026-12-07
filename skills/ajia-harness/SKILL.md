@@ -23,9 +23,10 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
    - Always inspect worktree diffs and file contents via `inspect_cli_task(task_id=..., mode="diff"|"file", file_path=..., start_line=..., end_line=...)` over MCP (0 popups, reads directly from the bound immutable Git snapshot).
 3. **Batch `.git/` write commands**:
    - When making a baseline commit in the active workspace, combine `git add ... && git commit ...` into a single shell command to avoid redundant sandbox prompts.
-4. **Wait without waking the coordinator for progress updates**:
-   - For a long job with a native messaging pane, call `open_harness_ui(task_id=..., watch=true)`. If it returns a watch ID, pass it once to `wait_cli_task(task_id=..., watch_id=...)`. End the turn on `background_wait=true`; the mounted pane will message this chat when a decision or result is ready. Keep the pane mounted. Opening the brief without a watch ID can also mean the task has already finished: use its reported status.
-   - On a host without a mounted messaging pane, or after closing the pane, use `wait_cli_task` (150 seconds by default). On an ordinary timeout, repeat with `after_seq=task.last_event_seq`. Avoid rapid status polling.
+4. **Wait for a decision or result**
+   - Start with `wait_cli_task(task_id=...)` and omit `timeout_sec` for the 25-second initial window. If the task reaches a target status, handle the result in the same turn.
+   - If the wait times out with `watch_ui` and `task.next_action="open_harness_ui"`, call `open_harness_ui(task_id=..., watch=true)`. Confirm the returned `watch_id` once with `wait_cli_task(task_id=..., watch_id=...)` and end the turn on `background_wait=true`. Keep the pane mounted so it can message this chat when a decision or result is ready. If the brief reports that the task already finished, handle that result in the same turn.
+   - If the handoff is unavailable, the pane closes, or the host has no messaging pane, continue with `wait_cli_task(task_id=..., after_seq=task.last_event_seq)` using the 150-second default. Use the latest cursor after each timeout.
    - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Stay on the default summary unless `task.final_message` ends with `…` (truncated) or you specifically need raw logs/policy fields — do **not** call `detail="full"` after an untruncated report or on `list_cli_roles`. Use `inspect_cli_task` for a specific diff; each of the seven tools supports `detail="full"` only when genuinely needed.
 
 ## Plan / Build Contract Workflow
