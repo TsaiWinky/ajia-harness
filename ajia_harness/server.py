@@ -383,17 +383,11 @@ CLI_ONLY_EXCLUDED_TOOLS = {"cancel_cli_task", "steer_cli_task"}
 
 
 def build_tools(cli_only: bool = False) -> list[types.Tool]:
-    wait_timeout_description = f"Defaults to {LONG_WAIT_SEC} seconds."
-    wait_handoff_description = ""
-    if not cli_only:
-        wait_timeout_description = (
-            f"Defaults to {INITIAL_WAIT_SEC} seconds for an initial wait with the default statuses, "
-            f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds for pane watch fallback, "
-            "continuation waits, or custom statuses."
-        )
-        wait_handoff_description = (
-            "An initial timeout for a queued or running task includes watch_ui to hand off to a pane. "
-        )
+    wait_timeout_description = (
+        f"Defaults to {INITIAL_WAIT_SEC} seconds for an initial wait with the default statuses, "
+        f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds for pane watch fallback, "
+        "continuation waits, or custom statuses."
+    )
     tools = [
         types.Tool(
             name="get_cli_task",
@@ -428,8 +422,10 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "Block until a task enters waiting_for_approval / completed / failed / cancelled "
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
                 "get_cli_task with scheduled wakeups. "
-                f"{wait_timeout_description} {wait_handoff_description}"
-                "Continue with after_seq=last_event_seq after a timeout. "
+                f"{wait_timeout_description} "
+                "An initial timeout for a queued or running task includes watch_ui. "
+                "When watch_ui is present, prefer handing off to open_harness_ui(task_id=..., watch=true). "
+                "Otherwise, continue with after_seq=last_event_seq after a timeout. "
                 "Returns status, decision and recent state changes."
             ),
             inputSchema={
@@ -440,7 +436,6 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "timeout_sec": {
                         "type": ["number", "null"], "minimum": 1, "maximum": 300,
                         "description": wait_timeout_description,
-                        **({"default": LONG_WAIT_SEC} if cli_only else {}),
                     },
                     "after_seq": {"type": "integer", "default": 0},
                     "statuses": {"type": "array", "items": {"type": "string"},
@@ -985,7 +980,7 @@ async def run_server(
             statuses = args.get("statuses", WATCH_STATUSES)
             target_statuses = set(statuses)
             default_statuses = target_statuses == set(WATCH_STATUSES)
-            initial_wait = not cli_only and receipt_id is None and after_seq == 0 and default_statuses
+            initial_wait = receipt_id is None and after_seq == 0 and default_statuses
             timeout_sec = args.get("timeout_sec")
             if timeout_sec is None:
                 timeout_sec = INITIAL_WAIT_SEC if initial_wait else LONG_WAIT_SEC

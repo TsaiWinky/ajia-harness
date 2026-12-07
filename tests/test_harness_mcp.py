@@ -109,14 +109,13 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
     timeout = wait_tool["inputSchema"]["properties"]["timeout_sec"]
     assert timeout["type"] == ["number", "null"]
     assert (timeout["minimum"], timeout["maximum"]) == (1, 300)
-    if cli_only:
-        assert timeout["default"] == 150
-    else:
-        assert "default" not in timeout
-        assert "watch_ui" in wait_tool["description"]
-        for description in (wait_tool["description"], timeout["description"]):
-            assert "25 seconds" in description
-            assert "150 seconds" in description
+    assert "default" not in timeout
+    assert "watch_ui" in wait_tool["description"]
+    assert "open_harness_ui(task_id=..., watch=true)" in wait_tool["description"]
+    assert "after_seq=last_event_seq" in wait_tool["description"]
+    for description in (wait_tool["description"], timeout["description"]):
+        assert "25 seconds" in description
+        assert "150 seconds" in description
 
 
 def test_model_status_reports_current_checks_without_replaying_output():

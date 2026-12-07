@@ -806,7 +806,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
     state, _, request = api
     engine = state.engine
     tid = engine.start_cli_task("wait", ".")["task_id"]
-    initial_timeout = 150 if cli_only else 25
+    initial_timeout = 25
     real_wait = engine.wait_for_task
 
     def immediate_wait(task_id, *, target_statuses, after_seq, timeout_sec):
@@ -867,6 +867,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             props = schema["properties"]
             assert props["after_seq"]["default"] == 0
             assert props["statuses"]["default"] == ["waiting_for_approval", "completed", "failed", "cancelled"]
+            assert "default" not in props["timeout_sec"]
             assert "get_cli_task" in tool.description
 
             async def call(**options):
@@ -894,9 +895,9 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
                     assert body["task"]["next_action"] == "wait_cli_task"
                 return body["task"]
 
-            initial = await timed_wait(initial_timeout, offer_watch=not cli_only)
+            initial = await timed_wait(initial_timeout, offer_watch=True)
             reversed_targets = list(reversed(props["statuses"]["default"]))
-            await timed_wait(initial_timeout, offer_watch=not cli_only, timeout_sec=None, statuses=reversed_targets)
+            await timed_wait(initial_timeout, offer_watch=True, timeout_sec=None, statuses=reversed_targets)
             cursor = initial["last_event_seq"]
             assert cursor > 0
             await timed_wait(150, after_seq=cursor)
@@ -907,7 +908,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
 
             other_tid = engine.start_cli_task("finish", ".")["task_id"]
             assert engine.mark_cli_running(other_tid)[0]
-            await timed_wait(7.5, task_id=other_tid, status="running", offer_watch=not cli_only, timeout_sec=7.5)
+            await timed_wait(7.5, task_id=other_tid, status="running", offer_watch=True, timeout_sec=7.5)
             assert engine.complete_cli_task(other_tid, final_message="Done.")[0]
             completed = await call(task_id=other_tid)
             assert not completed.is_error
