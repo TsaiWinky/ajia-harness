@@ -1,0 +1,148 @@
+# 会话定向任务投递架构设计与实施方案
+
+本文以仓库基线 `ec1ada2` 为准。目标链路为 **会话 A 派单时绑定归属 → daemon 将任务跃迁与 Outbox 事件一并持久化 → Sidecar 定向唤醒 A → A 下次调用模型前由 PreInvocation Hook 补投未确认事件**。`wait_cli_task` 继续为无通知能力的宿主提供主动查询兜底。
+
+## 1. 背景、双会话实测基线与设计边界
+
+**正确性优先于效率。A 派单，结果只回 A。A 暂时收不到就保留待投递，B 绝不收到续推消息。** 为此可以增加一次往返。审批权限与通知归属分别校验。同一用户可以在 B 中处理 A 的任务，任务详情和审批回执仍可显示在 B 的控制塔里。
+
+**当前分支已在真实双会话中复现串线。** A 调用 `start_cli_task` 后未调用 `wait_cli_task`，关闭 A 的侧边栏，再切到 B 并在 B 的侧边栏批准任务。B 收到续推消息，A 保持静默。源码中，`createBriefViewState` 在无选择和提示时把 `notifyAfterMerge` 默认设为 `true`。`renderPendingApproval` 的审批回调在 RPC 成功后直接调用 `cb.host.sendConversationMessage`，`HostBridge` 再调用挂载它的 `app.sendMessage`，请求只带内容和角色，无法指定收件会话。这条路径独立于 watcher。 [简报默认值](../mcp_app/src/views/brief.ts#L196) · [审批后发送](../mcp_app/src/views/brief.ts#L1178) · [HostBridge.sendConversationMessage](../mcp_app/src/host.ts#L68)
+
+现有 watcher 也依赖面板。`open_harness_ui(watch=true)` 返回 `watch_id`，面板的 `armPaneWatch` 启动 `TaskWatches`，模型再用 `wait_cli_task(watch_id=...)` 完成交接。`app_watch_task` 经 daemon `POST /tasks/{task_id}/watch-notice` 调用 `TaskEngine.claim_watch_notice`，以任务状态、阶段开始时间、审批单 ID 构成的跃迁元组记录首个 `client_id`。`client_id` 由面板随机生成。`_watch_notices` 只在内存中，缺少归属、租约与确认，重启后丢失认领记录。watcher 对 `human_merged` 跳过通知，这解释了人工合入为何依赖简报的直接发送路径。 [打开面板并返回票据](../ajia_harness/server.py#L1143) · [面板启动 watcher](../mcp_app/src/main.ts#L81) · [wait 确认旧交接](../ajia_harness/server.py#L990) · [MCP watcher 转发](../ajia_harness/server.py#L1164) · [daemon 认领](../ajia_harness/daemon.py#L814) · [内存表](../ajia_harness/task_engine.py#L268) · [认领规则](../ajia_harness/task_engine.py#L1376) · [面板发送与人工合入例外](../mcp_app/src/task_watch.ts#L65)
+
+**禁止在 `open_harness_ui` 返回前等待 `watch_id` 握手。** Antigravity 在工具调用完成后才打开侧边栏。冷启动时扣住工具结果等待面板回执，面板又在等工具结束才能挂载，两边会死锁。面板打开、关闭或重挂载均与新投递链路解耦。`open_harness_ui` 继续返回视图数据，通知的绑定和确认分别发生在派单及收件阶段。
+
+## 2. 派单时绑定会话 A
+
+Antigravity 插件注册 `PreToolUse`。Hook 从宿主 stdin 顶层读取真实 `conversationId`，仅在识别出 `ajia-harness` 的 `start_cli_task` 时注入归属。对于惰性加载的 `call_mcp_tool`，应先检查 `toolCall.args.ServerName` 和 `ToolName`，再复制完整的 `toolCall.args.Arguments`，最后在副本中覆写保留字段。`PreToolUse.overwrite` 只对 `toolCall.args` 做顶层浅合并。若 `overwrite.Arguments` 只带归属字段，整个原来的 `Arguments` 都会被替换，`prompt`、`repo_root`、`depends_on`、`review_policy` 和施工契约等参数会丢失。把归属写在包装对象顶层也无法传给 MCP 工具。以下示意须经第 6 节实测确认大小写、类型和直连形态。 [Antigravity Hook 输入和覆盖协议](https://antigravity.google/docs/hooks/#pretooluse) · [Antigravity 工具命名和包装参数](https://antigravity.google/docs/hooks/#system-and-execution)
+
+```text
+decision = "allow"
+overwrite = {
+  "Arguments": {
+    ...toolCall.args.Arguments,
+    "origin_conversation_id": stdin.conversationId,
+    "origin_binding_ticket": daemon 签发的短时派单凭据
+  }
+}
+```
+
+若探针确认宿主会发出直连 MCP 工具名，则对该工具的顶层参数注入同样的保留字段。其他工具调用原样放行。凭据由可信本地 Hook 经受限接口申请，绑定 `conversationId`、插件宿主实例、工具名、业务参数摘要、过期时间和一次性随机数。daemon 校验并在创建任务的同一持久化提交中记录凭据消费结果。同一凭据和请求的传输重试返回原任务，异参重放拒绝。普通 MCP 调用方、审批面板和任务查询接口拿不到签发凭据。原始 `origin_conversation_id` 只有在凭据验证通过时成为路由依据，凭据也须从现有 MCP 参数日志中剔除。这里的信任边界是受信任的本机插件运行身份。 [server.on_call_tool 参数解析](../ajia_harness/server.py#L930) · [参数日志位置](../ajia_harness/server.py#L968)
+
+插件当前使用 Mode B。`server.py` 的 `build_tools` 为派单工具声明参数，`on_call_tool` 在 Mode B 组装字段并 `POST /cli-tasks`。该分支须显式透传两个保留字段。daemon `do_POST` 继续校验业务参数，独立校验归属凭据，并把验证后的归属交给 `TaskEngine.start_cli_task`。引擎在首次 `_save_state()` 将 `origin_conversation_id` 和宿主范围随 `TaskRecord` 持久化，`_load_state()` 用可空字段恢复。返工、恢复和审批沿用原绑定，审批者身份、模型传参和旧记录都无法改写它。 [插件 Mode B 配置](../mcp_config.json#L3) · [派单工具定义](../ajia_harness/server.py#L503) · [Mode B 转发](../ajia_harness/server.py#L1525) · [daemon 派单入口](../ajia_harness/daemon.py#L987) · [daemon 调用引擎](../ajia_harness/daemon.py#L1021) · [TaskRecord](../ajia_harness/task_engine.py#L121) · [入队落盘](../ajia_harness/task_engine.py#L543) · [加载状态](../ajia_harness/task_engine.py#L273)
+
+无 Hook、缺失或未知宿主输入形态时照常派单，记录无绑定并使用 `wait_cli_task`。有明确派单凭据但校验失败时返回错误，避免调用者误以为任务已绑定。Mode A 当前创建无状态文件的进程内引擎，同样采用查询兜底，直到具备等价的持久化能力。 [Mode A 初始化](../ajia_harness/server.py#L879)
+
+## 3. 持久化 Outbox 数据模型与状态机
+
+Outbox 由 daemon 单写者持有，与任务使用同一份 `daemon_state.json`。在 `TaskEngine._lock` 内创建用于通知的任务事件及 Outbox 条目，连同跃迁后的 `TaskRecord` 由一次 `_save_state()` 提交。复用现有的临时文件和 `os.replace`，实现时同步临时文件及替换后的父目录。读取、认领和唤醒消费者须以成功提交为界。落盘失败时恢复已提交视图，提交结果不确定时先重读判定，无法判定则停止认领并报告故障。现有 `_emit` 会唤醒条件变量并执行日志回调，外部日志或前端轮询不得充当 Outbox 生产者。首次升级读取旧版状态时，Outbox 默认为空，旧任务保留无绑定状态。 [daemon 状态文件](../ajia_harness/daemon.py#L1204) · [TaskEngine._save_state](../ajia_harness/task_engine.py#L417) · [TaskEngine._emit](../ajia_harness/task_engine.py#L439)
+
+| 字段 | 约束 |
+| --- | --- |
+| `event_id`、`task_id`、`task_event_seq`、`event_kind` | `event_id = "v1:" + task_id + ":" + 十进制 task_event_seq`。使用已持久化的任务事件序号，同一语义跃迁固定选择一个源事件。审批重试、续租、切换通道和重启均沿用同一 ID。新轮次的真实跃迁使用新序号。 |
+| `origin_conversation_id`、`origin_host_scope` | 由任务绑定复制，写入后固定。只有已验证绑定的任务才产生定向投递条目。 |
+| `payload`、`created_at` | 保存有版本的最小通知快照，包括状态、审批或轮次标识及受控的摘要。审批指引、任务输出和 diff 通过现有查询读取。 |
+| `state`、`attempt_count`、`next_attempt_at`、`last_error` | `state` 取 `pending`、`claimed`、`acked`。按通道记录退避时间，以便 Sidecar 故障期间 Hook 仍能补投。 |
+| `claim_channel`、`claim_token`、`lease_expires_at`、`attempt_id` | 每次认领签发新的私有租约令牌和可出现在通知中的尝试标记。daemon 使用自身时钟判断到期，续租、退回和确认均须匹配当前令牌。保留已发尝试标记供收讫校验。 |
+| `acked_at`、`ack_channel`、`ack_evidence` | 保存确认时间、来源和收讫依据。`acked` 是持久化终态，对外状态可显示为 `delivered`。 |
+
+事件策略包括待审批、审批批准、返工排队、拒绝、放行审查、普通完成、失败、取消及审批过期。回退操作若产生新的审批单或排队返工，同样选择对应的后端跃迁事件。批准合入时，`finalize_cli_approval` 连续写 `approval_granted` 与 `completed`，只由前者产生该次续推。自动合入同样只选一条规范事件。已完成合入的审批重放会返回保存的结果，沿用原事件。合入失败且审批仍可继续时只记录失败，禁止生成「已合入」。状态文件的原子提交覆盖任务记录与 Outbox。Git 合入在 `finalize_cli_approval` 前执行，若未来要覆盖 Git 已成功但任务状态尚未落盘的崩溃窗口，须先用审批 ID 与提交证据对账，再补写一次跃迁与 Outbox。 [待审批](../ajia_harness/task_engine.py#L1129) · [人工合入与重放](../ajia_harness/cli_orchestrator.py#L309) · [合入落盘](../ajia_harness/task_engine.py#L1653) · [自动合入](../ajia_harness/task_engine.py#L1175) · [返工](../ajia_harness/task_engine.py#L1691) · [拒绝](../ajia_harness/task_engine.py#L1743) · [放行审查](../ajia_harness/task_engine.py#L1612) · [审批过期](../ajia_harness/task_engine.py#L1595)
+
+```text
+任务跃迁落盘 → pending → claimed（持久化租约）→ acked / delivered
+                           └─ 失败、取消或租约超时 → pending → 重新认领
+```
+
+daemon 在同一锁下按宿主范围与会话筛选候选，优先取到期可投递的较早事件，原子地认领并保存后才返回。Sidecar 与 Hook 共用一份租约。`ack` 是比较并更新操作，核对收件会话、`event_id`、当前 `claim_token` 和成功凭证。同一有效确认重放返回成功，过期令牌无法覆盖新租约。**取出事件时严禁标记 `delivered`。** 进程退出或确认丢失时，租约到期后重投原事件。任务清理不得删除未确认事件或其必要查询信息，可在未确认时延后清除对应任务记录。已确认条目清理后也须保留可覆盖重试范围的去重键。 [现有任务清理入口](../ajia_harness/task_engine.py#L1453)
+
+传输采用至少一次语义。宿主收到消息后到 daemon 保存确认前存在崩溃窗口，A 可能看到相同 `event_id` 的两份通知。为使同一事件只触发一次后续操作，拟新增 `accept_cli_task_notice(event_id, attempt_id)`。该入口验证 A 的宿主身份与已发尝试标记，在同一提交内按 `(origin_host_scope, origin_conversation_id, event_id)` 唯一写入收件记录和一条续推意图，重放返回原有记录。即使 A 在租约到期后才收讫，可信的收件记录仍可用于后续核销。新认领者在发送前检查该记录，已经收讫时用新租约完成 `ack`，无需再次发送。
+
+投递确认与续推执行分别记账。所有由通知自动触发的变更都从持久化意图发起，执行前复查当前审批 ID、轮次和状态，防止迟到的旧通知触发失效操作。下游以 `event_id` 或 `(event_id, action_kind)` 做幂等键。同库操作在执行时原子去重，跨系统操作须由下游支持同键重试或通过可验证结果对账。未经入口验证的通知文本只用于提示和查询。模型记忆、提示词和 `get_cli_task` 的游标均无法保证去重。对无法幂等或对账的外部动作保留人工决策，避免消息重放触发第二次执行。
+
+## 4. 面板解耦与只读查询保护
+
+手动打开侧栏时启动参数为 `{}`，全页控制塔也可能脱离会话。`HARNESS_PANE_META` 同时声明 `aux_pane` 与 `global`，`main.ts` 根据工具参数、`task_id` 和视图选择简报或控制塔，无归属凭据。`canMessage()` 只表示宿主支持发送。面板禁止从挂载位置、审批者、URL、`client_id` 或 `watch_id` 推断收件会话。 [MCP App 入口元数据](../ajia_harness/server.py#L77) · [main.ts 工具输入处理](../mcp_app/src/main.ts#L461) · [宿主能力判断](../mcp_app/src/host.ts#L56)
+
+B 点批准、返工、拒绝或放行审查时，面板只发审批 RPC 并显示操作反馈。现有 MCP App 使用 `app_resolve_approval`，Mode B 调 daemon `/api/approve`，独立 Web 控制塔也调用该审批 API。由 `CliTaskDispatcher.resolve_approval` 驱动引擎，后端按落盘跃迁生成事件，收件人来自 `TaskRecord.origin_conversation_id`。收敛简报的审批及回退发送分支和 watcher 的主动发送、关闭交回提示，保留界面刷新所需的只读轮询。审批成功与通知确认独立显示。 [MCP App 与独立 Web 的审批 RPC](../mcp_app/src/rpc.ts#L142) · [独立 Web 审批](../mcp_app/src/rpc.ts#L288) · [server 审批转发](../ajia_harness/server.py#L1299) · [daemon 调度审批](../ajia_harness/daemon.py#L922) · [审批编排](../ajia_harness/cli_orchestrator.py#L223) · [简报回退发送](../mcp_app/src/views/brief.ts#L960) · [面板 teardown](../mcp_app/src/main.ts#L573) · [watcher.handBack](../mcp_app/src/task_watch.ts#L46)
+
+`get_cli_task` 和 `wait_cli_task` 严格保持只读，包括身份未验证、尚未确认 A 收到事件、以及 A 自己发起查询的情况。返回状态快照和 `after_seq` 之后的业务事件即可。查询不认领、不确认、不清空待投递项，`after_seq` 只过滤任务事件。当前 Mode B 两者已通过 `GET /tasks/{id}` 分别读快照或长等，`wait_cli_task(watch_id=...)` 还可能修改进程内旧票据。迁移后旧参数可接收，但落回普通只读等待，不再生成 `background_wait=true`。任何确认都走独立受信任接口。审批令牌与 Web 会话只能证明审批权限，不授予 Outbox 投递权限。 [get_cli_task 转发](../ajia_harness/server.py#L1580) · [wait_cli_task](../ajia_harness/server.py#L976) · [daemon 查询分支](../ajia_harness/daemon.py#L540) · [TaskEngine.get_task](../ajia_harness/task_engine.py#L1390) · [TaskEngine.wait_for_task](../ajia_harness/task_engine.py#L1398)
+
+## 5. 双通道投递与主动查询兜底
+
+Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`、`nack`。这些拟新增接口仅接受对应通道的本机凭据。Sidecar 领取实例范围内可投递事件，Hook 的认领和收讫凭据同时绑定宿主提供的当前会话。按 daemon 实际绑定地址与插件持久化目录发现实例，避免操作到另一实例。浏览器、MCP 工具普通参数及审批凭据不具备这些权限。监控记录 `event_id`、通道、重试和确认结果，避免输出凭据或完整会话内容。
+
+### 5.1 主通道：用户显式启用的插件 Sidecar
+
+在插件内提供独立 `sidecar.json`，默认关闭。用户显式启用后，Sidecar 对 daemon 做有界长轮询，领取已提交条目，以保存在条目里的定向收件人执行 `agentapi send-message [--as-user] <recipient_id> <content>`。收件 ID 使用经探针验证的 `conversationId` 或其可靠映射。仅使用探针通过的调用模式，非必要不采用用户角色。调用以独立 argv 传入 ID 和消息，限制进程时长并捕获退出状态。消息使用固定模板，例如 `[Ajia Harness] event_id=v1:task_123:42 attempt_id=att_01 task_id=task_123 decision=approved。任务已批准并合入，请通过 accept_cli_task_notice 接收通知后读取任务状态。` 模板只带受控的状态信息，不携带租约令牌、任意返工指令或执行命令。 [Sidecar 配置、启用和 agentapi](https://antigravity.google/docs/sidecars/)
+
+- `exit 0` 且探针证明该模式已经可靠地将事件交给指定 A 时，以退出状态和目标收讫证据发 `ack`。若 `exit 0` 仅代表排队、含义不明，或无法证明 A 收到，则保留租约等待 A 的可信确认，超时后可补投。收讫证据须关联本次发送和 `event_id`。
+- 非零退出、目标暂不可用或执行超时，记录原因并 `nack`，按带抖动的指数退避重试。例如从 2 秒起步，最高 60 秒。目标已关闭或长期不可达时保留记录并降频。不改投前台 B，不新建会话，也不回退至面板发送。
+- 重启时从 daemon 重领 `pending` 或租约已过期的事件。等待 Sidecar 回执超时后给该通道设置退避，让 Hook 可在此期间认领。若旧进程已发出消息但没有完成 `ack`，允许向同一 A 重投，持久化收件记录保证后续操作幂等。正常发送超时应短于租约，必要时续租。过期令牌无权清除新认领。
+
+### 5.2 补投通道：A 的 PreInvocation Hook
+
+Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话尚未确认且无有效租约的事件。B 的 Hook 即使知道任务 ID 也取不到 A 的通知。对有有效 Sidecar 租约的条目等待超时或由 A 已收到的事件走可信收讫路径。Hook 采用短超时与有界批次，daemon 不可用时让当前模型调用继续。Sidecar 关闭时，A 在下一次模型调用补投。A 一直空闲时条目留在 Outbox，Hook 自身不会发起模型调用。 [PreInvocation 与注入格式](https://antigravity.google/docs/hooks/#preinvocation)
+
+```json
+{
+  "injectSteps": [
+    {
+      "systemMessage": {
+        "systemMessage": "Ajia Harness 通知。event_id=v1:task_123:42，attempt_id=att_02，任务 task_123 已批准并合入。请通过 accept_cli_task_notice 接收通知后读取任务状态。",
+        "metadata": {
+          "event_id": "v1:task_123:42",
+          "attempt_id": "att_02",
+          "user_markdown": "Ajia Harness 任务 `task_123` 已批准并合入。"
+        }
+      }
+    }
+  ]
+}
+```
+
+`metadata.user_markdown` 是可选展示字段，仅在目标版本实测识别后发送。`systemMessage` 使用固定模板。**打印 `injectSteps` 前后均不得凭 stdout 写入或 Hook 退出码直接核销。** 实现时先持久化 A 的租约与 `attempt_id`，并关联 `invocationNum`。`PostInvocation` 只有在能从宿主轨迹或可靠收讫信号验证本次注入确实进入 A 的调用时才确认，匹配会话、调用与尝试标记。`PostInvocation` 被触发本身不足以证明注入成功。A 调用 `accept_cli_task_notice` 时，`PreToolUse` 为该调用注入与来源、事件和尝试绑定的凭据。daemon 校验后登记收件及续推意图，对当前租约可在同一提交内核销。没有可靠 PostInvocation 证据的宿主使用这条显式收讫路径。宿主中止、确认调用没发生、或回执无法匹配时，租约到期并按同一 `event_id` 重投。 [PostInvocation 输入和时机](https://antigravity.google/docs/hooks/#postinvocation)
+
+### 5.3 兜底通道：wait_cli_task
+
+不具备可信绑定或通知能力的宿主继续主动调用 `wait_cli_task`，保留 `task_id`、`timeout_sec`、`statuses` 和 `after_seq`。首次默认等待 25 秒，续等默认 150 秒。超时后用 `last_event_seq` 续等，按目标状态处理待审批、完成、失败及取消；待审批后可等后续目标状态。已绑定的任务也可用它取回状态，但查询结果不充当通知回执。 [默认等待时间](../ajia_harness/server.py#L46) · [等待参数与返回路径](../ajia_harness/server.py#L976)
+
+## 6. 业务代码改动前的真实宿主探针
+
+两项均须在目标 Antigravity 版本、实际插件安装形态和真实 A/B 会话中执行。记录宿主版本、命令与退出码、脱敏输入结构、目标轨迹与预期差异。本设计引用的双会话缺陷已有实测，上述投递协议的两项前置探针尚待执行。
+
+| 探针 | 步骤与通过条件 | 未通过时的处理 |
+| --- | --- | --- |
+| A. Sidecar 定向唤醒 | 显式启用临时探针 Sidecar。取 A 的真实 `conversationId`，让 A 空闲且关闭面板，B 保持前台。分别执行 `agentapi send-message --as-user <A> <唯一标记>` 和 `agentapi send-message <A> <另一唯一标记>`。逐次验证 A 是否新增消息、是否启动模型及收到的角色，检查 B 消息、模型调用与前台焦点有无变化，记录退出码与 A 收到的先后。用不存在的 ID 验证失败语义，并覆盖重启、忙碌 A 及 A 暂不可达时 `exit 0` 的实际含义。至少一种模式须可稳定唤醒指定 A 且完全不扰 B。 | 无合格模式时保持 Sidecar 关闭。`--as-user` 未被支持时，仅采用通过的普通模式。退出码仅代表排队时采用显式收讫或 Hook 补投。 |
+| B. PreToolUse 的 MCP 实参 | 临时 Hook 在真实 A 和 B 中截取 `ajia-harness` 派单的 stdin，验证顶层 `conversationId` 和 `toolCall.name`、`toolCall.args` 的实值结构，包括是否为 `call_mcp_tool`、`ServerName`、`ToolName`、`Arguments` 大小写与类型，以及直连模式的命名。脱敏记录字段名、类型及两会话是否区分，再用带 `prompt`、`repo_root` 和施工契约的样本验证浅覆盖保全原字段且绑定可透传，只为 `start_cli_task` 注入派单凭据。同一探针环境验证 Pre/PostInvocation 的关联、注入中止、收讫证据及可选展示字段。 | 未识别的形态保持无绑定并走 `wait_cli_task`，避免用猜测的形态发布 Hook。没有可靠注入回执时采用显式收讫与租约重投。 |
+
+## 7. 分阶段实施、兼容回滚与验收
+
+### 实施阶段与改动文件
+
+| 阶段 | 改动文件与交付条件 |
+| --- | --- |
+| 0. 探针 | 执行第 6 节并记录结果。用临时宿主配置与探针输入确定命名、作用域和成功语义，再改业务代码。 |
+| 1. 原子落盘与身份绑定 | 修改 `ajia_harness/task_engine.py`、`ajia_harness/daemon.py`、`ajia_harness/server.py`，引入绑定、Outbox、认领/确认、收件去重和旧状态读取。整合 `ajia_harness/cli_orchestrator.py` 的决策与重试路径。先用临时状态文件和进程内测试验证，保持发送关闭。 |
+| 2. 面板解耦与 Hook 补投 | 修改 `mcp_app/src/views/brief.ts`、`mcp_app/src/task_watch.ts`、`mcp_app/src/main.ts`、`mcp_app/src/rpc.ts` 及对应类型，重建 `web/mcp_app.html`。新增根级 `hooks.json` 与 `scripts/` 中的 Hook 入口。更新 `rules/AGENTS.md`、`skills/ajia-harness/SKILL.md` 和工具说明，切换旧交接指引并推广只读等待。删除旧发送分支后再启用新通道。 |
+| 3. Sidecar 灰度 | 新增 `sidecars/conversation-delivery/sidecar.json` 及消费脚本。`plugin.json` 当前是插件元信息清单，保留插件名以维持 Sidecar 配置 ID，按发布流程更新版本和说明。Hook 和 Sidecar 通过各自配置文件发现。先在通过探针的宿主版本灰度，用户显式启用后跑完主验收并记录投递、补投和重复操作统计。 [现有插件清单](../plugin.json#L1) · [插件 Hook 配置](https://antigravity.google/docs/build-plugins/#lifecycle-hooks) · [插件 Sidecar 配置](https://antigravity.google/docs/sidecars/#configuration) |
+
+兼容旧任务和旧调用时，旧快照中的缺失字段按空值读取，保留原查询结果及工具参数。旧 `watch`、`watch_id` 和界面通知提示参数可在迁移期接受，返回明确的轮询退路。若需保留静默合入选项，改由 A 在派单时设置任务级通知策略，审批所在面板无法改写。先发布面板与服务端的新版审批协议，刷新已挂载的旧侧栏与生成产物，并退役 `watch-notice` 写入路径。切换后服务端拒绝旧 MCP App 的审批和回退请求，避免旧 JavaScript 收到成功响应后直发。全页审批入口与只读查询仍可使用。 [旧版交接指引](../rules/AGENTS.md#L23) · [插件技能中的旧交接指引](../skills/ajia-harness/SKILL.md#L27) · [MCP App 构建产物路径](../mcp_app/build.mjs#L11)
+
+回滚优先关闭 Sidecar，保留 Hook 补投。若 Hook 也需关闭，则保留待投递记录与已收讫去重键，并切换为 `wait_cli_task`。禁止回滚到带有面板直发的版本。若必须回退存储实现，先停止全部写入并备份状态，再使用能原样保留新字段的兼容版。旧 daemon 会重写状态文件并丢弃未知字段，不能直接让它写入新版状态。恢复时用原 `event_id` 继续投递。
+
+### 验收测试矩阵
+
+真实宿主用例同时检查 A/B 的消息轨迹、模型唤醒、Outbox 状态与实际后续操作次数。单元测试使用可控时钟、临时状态文件、进程内 handler 和假宿主，避免监听 TCP。真实宿主用例在具备相应能力的环境中另行执行。
+
+| 场景 | 执行方式 | 预期结果 |
+| --- | --- | --- |
+| **主验收：跨会话审批，投递中途重启** | **真实宿主**。A 不调用 wait 派单后关侧栏，切到 B 批准。分别在认领落盘后发送前、A 已收但 daemon 尚未确认时终止投递进程，重启 Sidecar 或 daemon。 | B 看到审批成功，续推消息与由通知触发的调用均为零。A 最终收到事件，确认成功落盘，同一 `event_id` 的后续操作恰好一次。重放确认无副作用。 |
+| Sidecar 关闭，Hook 补投 | **真实宿主**。B 审批后先触发 B 的模型调用，再触发 A。分别让 A 的 Hook 在写 stdout 前退出、让宿主在注入后取消、以及让确认请求丢失。 | B 无注入。A 下次调用补投。缺少收讫证据时事件可重新认领，收到有效确认后终止重投，同一事件的操作只发生一次。 |
+| B 查询不误消 | **进程内及真实宿主**。B 对 A 的任务运行 `get_cli_task`、`wait_cli_task`，覆盖 `after_seq`、旧 `watch_id`、传入伪造会话和 A 自己做普通查询。 | 查询返回状态或超时，Outbox 的状态、租约、确认记录均不变，A 之后可正常收取。 |
+| 无通知宿主和 Mode A | **进程内及真实宿主**。无 Hook 派单，按首次等待、超时续等、审批后等终态的顺序执行。 | 任务可正常派发和完成；`wait_cli_task` 返回状态、游标与有效审批入口；无跨会话推送，也不要求面板交接。 |
+| 面板冷启动与关停 | **真实宿主**。未挂载时调用 `open_harness_ui`，手动以 `{}` 打开侧栏，使用全页控制塔，再关闭侧栏。 | 工具先返回，宿主正常挂载；开关面板不发送消息、不阻塞派单，也不改变收件人或租约。 |
+| 事件生产与审批重试 | **进程内**。覆盖待审、批准、重复批准、返工、拒绝、放行、回退、普通完成、自动合入、失败、取消及过期。模拟合入失败。 | 每个规范跃迁产生一条 Outbox，合入的 `approval_granted` 与 `completed` 不双发。审批重试沿用原 ID，合入失败无成功事件，返工后新跃迁有不同 ID。 |
+| 持久化故障与版本兼容 | **进程内**。读取旧快照，模拟写入或替换失败，分别从待认领、已认领、已确认、续推已登记的快照重启。尝试清理未确认任务。 | 任务跃迁与对应 Outbox 同时可见或均不可见。重启保留绑定、租约和去重键，未确认事件仍可查询与投递。旧任务保持无归属。 |
+| 并发认领与迟到确认 | **进程内**。并发启动两个 Sidecar 与 A 的 Hook，续租中断后让租约过期，再提交旧令牌的确认。 | 同时最多一个有效认领，旧令牌无法核销新租约。重复的收件登记与操作请求映射到同一意图。 |
+| 不可达收件人及身份伪造 | **进程内及真实宿主**。模拟 `agentapi` 非零退出、超时及 `exit 0` 仅排队，使用 B 的凭据确认 A 的事件，并篡改派单归属和参数。 | 失败后退避并保留事件，A 恢复后仍可领取。B 无法认领或确认，伪造绑定失败。 |
+| 停用与恢复 | **进程内及真实宿主**。保留未确认事件关停两条推送通道，查询任务后按 Hook、Sidecar 顺序恢复。 | 期间 `wait_cli_task` 可用。恢复后按原事件 ID 补投，已确认事件无重复执行，旧直发路径未重新启用。 |
