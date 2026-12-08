@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import html
+import ipaddress
 import json
 import math
 import os
@@ -14,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack, suppress
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +31,7 @@ from .review_policy import load_review_policy
 from .cli_orchestrator import (
     CliTaskDispatcher, WorktreeManager, load_roles, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
-from .task_engine import ROLLBACK_VERSION_CONFLICT, TaskEngine
+from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 
@@ -38,6 +42,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18923
 SESSION_TTL_SEC = 24 * 3600
 TICKET_TTL_SEC = 60
+DELIVERY_TOKEN_HEADER = "X-Harness-Delivery-Token"
+OUTBOX_PREFIX = "/internal/outbox/"
 _REVIEW_GATE_LABELS = {
     "prechecks": "增量静态预检",
     "host_verification": "宿主机验证",
@@ -45,7 +51,10 @@ _REVIEW_GATE_LABELS = {
 }
 
 
-_SENSITIVE_QS_RE = re.compile(r'((?:[?&]|^)(?:approval_token|token|ticket|secret|key)=)[^&\s"\']+', re.IGNORECASE)
+_SENSITIVE_QS_RE = re.compile(
+    r'((?:[?&]|^)(?:approval_token|origin_binding_ticket|delivery_token|claim_token|token|ticket|secret|key)=)[^&\s"\']+',
+    re.IGNORECASE,
+)
 
 
 def redact_sensitive_text(text: str, *secrets_to_hide: str | None) -> str:
@@ -54,6 +63,46 @@ def redact_sensitive_text(text: str, *secrets_to_hide: str | None) -> str:
         if isinstance(sec, str) and sec:
             redacted = redacted.replace(sec, "[REDACTED]")
     return redacted
+
+
+def _required_delivery_text(body: dict[str, Any], key: str, limit: int = 512) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError(f"{key} must be a nonempty string of at most {limit} characters")
+    return value
+
+
+def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("prompt is required")
+    ok, spec = resolve_cli_spec(
+        prompt=prompt,
+        repo_root=str(body.get("repo_root") or BASE_DIR),
+        role=body.get("role"),
+        agent=body.get("agent"),
+        sandbox=body.get("sandbox"),
+        model=body.get("model"),
+        effort=body.get("effort"),
+        timeout_sec=body.get("timeout_sec"),
+        auto_review=body.get("auto_review"),
+        review_policy=body.get("review_policy"),
+        allowed_paths=body.get("allowed_paths"),
+        forbidden_paths=body.get("forbidden_paths"),
+        verify_commands=body.get("verify_commands"),
+    )
+    if not ok:
+        raise ValueError(spec)
+    assert isinstance(spec, dict)
+    label = body.get("label")
+    if label is None:
+        label = spec.get("role") or f"{spec['agent']}-job"
+    if spec["sandbox"] == "workspace-write":
+        resolve_commit_subject(label)
+    max_runtime = body.get("max_runtime_sec")
+    if max_runtime is None:
+        max_runtime = max(int(spec["timeout_sec"]) + 60, 900)
+    return {**spec, "label": str(label), "max_runtime_sec": int(max_runtime), "depends_on": body.get("depends_on")}
 
 
 class DaemonLogger:
@@ -109,6 +158,13 @@ class DaemonState:
         self._auth_lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._tickets: dict[str, float] = {}
+        path = engine.state_file
+        self.origin_host_scope = hashlib.sha256(os.fsencode(path.resolve())).hexdigest() if isinstance(path, Path) else None
+        self.delivery_tokens = {channel: secrets.token_urlsafe(32) for channel in ("hook", "sidecar")}
+
+    def authorized_delivery(self, channel: str, candidate: str | None) -> bool:
+        expected = self.delivery_tokens.get(channel)
+        return bool(expected and candidate and candidate.isascii() and secrets.compare_digest(candidate, expected))
 
     def is_valid_token(self, candidate: str | None) -> bool:
         if not isinstance(candidate, str) or not candidate.strip():
@@ -167,7 +223,7 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:
             # Suppress default stderr HTTP noise; write redacted request to daemon.log instead.
             raw_req = format % args
-            safe_req = redact_sensitive_text(raw_req, getattr(state, "approval_token", None))
+            safe_req = redact_sensitive_text(raw_req, state.approval_token, *state.delivery_tokens.values())
             state.dlog.log("http", client=self.client_address[0], req=safe_req)
 
         def _send_json(self, code: int, payload: Any, *, no_store: bool = False) -> None:
@@ -204,6 +260,60 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return {}
             raw = self.rfile.read(length).decode("utf-8")
             return json.loads(raw) if raw else {}
+
+        def _handle_outbox(self, action: str) -> None:
+            engine = state.engine
+            scope = state.origin_host_scope
+            token = self.headers.get(DELIVERY_TOKEN_HEADER)
+            channels = ("hook",) if action in {"binding-ticket", "accept-notice"} else ("hook", "sidecar")
+            channel = next((name for name in channels if state.authorized_delivery(name, token)), None)
+            if not scope or not ipaddress.ip_address(self.client_address[0]).is_loopback or channel is None:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Local delivery credentials required"}, no_store=True)
+                return
+            try:
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a JSON object")
+                if body.get("origin_host_scope", scope) != scope:
+                    raise ValueError("origin_host_scope does not match this daemon")
+                conversation_id = None
+                if action != "claim" or channel == "hook" or "conversation_id" in body:
+                    conversation_id = _required_delivery_text(body, "conversation_id")
+                if action == "binding-ticket":
+                    arguments = body.get("arguments")
+                    if not isinstance(arguments, dict):
+                        raise ValueError("arguments must be a JSON object")
+                    ticket = engine.issue_binding_ticket(
+                        scope, conversation_id, _required_delivery_text(body, "tool_name"), arguments,
+                    )
+                    result = {"origin_binding_ticket": ticket, "origin_host_scope": scope}
+                elif action == "claim":
+                    result = {"event": engine.claim_outbox(scope, conversation_id, channel)}
+                else:
+                    event_id = _required_delivery_text(body, "event_id")
+                    if action == "accept-notice":
+                        attempt_id = _required_delivery_text(body, "attempt_id")
+                        result = {"receipt": engine.accept_cli_task_notice(scope, conversation_id, event_id, attempt_id)}
+                    else:
+                        claim_token = _required_delivery_text(body, "claim_token")
+                        if action == "ack":
+                            engine.ack_outbox(scope, conversation_id, event_id, channel, claim_token)
+                            result = {"ok": True}
+                        else:
+                            error = _required_delivery_text(body, "error", limit=256)
+                            retry_at = engine.nack_outbox(scope, conversation_id, event_id, channel, claim_token, error)
+                            result = {"ok": True, "next_attempt_at": retry_at}
+            except KeyError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Outbox event not found for this conversation"}, no_store=True)
+            except DeliveryConflict as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)}, no_store=True)
+            except (TypeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, no_store=True)
+            except (OSError, StateCommitError) as exc:
+                state.dlog.log("outbox_persistence_failed", operation=action, errno=getattr(exc.__cause__ or exc, "errno", None))
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Outbox state could not be committed"}, no_store=True)
+            else:
+                self._send_json(HTTPStatus.OK, result, no_store=True)
 
         def _redirect(self, location: str = "/", *, session_id: str | None = None) -> None:
             self.send_response(HTTPStatus.SEE_OTHER)
@@ -472,6 +582,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                         "pid": os.getpid(),
                         "uptime_sec": round(time.time() - state.started_at, 2),
                         "base_url": state.base_url,
+                        "conversation_outbox": 1 if state.origin_host_scope else 0,
                     },
                 )
                 return
@@ -771,8 +882,18 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
+            if state.stop_event.is_set():
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Daemon is shutting down"}, no_store=True)
+                return
             parsed = urlparse(self.path)
             path = parsed.path
+            if path.startswith(OUTBOX_PREFIX):
+                action = path.removeprefix(OUTBOX_PREFIX)
+                if action in {"binding-ticket", "claim", "ack", "nack", "accept-notice"}:
+                    self._handle_outbox(action)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown Outbox operation"}, no_store=True)
+                return
 
             if path in {"/tasks/prune", "/prune-form", "/shutdown"} and not self._is_authorized_approval():
                 if path == "/prune-form":
@@ -985,60 +1106,32 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 return
 
             if path == "/cli-tasks":
-                body = self._read_json()
-                prompt = str(body.get("prompt") or "").strip()
-                if not prompt:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "prompt is required"})
+                try:
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise ValueError("Expected a JSON object")
+                    if body.get("origin_binding_ticket") is None:
+                        rec = state.engine.start_cli_task(**_cli_task_options(body))
+                        created = True
+                    else:
+                        nonce = _required_delivery_text(body, "origin_binding_ticket")
+                        conversation_id = _required_delivery_text(body, "origin_conversation_id")
+                        rec, created = state.engine.start_bound_cli_task(
+                            nonce, state.origin_host_scope, conversation_id, body, _cli_task_options,
+                        )
+                except (TypeError, ValueError, OverflowError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, no_store=True)
                     return
-                ok, spec = resolve_cli_spec(
-                    prompt=prompt,
-                    repo_root=str(body.get("repo_root") or BASE_DIR),
-                    role=body.get("role"),
-                    agent=body.get("agent"),
-                    sandbox=body.get("sandbox"),
-                    model=body.get("model"),
-                    effort=body.get("effort"),
-                    timeout_sec=body.get("timeout_sec"),
-                    auto_review=body.get("auto_review"),
-                    review_policy=body.get("review_policy"),
-                    allowed_paths=body.get("allowed_paths"),
-                    forbidden_paths=body.get("forbidden_paths"),
-                    verify_commands=body.get("verify_commands"),
-                )
-                if not ok:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": spec})
+                except StateCommitError as exc:
+                    state.dlog.log("cli_task_persistence_failed", errno=getattr(exc.__cause__, "errno", None))
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Task state could not be committed"})
                     return
-                assert isinstance(spec, dict)
-                label = body.get("label")
-                if label is None:
-                    label = spec.get("role") or f"{spec['agent']}-job"
-                if spec["sandbox"] == "workspace-write":
-                    try:
-                        resolve_commit_subject(label)
-                    except ValueError as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                        return
-                rec = state.engine.start_cli_task(
-                    prompt=spec["prompt"],
-                    repo_root=spec["repo_root"],
-                    label=str(label),
-                    agent=spec["agent"],
-                    sandbox=spec["sandbox"],
-                    model=spec.get("model"),
-                    effort=spec.get("effort"),
-                    timeout_sec=int(spec["timeout_sec"]),
-                    max_runtime_sec=int(body.get("max_runtime_sec", max(int(spec["timeout_sec"]) + 60, 900))),
-                    depends_on=body.get("depends_on"),
-                    role=spec.get("role"),
-                    auto_review=spec.get("auto_review"),
-                    review_policy=spec.get("review_policy"),
-                    allowed_paths=spec.get("allowed_paths"),
-                    forbidden_paths=spec.get("forbidden_paths"),
-                    verify_commands=spec.get("verify_commands"),
-                )
-                state.dispatcher.poll_and_dispatch()
-                state.dlog.log("cli_task_started", task_id=rec["task_id"], label=rec["label"], role=spec.get("role"))
-                self._send_json(HTTPStatus.CREATED, {"task": rec, "dashboard_url": state.base_url})
+                if created:
+                    state.dispatcher.poll_and_dispatch()
+                    state.dlog.log("cli_task_started", task_id=rec["task_id"], label=rec["label"],
+                                   role=(rec["cli_spec"] or {}).get("role"))
+                self._send_json(HTTPStatus.CREATED if created else HTTPStatus.OK,
+                                {"task": rec, "dashboard_url": state.base_url})
                 return
 
             if path == "/approve-form":
@@ -1212,94 +1305,121 @@ def main() -> int:
         print("Refusing to bind non-localhost address", file=sys.stderr)
         return 2
 
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    state_path = Path(args.state_file).expanduser().resolve()
+    # The snapshot inode changes on every commit. Keep a stable companion lock
+    # inode and let the OS release it when the daemon closes the descriptor.
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        print(f"Cannot open daemon state lock {lock_path}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Another daemon is already using state file {state_path}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"Cannot acquire daemon state lock {lock_path}: {exc}", file=sys.stderr)
+            return 2
+        return _serve_daemon(args, state_path)
+    finally:
+        os.close(lock_fd)
+
+
+def _atomic_write_file(target: Path, content: str, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+        os.replace(tmp_name, target)
+    finally:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+
+
+def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
     dlog = DaemonLogger(Path(args.log_dir))
-    state_path = Path(args.state_file)
     token_path = Path(args.approval_token_file) if args.approval_token_file else (state_path.parent / "approval.token")
     pid_path = Path(args.pid_file)
-    resolved_token = args.approval_token
-    engine = TaskEngine(
-        mode="mode_b_daemon",
-        state_file=state_path,
-        on_event=dlog.log_event,
-    )
-    dispatcher = CliTaskDispatcher(
-        engine=engine,
-        worktree_root=state_path.parent / "worktrees",
-    )
-    state = DaemonState(
-        engine=engine,
-        dispatcher=dispatcher,
-        dlog=dlog,
-        host=args.host,
-        port=args.port,
-        approval_token=resolved_token,
-        data_dir=state_path.parent.parent if state_path.parent.name == "runtime" else get_data_dir(),
-    )
-    try:
+    engine = TaskEngine(mode="mode_b_daemon", state_file=state_path, on_event=dlog.log_event)
+    pid_written = False
+
+    def remove_pid_file() -> None:
+        if pid_written:
+            with suppress(FileNotFoundError):
+                if pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    pid_path.unlink()
+
+    # Keep the listener open until the old engine and dispatcher have stopped
+    # writing. The state lock also remains held through server_close().
+    with ExitStack() as listener, ExitStack() as cleanup:
+        cleanup.callback(dlog.log, "daemon_stopped")
+        cleanup.callback(remove_pid_file)
+        cleanup.callback(engine.close_writes)
+        dispatcher = CliTaskDispatcher(engine=engine, worktree_root=state_path.parent / "worktrees")
+        cleanup.callback(dispatcher.shutdown, wait=True)
+        state = DaemonState(
+            engine=engine,
+            dispatcher=dispatcher,
+            dlog=dlog,
+            host=args.host,
+            port=args.port,
+            approval_token=args.approval_token,
+            data_dir=state_path.parent.parent if state_path.parent.name == "runtime" else get_data_dir(),
+        )
         server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    except BaseException:
-        dispatcher.shutdown()
-        raise
-    state.server = server
+        state.server = server
+        listener.callback(server.server_close)
 
-    recovered = engine.recover_orphaned_cli_tasks()
-    dispatcher.retry_pending_cleanups()
-    if recovered:
-        dlog.log("recovered_orphaned_cli_tasks", task_ids=recovered)
+        recovered = engine.recover_orphaned_cli_tasks()
+        dispatcher.retry_pending_cleanups()
+        if recovered:
+            dlog.log("recovered_orphaned_cli_tasks", task_ids=recovered)
 
-    def _atomic_write_file(target: Path, content: str, mode: int | None = None) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
         try:
-            if mode is not None:
-                os.fchmod(fd, mode)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(content)
-            os.replace(tmp_name, target)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            _atomic_write_file(token_path, state.approval_token, mode=0o600)
+        except OSError as exc:
+            dlog.log("approval_token_write_failed", errno=exc.errno)
+        try:
+            _atomic_write_file(state_path.with_suffix(".delivery-credentials.json"), json.dumps({
+                "origin_host_scope": state.origin_host_scope,
+                "tokens": state.delivery_tokens,
+            }), mode=0o600)
+        except OSError as exc:
+            dlog.log("delivery_credentials_write_failed", errno=exc.errno)
+        _atomic_write_file(pid_path, str(os.getpid()))
+        pid_written = True
+        dlog.log("daemon_started", host=args.host, port=args.port, state_file=str(state_path))
 
-    try:
-        _atomic_write_file(token_path, state.approval_token, mode=0o600)
-    except OSError as exc:
-        dlog.log("approval_token_write_failed", errno=exc.errno)
-    _atomic_write_file(pid_path, str(os.getpid()))
-    dlog.log("daemon_started", host=args.host, port=args.port, state_file=args.state_file)
+        def ticker() -> None:
+            while not state.stop_event.is_set():
+                try:
+                    engine.tick()
+                    dispatcher.poll_and_dispatch()
+                except Exception as exc:
+                    dlog.log("ticker_error", error=repr(exc))
+                state.stop_event.wait(0.5)
 
-    def ticker() -> None:
-        while not state.stop_event.is_set():
-            try:
-                engine.tick()
-                dispatcher.poll_and_dispatch()
-            except Exception as exc:
-                dlog.log("ticker_error", error=repr(exc))
-            state.stop_event.wait(0.5)
+        def handle_sig(signum: int, _frame: Any) -> None:
+            dlog.log("daemon_signal", signum=signum)
+            state.stop_event.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
 
-    t = threading.Thread(target=ticker, daemon=True)
-    t.start()
+        signal.signal(signal.SIGTERM, handle_sig)
+        signal.signal(signal.SIGINT, handle_sig)
 
-    def handle_sig(signum: int, _frame: Any) -> None:
-        dlog.log("daemon_signal", signum=signum)
-        state.stop_event.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        ticker_thread = threading.Thread(target=ticker, daemon=True)
+        ticker_thread.start()
+        cleanup.callback(ticker_thread.join)
+        cleanup.callback(state.stop_event.set)
 
-    signal.signal(signal.SIGTERM, handle_sig)
-    signal.signal(signal.SIGINT, handle_sig)
-
-    try:
         server.serve_forever()
-    finally:
-        state.stop_event.set()
-        dispatcher.shutdown()
-        server.server_close()
-        if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
-            pid_path.unlink(missing_ok=True)
-        dlog.log("daemon_stopped")
     return 0
 
 

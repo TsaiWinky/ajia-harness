@@ -7,7 +7,6 @@ import http.client
 import json
 import os
 import re
-import secrets
 import signal
 import subprocess
 import sys
@@ -16,7 +15,6 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -38,7 +36,7 @@ from .review_policy import load_review_policy
 from .cli_orchestrator import (
     CliTaskDispatcher, WorktreeManager, load_roles, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
-from .task_engine import TaskEngine
+from .task_engine import CLI_START_ARGUMENTS, TaskEngine
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
@@ -47,13 +45,31 @@ INITIAL_WAIT_SEC = 25
 LONG_WAIT_SEC = 150
 
 
-@dataclass
-class PaneReceipt:
-    task_id: str
-    expires: float
-    ready: anyio.Event = field(default_factory=anyio.Event)
-    client_id: str | None = None
-    confirmed: bool = False
+_DELIVERY_SECRET_FIELDS = {
+    "origin_binding_ticket", "delivery_token", "claim_token", "x-harness-delivery-token",
+}
+
+
+def _without_delivery_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_delivery_secrets(item)
+            for key, item in value.items() if key.lower() not in _DELIVERY_SECRET_FIELDS
+        }
+    if isinstance(value, list):
+        return [_without_delivery_secrets(item) for item in value]
+    return value
+
+
+class HarnessWireLogger(LifecycleLogger):
+    def _sanitize_payload(self, direction: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        return super()._sanitize_payload(direction, _without_delivery_secrets(payload))
+
+    def log_lifecycle(self, event: str, **details: Any) -> None:
+        if event == "wire_read_exception":
+            # Parser exceptions can include the unparsed request and its credentials.
+            details = {"error": "Invalid JSON-RPC input"}
+        super().log_lifecycle(event, **_without_delivery_secrets(details))
 
 
 def _default_daemon_url() -> str:
@@ -240,6 +256,11 @@ def _ensure_local_daemon(daemon_url: str, log_dir: Path) -> tuple[bool, str | No
 def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                timeout: float = 15.0, *, headers: dict[str, str] | None = None,
                _allow_auto_start: bool = True) -> tuple[int, dict[str, Any]]:
+    bound_submit = method == "POST" and payload is not None and payload.get("origin_binding_ticket") is not None
+    if bound_submit:
+        parsed = urlparse(url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return 400, {"error": "Origin binding requires a local Mode B daemon"}
     if _AUTO_START_CONFIG is not None and _DAEMON_CONFLICT_ERROR is not None:
         auto_url, auto_log_dir = _AUTO_START_CONFIG
         if url.startswith(auto_url.rstrip("/")):
@@ -261,13 +282,19 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                          f"expected {APP_VERSION!r}. Restart the daemon before submitting tasks.",
                 "daemon_conflict": True,
             }
+        if bound_submit and health.get("conversation_outbox") != 1:
+            return 503, {"error": "Daemon does not support origin binding. Restart it before submitting a bound task."}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = {"Content-Type": "application/json"} if data is not None else {}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    urlopen = urllib.request.urlopen
+    if bound_submit:
+        # A binding credential is for the local daemon only, even with a configured HTTP proxy.
+        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             body = json.loads(raw) if raw else {}
             if not isinstance(body, dict):
@@ -385,7 +412,7 @@ CLI_ONLY_EXCLUDED_TOOLS = {"cancel_cli_task", "steer_cli_task"}
 def build_tools(cli_only: bool = False) -> list[types.Tool]:
     wait_timeout_description = (
         f"Defaults to {INITIAL_WAIT_SEC} seconds for an initial wait with the default statuses, "
-        f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds for pane watch fallback, "
+        f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds when a legacy watch_id is supplied, "
         "continuation waits, or custom statuses."
     )
     tools = [
@@ -423,16 +450,14 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "(or custom statuses), or times out. Use this instead of repeatedly polling "
                 "get_cli_task with scheduled wakeups. "
                 f"{wait_timeout_description} "
-                "An initial timeout for a queued or running task includes watch_ui. "
-                "When watch_ui is present, prefer handing off to open_harness_ui(task_id=..., watch=true). "
-                "Otherwise, continue with after_seq=last_event_seq after a timeout. "
+                "Continue with after_seq=last_event_seq after a timeout. "
                 "Returns status, decision and recent state changes."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string"},
-                    "watch_id": {"type": "string", "description": "Confirm a pane watch for the default statuses. Custom targets, an already-ready task or an unavailable pane use ordinary wait."},
+                    "watch_id": {"type": "string", "description": "Legacy pane parameter. The call performs an ordinary read-only wait."},
                     "timeout_sec": {
                         "type": ["number", "null"], "minimum": 1, "maximum": 300,
                         "description": wait_timeout_description,
@@ -549,6 +574,8 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                         "description": "Plan/Build contract verification commands to run on the host",
                     },
                     "depends_on": {"type": "array", "items": {"type": "string"}, "default": []},
+                    "origin_conversation_id": {"type": "string", "description": "Reserved for the trusted host hook."},
+                    "origin_binding_ticket": {"type": "string", "description": "Reserved for the trusted host hook."},
                 },
                 "required": ["prompt"],
             },
@@ -654,11 +681,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
                     "watch": {
                         "type": "boolean",
-                        "description": (
-                            "Hand off a still-running task to the pane, for example after an initial "
-                            "wait_cli_task timeout. Confirm with the returned watch_id so the pane can "
-                            "notify this chat at the next approval or terminal state."
-                        ),
+                        "description": "Legacy option to open the compact task brief.",
                     },
                     "notify_after_merge": {
                         "type": "boolean",
@@ -867,7 +890,7 @@ async def run_server(
     auto_start_daemon: bool = False,
 ) -> int:
     global _AUTO_START_CONFIG, _DAEMON_CONFLICT_ERROR
-    logger = LifecycleLogger(mode=f"mode_{mode}", log_dir=log_dir)
+    logger = HarnessWireLogger(mode=f"mode_{mode}", log_dir=log_dir)
     logger.log_lifecycle("server_starting", daemon_url=daemon_url if mode == "b" else None)
 
     prev_auto_start = _AUTO_START_CONFIG
@@ -878,11 +901,6 @@ async def run_server(
 
     engine: TaskEngine | None = TaskEngine(mode="mode_a_inproc") if mode == "a" else None
     dispatcher: CliTaskDispatcher | None = CliTaskDispatcher(engine=engine) if engine is not None else None
-
-    # Each receipt connects one model call to a mounted pane in this MCP server.
-    # Unconfirmed receipts expire. A confirmed ticket survives transport retries
-    # and suspended browser timers until its watcher releases it.
-    receipts: dict[str, PaneReceipt] = {}
 
     async def watch_status(tid: str) -> tuple[int, dict[str, Any]]:
         if engine is None:
@@ -975,33 +993,18 @@ async def run_server(
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
-            receipt_id = args.get("watch_id")
+            legacy_watch_id = args.get("watch_id")
             after_seq = int(args.get("after_seq", 0))
             statuses = args.get("statuses", WATCH_STATUSES)
             target_statuses = set(statuses)
             default_statuses = target_statuses == set(WATCH_STATUSES)
-            initial_wait = receipt_id is None and after_seq == 0 and default_statuses
+            initial_wait = legacy_watch_id is None and after_seq == 0 and default_statuses
             timeout_sec = args.get("timeout_sec")
             if timeout_sec is None:
                 timeout_sec = INITIAL_WAIT_SEC if initial_wait else LONG_WAIT_SEC
             wait_sec = float(timeout_sec)
             if not 1 <= wait_sec <= 300:
                 return _text_result({"error": "timeout_sec must be between 1 and 300"}, is_error=True)
-            receipt = receipts.get(receipt_id) if isinstance(receipt_id, str) else None
-            if receipt and receipt.task_id == tid and receipt.expires > time.monotonic():
-                deadline = time.monotonic() + wait_sec
-                if default_statuses:
-                    with anyio.move_on_after(min(3.0, wait_sec)):
-                        await receipt.ready.wait()
-                    if receipt.ready.is_set():
-                        code, state = await watch_status(tid)
-                        if receipts.get(receipt_id) is receipt and code == 200 and state["status"] in ("queued", "running"):
-                            receipt.confirmed = True
-                            receipt.expires = float("inf")
-                            return _text_result({"task_id": tid, "background_wait": True,
-                                                 "message": "Pane is watching. End this turn; it will notify the conversation."})
-                receipts.pop(receipt_id, None)
-                wait_sec = max(0.001, deadline - time.monotonic())
             if engine is not None:
                 ok, result = await anyio.to_thread.run_sync(partial(
                     engine.wait_for_task, tid, target_statuses=target_statuses,
@@ -1016,10 +1019,6 @@ async def run_server(
                     _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?{query}",
                     timeout=max(15.0, wait_sec + 15.0),
                 ))
-            if initial_wait and code < 400 and body.get("timed_out") is True:
-                task = body.get("task")
-                if isinstance(task, dict) and task.get("status") in ("queued", "running"):
-                    body["watch_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid, "watch": True}}
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
             return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
 
@@ -1135,16 +1134,6 @@ async def run_server(
                         if args.get("watch") is True:
                             status = payload_u["task"]["status"]
                             summary += f" Status: {status}."
-                            if status in {"queued", "running"}:
-                                now = time.monotonic()
-                                for key, entry in list(receipts.items()):
-                                    if entry.expires <= now:
-                                        del receipts[key]
-                                watch_id = secrets.token_urlsafe(16)
-                                receipts[watch_id] = PaneReceipt(tid_opt.strip(), now + 180)
-                                payload_u["watch_id"] = watch_id
-                                summary += (f" Confirm pane handoff once with wait_cli_task(task_id={tid_opt.strip()!r}, "
-                                            f"watch_id={watch_id!r}).")
                 else:
                     code_u, payload_u = await _fetch_dashboard()
                     counts = payload_u.get("counts") or {}
@@ -1164,23 +1153,11 @@ async def run_server(
             if name == "app_watch_task":
                 tid = str(args["task_id"])
                 client_id = args.get("client_id")
-                receipt = None
                 if "watch_id" in args:
-                    receipt = receipts.get(args["watch_id"])
                     if args.get("release"):
-                        if receipt and receipt.task_id == tid and receipt.client_id == client_id and client_id:
-                            receipts.pop(args["watch_id"])
-                            receipt.ready.set()
                         return _text_result({})
-                    if (not client_id or not receipt or receipt.task_id != tid or receipt.expires <= time.monotonic()
-                            or receipt.client_id not in (None, client_id)):
-                        denied = {"task_id": tid, "accepted": False}
-                        return _text_result(denied, structured=denied)
-                    receipt.client_id = client_id
-                    receipt.ready.set()
-                    if not receipt.confirmed:
-                        ack = {"task_id": tid, "accepted": True, "pending_confirmation": True}
-                        return _text_result(ack, structured=ack)
+                    denied = {"task_id": tid, "accepted": False}
+                    return _text_result(denied, structured=denied)
                 code_w, body_w = await watch_status(tid)
                 if client_id and code_w == 200 and body_w.get("status") in WATCH_STATUSES:
                     if engine is None:
@@ -1190,8 +1167,6 @@ async def run_server(
                     else:
                         claimed = engine.claim_watch_notice(tid, client_id)
                         code_w, body_w = (200, claimed) if claimed else (404, {"error": "Task not found"})
-                if receipt:
-                    body_w["accepted"] = True
                 if code_w == 404:
                     body_w["missing"] = True
                 return _text_result(body_w, is_error=code_w >= 400, structured=body_w)
@@ -1412,6 +1387,8 @@ async def run_server(
             if name == "list_cli_roles":
                 return model_result({"mode": "a_inproc", "roles": load_roles(), "review_policy": load_review_policy()})
             if name == "start_cli_task":
+                if args.get("origin_binding_ticket") is not None:
+                    return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
                 ok, spec = resolve_cli_spec(
                     prompt=str(args["prompt"]),
                     repo_root=str(args.get("repo_root") or BASE_DIR),
@@ -1523,23 +1500,14 @@ async def run_server(
             return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "start_cli_task":
-            payload: dict[str, Any] = {
-                "prompt": args["prompt"],
-                "role": args.get("role"),
-                "label": args.get("label"),
-                "repo_root": args.get("repo_root", str(BASE_DIR)),
-                "agent": args.get("agent"),
-                "sandbox": args.get("sandbox"),
-                "model": args.get("model"),
-                "effort": args.get("effort"),
-                "timeout_sec": args.get("timeout_sec"),
-                "auto_review": args.get("auto_review"),
-                "review_policy": args.get("review_policy"),
-                "depends_on": args.get("depends_on", []),
-            }
-            for contract_key in ("allowed_paths", "forbidden_paths", "verify_commands"):
-                if args.get(contract_key) is not None:
-                    payload[contract_key] = args[contract_key]
+            keys = (*CLI_START_ARGUMENTS, "origin_conversation_id", "origin_binding_ticket")
+            payload = {key: args[key] for key in keys if args.get(key) is not None}
+            if payload.get("origin_binding_ticket") is None:
+                # Preserve the existing Mode B request defaults for legacy callers.
+                defaults = dict.fromkeys(("role", "label", "agent", "sandbox", "model", "effort",
+                                          "timeout_sec", "auto_review", "review_policy"))
+                payload = {**defaults, "repo_root": args.get("repo_root", str(BASE_DIR)),
+                           "depends_on": [], **payload}
             code, body = await anyio.to_thread.run_sync(
                 _http_json,
                 "POST",

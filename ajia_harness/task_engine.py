@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import math
 import os
+import secrets
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -49,6 +53,64 @@ _CLI_POST_CODING_PHASES = {"prechecking", "commit_preflight", "verifying", "revi
 _CLI_REQUEUE_EVENTS = {"rework_requested", "ai_auto_rework", "round_rolled_back", "resumed", "auto_timeout_resume"}
 _USAGE_COUNTERS = ("input_tokens", "cached_input_tokens", "output_tokens", "turns", "duration_sec")
 _ACTIVITY_LIMIT = 20
+CLI_START_ARGUMENTS = (
+    "prompt", "repo_root", "label", "agent", "sandbox", "model", "effort", "timeout_sec",
+    "max_runtime_sec", "depends_on", "role", "auto_review", "review_policy",
+    "allowed_paths", "forbidden_paths", "verify_commands",
+)
+BINDING_TTL_SEC = 60
+OUTBOX_LEASE_SEC = 30
+
+
+class DeliveryConflict(ValueError):
+    """The requested Outbox transition conflicts with the current lease or receipt."""
+
+
+class StateCommitError(RuntimeError):
+    """The task transition could not be durably committed."""
+
+
+def _binding_digest(arguments: dict[str, Any]) -> str:
+    # Fingerprint the request before resolution of machine-local roles and defaults.
+    business = {key: arguments[key] for key in CLI_START_ARGUMENTS if arguments.get(key) is not None}
+    encoded = json.dumps(business, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+@dataclass
+class BindingTicket:
+    origin_host_scope: str
+    origin_conversation_id: str
+    tool_name: str
+    arguments_digest: str
+    expires_at: float
+    task_id: str | None = None
+
+
+@dataclass
+class OutboxEntry:
+    event_id: str
+    task_id: str
+    task_event_seq: int
+    event_kind: str
+    origin_host_scope: str
+    origin_conversation_id: str
+    created_at: float
+    payload: dict[str, Any]
+    state: str = "pending"
+    attempt_count: int = 0
+    next_attempt_at: dict[str, float] = field(default_factory=dict)
+    last_error: str | None = None
+    claim_channel: str | None = None
+    claim_token: str | None = None
+    lease_expires_at: float | None = None
+    attempt_id: str | None = None
+    issued_attempt_ids: list[str] = field(default_factory=list)
+    acked_at: float | None = None
+    ack_channel: str | None = None
+    ack_evidence: str | None = None
+    # The entry's immutable host, conversation and event key also identifies its receipt.
+    receipt: dict[str, Any] | None = None
 
 
 def _sum_usage(*buckets: dict[str, Any]) -> dict[str, Any]:
@@ -159,6 +221,8 @@ class TaskRecord:
     live_activity: dict[str, Any] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=_task_usage)
     pending_cleanup: dict[str, Any] | None = None
+    origin_conversation_id: str | None = None
+    origin_host_scope: str | None = None
 
     def __post_init__(self) -> None:
         if not self.live_activity:
@@ -196,7 +260,7 @@ class TaskRecord:
             "steering_messages": [asdict(s) for s in self.steering_messages],
             "events": events,
             "last_event_seq": self.events[-1].seq if self.events else 0,
-            "cli_spec": self.cli_spec,
+            "cli_spec": copy.deepcopy(self.cli_spec),
             "depends_on": list(self.depends_on),
             "worktree_path": self.worktree_path,
             "worktree_branch": self.worktree_branch,
@@ -208,7 +272,7 @@ class TaskRecord:
             "final_message": self.final_message,
             "rework_count": self.rework_count,
             "auto_resume_count": self.auto_resume_count,
-            "ai_review": self.ai_review,
+            "ai_review": copy.deepcopy(self.ai_review),
             "rounds": copy.deepcopy(self.rounds),
             "live_activity": copy.deepcopy(self.live_activity),
             "usage": copy.deepcopy(self.usage),
@@ -256,6 +320,7 @@ class TaskEngine:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         approval_ttl_sec: int = 300,
         cli_approval_ttl_sec: int = 86400,
+        delivery_clock: Callable[[], float] = time.time,
     ) -> None:
         self.mode = mode
         self.state_file = state_file
@@ -268,78 +333,95 @@ class TaskEngine:
         self._watch_notices: dict[str, tuple[tuple[TaskStatus, float | None, str | None], str]] = {}
         self._pruned_dependency_statuses: dict[str, TaskStatus] = {}
         self._cli_process_started: dict[str, tuple[str, float]] = {}
+        self._outbox: dict[str, OutboxEntry] = {}
+        self._binding_tickets: dict[str, BindingTicket] = {}
+        self._delivery_clock = delivery_clock
+        self._committed_state: bytes | None = None
+        self._state_uncertain = False
+        self._writes_closed = False
+        self._staged_events: list[tuple[str, TaskEvent]] = []
         self._load_state()
 
     def _load_state(self) -> None:
-        if not self.state_file or not self.state_file.exists():
+        if not self.state_file:
             return
         try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
-            self._pruned_dependency_statuses = {
-                task_id: TaskStatus(status)
-                for task_id, status in raw.get("pruned_dependency_statuses", {}).items()
-            }
-            for item in raw.get("tasks", []):
-                approval_raw = item.get("approval")
-                approval = ApprovalRequest(**approval_raw) if approval_raw else None
-                steers = [SteeringMessage(**s) for s in item.get("steering_messages", [])]
-                events = [TaskEvent(**e) for e in item.get("events", [])]
-                rounds = item.get("rounds")
-                active_cli_round = item.get("active_cli_round")
-                live_activity = item.get("live_activity")
-                status = TaskStatus(item["status"])
-                rec = TaskRecord(
-                    task_id=item["task_id"],
-                    label=item["label"],
-                    mode=item["mode"],
-                    status=status,
-                    created_at=item["created_at"],
-                    updated_at=item["updated_at"],
-                    duration_sec=item["duration_sec"],
-                    max_runtime_sec=item["max_runtime_sec"],
-                    total_steps=item["total_steps"],
-                    current_step=item["current_step"],
-                    progress=item["progress"],
-                    require_approval=item["require_approval"],
-                    approval_step=item.get("approval_step", 2),
-                    fail_at_step=item.get("fail_at_step"),
-                    error=item.get("error"),
-                    approval=approval,
-                    approval_history=self._load_approval_history(item.get("approval_history")),
-                    steering_messages=steers,
-                    events=events,
-                    next_event_seq=item.get("next_event_seq", len(events) + 1),
-                    next_steer_seq=item.get("next_steer_seq", len(steers) + 1),
-                    kind=item.get("kind", "mock"),
-                    cli_spec=item.get("cli_spec"),
-                    depends_on=list(item.get("depends_on", [])),
-                    worktree_path=item.get("worktree_path"),
-                    worktree_branch=item.get("worktree_branch"),
-                    pending_cleanup=item.get("pending_cleanup"),
-                    base_branch=item.get("base_branch"),
-                    base_commit=item.get("base_commit"),
-                    thread_id=item.get("thread_id"),
-                    pid=item.get("pid"),
-                    final_message=item.get("final_message"),
-                    ai_review=item.get("ai_review"),
-                    rework_count=item.get("rework_count", 0),
-                    auto_resume_count=item.get("auto_resume_count", 0),
-                    rounds=rounds if isinstance(rounds, list) else [],
-                    active_cli_round=active_cli_round if isinstance(active_cli_round, dict) else None,
-                    live_activity=live_activity if isinstance(live_activity, dict) else {},
-                    usage=item.get("usage") or _task_usage(),
-                )
-                for existing_round in rec.rounds:
-                    if isinstance(existing_round, dict):
-                        existing_round.setdefault("usage", _task_usage())
-                        existing_round.setdefault("duration_sec", self._round_duration(existing_round))
-                if approval_raw and "review_bypassed" not in approval_raw:
-                    self._restore_legacy_review_gates(rec)
-                self._tasks[rec.task_id] = rec
-        except Exception:
-            # Corrupt state file should not crash startup; start fresh.
-            self._tasks = {}
-            self._pruned_dependency_statuses = {}
+            committed = self.state_file.read_bytes()
+        except FileNotFoundError:
+            return
+        self._restore_state(committed)
+        self._committed_state = committed
+
+    def _restore_state(self, committed: bytes | None) -> None:
+        raw = json.loads(committed) if committed is not None else {}
+        self._tasks = {}
+        self._outbox = {key: OutboxEntry(**item) for key, item in raw.get("outbox", {}).items()}
+        self._binding_tickets = {
+            key: BindingTicket(**item) for key, item in raw.get("binding_tickets", {}).items()
+        }
+        self._pruned_dependency_statuses = {
+            task_id: TaskStatus(status)
+            for task_id, status in raw.get("pruned_dependency_statuses", {}).items()
+        }
+        for item in raw.get("tasks", []):
+            approval_raw = item.get("approval")
+            approval = ApprovalRequest(**approval_raw) if approval_raw else None
+            steers = [SteeringMessage(**s) for s in item.get("steering_messages", [])]
+            events = [TaskEvent(**e) for e in item.get("events", [])]
+            rounds = item.get("rounds")
+            active_cli_round = item.get("active_cli_round")
+            live_activity = item.get("live_activity")
+            status = TaskStatus(item["status"])
+            rec = TaskRecord(
+                task_id=item["task_id"],
+                label=item["label"],
+                mode=item["mode"],
+                status=status,
+                created_at=item["created_at"],
+                updated_at=item["updated_at"],
+                duration_sec=item["duration_sec"],
+                max_runtime_sec=item["max_runtime_sec"],
+                total_steps=item["total_steps"],
+                current_step=item["current_step"],
+                progress=item["progress"],
+                require_approval=item["require_approval"],
+                approval_step=item.get("approval_step", 2),
+                fail_at_step=item.get("fail_at_step"),
+                error=item.get("error"),
+                approval=approval,
+                approval_history=self._load_approval_history(item.get("approval_history")),
+                steering_messages=steers,
+                events=events,
+                next_event_seq=item.get("next_event_seq", len(events) + 1),
+                next_steer_seq=item.get("next_steer_seq", len(steers) + 1),
+                kind=item.get("kind", "mock"),
+                cli_spec=item.get("cli_spec"),
+                depends_on=list(item.get("depends_on", [])),
+                worktree_path=item.get("worktree_path"),
+                worktree_branch=item.get("worktree_branch"),
+                pending_cleanup=item.get("pending_cleanup"),
+                base_branch=item.get("base_branch"),
+                base_commit=item.get("base_commit"),
+                thread_id=item.get("thread_id"),
+                pid=item.get("pid"),
+                final_message=item.get("final_message"),
+                ai_review=item.get("ai_review"),
+                rework_count=item.get("rework_count", 0),
+                auto_resume_count=item.get("auto_resume_count", 0),
+                rounds=rounds if isinstance(rounds, list) else [],
+                active_cli_round=active_cli_round if isinstance(active_cli_round, dict) else None,
+                live_activity=live_activity if isinstance(live_activity, dict) else {},
+                usage=item.get("usage") or _task_usage(),
+                origin_conversation_id=item.get("origin_conversation_id"),
+                origin_host_scope=item.get("origin_host_scope"),
+            )
+            for existing_round in rec.rounds:
+                if isinstance(existing_round, dict):
+                    existing_round.setdefault("usage", _task_usage())
+                    existing_round.setdefault("duration_sec", self._round_duration(existing_round))
+            if approval_raw and "review_bypassed" not in approval_raw:
+                self._restore_legacy_review_gates(rec)
+            self._tasks[rec.task_id] = rec
 
     @staticmethod
     def _load_approval_history(raw: Any) -> list[dict[str, Any]]:
@@ -414,29 +496,94 @@ class TaskEngine:
             approval.review_gate_blocks = blocks
             approval.can_continue_review = bool(approval.review_bypassed and blocks and approval.snapshot)
 
-    def _save_state(self) -> None:
-        # All writers hold _lock, including updates without an emitted event.
-        self._cond.notify_all()
-        if not self.state_file:
-            return
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "mode": self.mode,
-            "saved_at": time.time(),
-            "tasks": [],
-            "pruned_dependency_statuses": {
-                task_id: status.value for task_id, status in self._pruned_dependency_statuses.items()
-            },
-        }
-        for rec in self._tasks.values():
-            d = asdict(rec)
-            d["status"] = rec.status.value
-            payload["tasks"].append(d)
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.state_file)
+    def close_writes(self) -> None:
+        """Fence callbacks and requests that outlive daemon shutdown."""
+        with self._lock:
+            self._writes_closed = True
 
-    def _emit(self, rec: TaskRecord, event_type: str, message: str, data: dict[str, Any] | None = None) -> None:
+    def _require_writable_state(self) -> None:
+        if self._writes_closed:
+            raise StateCommitError("The daemon has stopped writing task state")
+        if self._state_uncertain:
+            raise StateCommitError("Task state durability is uncertain. Restart the daemon before writing or claiming notices.")
+
+    def _require_delivery_state(self) -> None:
+        if self.state_file is None:
+            raise OSError("Conversation delivery requires a persistent task engine")
+        self._require_writable_state()
+
+    def _write_snapshot(self, snapshot: bytes) -> None:
+        path = self.state_file
+        assert path is not None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temp:
+                temp_path = Path(temp.name)
+                temp.write(snapshot)
+                temp.flush()
+                os.fsync(temp.fileno())
+            try:
+                os.replace(temp_path, path)
+                os.fsync(directory)
+            except OSError:
+                # A replacement or directory sync can report failure after making the
+                # new file visible. Only publish it after checking and syncing it again.
+                self._state_uncertain = True
+                try:
+                    try:
+                        visible = path.read_bytes()
+                    except FileNotFoundError:
+                        visible = None
+                    if visible == snapshot:
+                        os.fsync(directory)
+                        self._state_uncertain = False
+                        return
+                    if visible == self._committed_state:
+                        self._state_uncertain = False
+                except OSError:
+                    pass
+                raise
+        finally:
+            with suppress(OSError):
+                os.close(directory)
+            if temp_path is not None:
+                with suppress(OSError):
+                    temp_path.unlink()
+
+    def _save_state(self) -> None:
+        # All writers hold _lock. Publish events only after the whole snapshot commits.
+        if self.state_file:
+            try:
+                self._require_writable_state()
+                snapshot = json.dumps({
+                    "mode": self.mode,
+                    "saved_at": time.time(),
+                    "tasks": [asdict(rec) for rec in self._tasks.values()],
+                    "pruned_dependency_statuses": self._pruned_dependency_statuses,
+                    "outbox": {key: asdict(entry) for key, entry in self._outbox.items()},
+                    "binding_tickets": {key: asdict(ticket) for key, ticket in self._binding_tickets.items()},
+                }, indent=2, ensure_ascii=False).encode("utf-8")
+                self._write_snapshot(snapshot)
+            except Exception as exc:
+                self._restore_state(self._committed_state)
+                self._staged_events.clear()
+                if isinstance(exc, StateCommitError):
+                    raise
+                raise StateCommitError("Task state could not be committed") from exc
+            self._committed_state = snapshot
+        self._cond.notify_all()
+        events, self._staged_events = self._staged_events, []
+        if self.on_event:
+            for task_id, event in events:
+                with suppress(Exception):
+                    self.on_event(task_id, asdict(event))
+
+    def _emit(
+        self, rec: TaskRecord, event_type: str, message: str, data: dict[str, Any] | None = None, *,
+        notice: bool = False,
+    ) -> None:
         now = time.time()
         ev = TaskEvent(
             seq=rec.next_event_seq,
@@ -450,12 +597,57 @@ class TaskEngine:
         rec.events.append(ev)
         if rec.active_cli_round is not None and (stage := _CLI_STAGE_COMPLETION_EVENTS.get(event_type)):
             rec.active_cli_round.setdefault("stage_finished_at", {})[stage] = now
-        self._cond.notify_all()
-        if self.on_event:
-            try:
-                self.on_event(rec.task_id, asdict(ev))
-            except Exception:
-                pass
+        if notice and rec.origin_host_scope and rec.origin_conversation_id:
+            event_id = f"v1:{rec.task_id}:{ev.seq}"
+            approval = rec.approval
+            self._outbox[event_id] = OutboxEntry(
+                event_id=event_id, task_id=rec.task_id, task_event_seq=ev.seq, event_kind=event_type,
+                origin_host_scope=rec.origin_host_scope, origin_conversation_id=rec.origin_conversation_id,
+                created_at=now, payload={
+                    "version": 1, "status": rec.status.value, "round": rec.rework_count + 1,
+                    "approval_id": ev.data.get("approval_id") or (approval.approval_id if approval else None),
+                    "checkpoint_round": ev.data.get("target_round") or (approval.checkpoint_round if approval else None),
+                    "merged": event_type in {"approval_granted", "ai_auto_approved"}
+                    and bool(approval and approval.merge_info and approval.merge_info.get("merge_commit")),
+                },
+            )
+        self._staged_events.append((rec.task_id, ev))
+
+    def issue_binding_ticket(
+        self, host_scope: str, conversation_id: str, tool_name: str, arguments: dict[str, Any],
+    ) -> str:
+        with self._lock:
+            self._require_delivery_state()
+            if tool_name != "start_cli_task":
+                raise ValueError("Binding tickets are only issued for start_cli_task")
+            digest = _binding_digest(arguments)
+            now = self._delivery_clock()
+            self._binding_tickets = {
+                key: ticket for key, ticket in self._binding_tickets.items() if ticket.expires_at > now
+            }
+            nonce = secrets.token_urlsafe(32)
+            self._binding_tickets[hashlib.sha256(nonce.encode()).hexdigest()] = BindingTicket(
+                host_scope, conversation_id, tool_name, digest, now + BINDING_TTL_SEC,
+            )
+            self._save_state()
+            return nonce
+
+    def start_bound_cli_task(
+        self, nonce: str, host_scope: str, conversation_id: str, arguments: dict[str, Any],
+        resolve: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool]:
+        """Validate and consume a ticket under the same lock as the task creation."""
+        with self._lock:
+            self._require_delivery_state()
+            ticket = self._binding_tickets.get(hashlib.sha256(nonce.encode()).hexdigest())
+            if ticket is None or ticket.expires_at <= self._delivery_clock():
+                raise ValueError("Invalid or expired origin binding ticket")
+            if (ticket.origin_host_scope != host_scope or ticket.origin_conversation_id != conversation_id
+                    or ticket.tool_name != "start_cli_task" or ticket.arguments_digest != _binding_digest(arguments)):
+                raise ValueError("Origin binding ticket does not match this conversation or task request")
+            if ticket.task_id:
+                return self._tasks[ticket.task_id].to_dict(), False
+            return self.start_cli_task(**resolve(arguments), _binding=ticket), True
 
     def start_task(
         self,
@@ -510,6 +702,7 @@ class TaskEngine:
         allowed_paths: list[str] | None = None,
         forbidden_paths: list[str] | None = None,
         verify_commands: list[Any] | None = None,
+        *, _binding: BindingTicket | None = None,
     ) -> dict[str, Any]:
         """Queue a real local CLI execution task managed by TaskEngine."""
         with self._lock:
@@ -554,6 +747,8 @@ class TaskEngine:
                 kind="cli_exec",
                 cli_spec=cli_spec,
                 depends_on=deps,
+                origin_conversation_id=_binding.origin_conversation_id if _binding else None,
+                origin_host_scope=_binding.origin_host_scope if _binding else None,
             )
             self._emit(
                 rec,
@@ -562,6 +757,8 @@ class TaskEngine:
                 {"agent": agent, "sandbox": sandbox, "role": role, "depends_on": deps},
             )
             self._tasks[task_id] = rec
+            if _binding is not None:
+                _binding.task_id = task_id
             self._save_state()
             return rec.to_dict()
 
@@ -684,6 +881,7 @@ class TaskEngine:
     def list_ready_cli_tasks(self) -> list[dict[str, Any]]:
         """Return queued cli_exec tasks whose depends_on are all COMPLETED."""
         with self._lock:
+            self._require_writable_state()
             ready: list[dict[str, Any]] = []
             for rec in self._tasks.values():
                 if rec.kind != "cli_exec" or rec.status != TaskStatus.QUEUED:
@@ -715,6 +913,7 @@ class TaskEngine:
         or overwrite the queued state, PID, events or result of a resumed round.
         """
         with self._lock:
+            self._require_writable_state()
             rec = self._tasks.get(task_id)
             if (not rec or rec.rework_count != rework_count
                     or rec.status not in {TaskStatus.QUEUED, TaskStatus.RUNNING}
@@ -917,6 +1116,7 @@ class TaskEngine:
                         "failed",
                         "Task failed after daemon restart (orphaned CLI process no longer running)",
                         {"error": rec.error, "worktree_path": rec.worktree_path},
+                        notice=True,
                     )
                     recovered.append(rec.task_id)
             if recovered:
@@ -1133,6 +1333,7 @@ class TaskEngine:
                     "waiting_for_approval",
                     f"Worktree changes ready for approval {approval_id} ({len(changed_files)} file(s))",
                     {"approval_id": approval_id, "changed_files": changed_files, "diff_stat": diff_stat},
+                    notice=True,
                 )
             if merge_error:
                 self._emit(rec, "merge_failed", merge_error, {"error": merge_error})
@@ -1168,7 +1369,7 @@ class TaskEngine:
             rec.progress = 0.0
             rec.set_status(TaskStatus.QUEUED)
             rec.max_runtime_sec = max(rec.max_runtime_sec, int(now - rec.created_at) + int((rec.cli_spec or {}).get("timeout_sec", 300)) + 60)
-            self._emit(rec, "ai_auto_rework", "AI 策略要求自动返工", {"source": source, "instruction": instruction, "rework_count": rec.rework_count})
+            self._emit(rec, "ai_auto_rework", "AI 策略要求自动返工", {"source": source, "instruction": instruction, "rework_count": rec.rework_count}, notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1207,7 +1408,7 @@ class TaskEngine:
             rec.pid = None
             if final_message is not None:
                 rec.final_message = final_message
-            self._emit(rec, "ai_auto_approved", "AI 策略自动批准并合入", {"source": source, **(merge_info or {})})
+            self._emit(rec, "ai_auto_approved", "AI 策略自动批准并合入", {"source": source, **(merge_info or {})}, notice=True)
             self._emit(rec, "completed", "CLI 任务自动合入后完成")
             self._save_state()
             return True, rec.to_dict()
@@ -1244,7 +1445,7 @@ class TaskEngine:
             rec.set_status(TaskStatus.COMPLETED)
             rec.current_step = rec.total_steps
             rec.progress = 1.0
-            self._emit(rec, "completed", f"CLI task {task_id} completed")
+            self._emit(rec, "completed", f"CLI task {task_id} completed", notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1322,7 +1523,7 @@ class TaskEngine:
                 "source": source, "instruction": instruction, "rework_count": rec.rework_count,
                 "steer_note": steer_note, **({"request_id": request_id} if request_id is not None else {}),
                 "previous_approval_id": previous_approval.approval_id if previous_approval else None,
-            })
+            }, notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1357,7 +1558,7 @@ class TaskEngine:
                 "source": source, "approval_id": rec.approval.approval_id,
                 "steer_note": steer_note, **({"request_id": request_id} if request_id is not None else {}),
                 "previous_approval_id": previous_approval_id,
-            })
+            }, notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1386,6 +1587,122 @@ class TaskEngine:
             if claim is None or claim[0] != transition:
                 claim = self._watch_notices[task_id] = (transition, client_id)
             return {**state, "notify": claim[1] == client_id}
+
+    def claim_outbox(
+        self, host_scope: str, conversation_id: str | None, channel: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            self._require_delivery_state()
+            if channel not in {"hook", "sidecar"} or (channel == "hook" and not conversation_id):
+                raise ValueError("Outbox claim requires a delivery channel and a conversation for Hook claims")
+            now = self._delivery_clock()
+            changed = False
+            for entry in sorted(self._outbox.values(), key=lambda item: item.created_at):
+                if (entry.origin_host_scope != host_scope or entry.state == "acked"
+                        or (conversation_id is not None and entry.origin_conversation_id != conversation_id)
+                        or (entry.state == "claimed" and entry.lease_expires_at > now)
+                        or (entry.receipt is None and entry.next_attempt_at.get(channel, 0) > now)):
+                    continue
+                entry.state = "claimed"
+                entry.claim_channel = channel
+                entry.claim_token = secrets.token_urlsafe(32)
+                entry.lease_expires_at = now + OUTBOX_LEASE_SEC
+                changed = True
+                if entry.receipt is not None:
+                    self._ack_entry(entry, now)
+                    continue
+                entry.attempt_id = f"att_{secrets.token_urlsafe(18)}"
+                entry.issued_attempt_ids.append(entry.attempt_id)
+                entry.attempt_count += 1
+                self._save_state()
+                return {key: value for key, value in asdict(entry).items() if key != "issued_attempt_ids"}
+            if changed:
+                self._save_state()
+            return None
+
+    def _outbox_entry(self, host_scope: str, conversation_id: str, event_id: str) -> OutboxEntry:
+        entry = self._outbox.get(event_id)
+        if entry is None or (entry.origin_host_scope, entry.origin_conversation_id) != (host_scope, conversation_id):
+            raise KeyError("Outbox event not found for this conversation")
+        return entry
+
+    @staticmethod
+    def _require_outbox_lease(entry: OutboxEntry, channel: str, claim_token: str, now: float) -> None:
+        if (entry.claim_channel != channel or entry.claim_token is None or not claim_token.isascii()
+                or not secrets.compare_digest(entry.claim_token, claim_token)):
+            raise DeliveryConflict("Outbox lease token is stale or invalid")
+        if entry.state == "claimed" and entry.lease_expires_at <= now:
+            raise DeliveryConflict("Outbox lease has expired")
+
+    @staticmethod
+    def _ack_entry(entry: OutboxEntry, now: float) -> None:
+        assert entry.receipt is not None
+        entry.state = "acked"
+        entry.acked_at = now
+        entry.ack_channel = entry.claim_channel
+        entry.ack_evidence = entry.receipt["attempt_id"]
+
+    def ack_outbox(
+        self, host_scope: str, conversation_id: str, event_id: str, channel: str, claim_token: str,
+    ) -> None:
+        with self._lock:
+            self._require_delivery_state()
+            entry = self._outbox_entry(host_scope, conversation_id, event_id)
+            now = self._delivery_clock()
+            self._require_outbox_lease(entry, channel, claim_token, now)
+            if entry.state == "acked":
+                return
+            if entry.receipt is None:
+                raise DeliveryConflict("Outbox acknowledgment requires a verified receipt")
+            self._ack_entry(entry, now)
+            self._save_state()
+
+    def nack_outbox(
+        self, host_scope: str, conversation_id: str, event_id: str, channel: str, claim_token: str,
+        error: str,
+    ) -> float:
+        with self._lock:
+            self._require_delivery_state()
+            entry = self._outbox_entry(host_scope, conversation_id, event_id)
+            now = self._delivery_clock()
+            self._require_outbox_lease(entry, channel, claim_token, now)
+            if entry.state != "claimed":
+                raise DeliveryConflict("Outbox event is already acknowledged")
+            next_attempt_at = now + min(60, 2 ** min(entry.attempt_count, 6))
+            entry.next_attempt_at[channel] = next_attempt_at
+            entry.last_error = error
+            entry.state = "pending"
+            entry.claim_channel = entry.claim_token = entry.attempt_id = None
+            entry.lease_expires_at = None
+            self._save_state()
+            return next_attempt_at
+
+    def accept_cli_task_notice(
+        self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str,
+    ) -> dict[str, Any]:
+        """Record a verified receipt and its single continuation intent."""
+        with self._lock:
+            self._require_delivery_state()
+            entry = self._outbox_entry(host_scope, conversation_id, event_id)
+            if attempt_id not in entry.issued_attempt_ids:
+                raise DeliveryConflict("Unknown attempt for this Outbox event")
+            now = self._delivery_clock()
+            ack_current = entry.state == "claimed" and entry.attempt_id == attempt_id and entry.lease_expires_at > now
+            new_receipt = entry.receipt is None
+            if new_receipt:
+                entry.receipt = {
+                    "origin_host_scope": host_scope, "origin_conversation_id": conversation_id,
+                    "event_id": event_id, "attempt_id": attempt_id, "received_at": now,
+                    "intent": {
+                        "intent_id": event_id, "state": "pending", "task_id": entry.task_id,
+                        "event_kind": entry.event_kind, "payload": copy.deepcopy(entry.payload),
+                    },
+                }
+            if ack_current:
+                self._ack_entry(entry, now)
+            if new_receipt or ack_current:
+                self._save_state()
+            return copy.deepcopy(entry.receipt)
 
     def get_task(self, task_id: str, after_seq: int = 0) -> dict[str, Any] | None:
         """Strictly read-only query."""
@@ -1453,11 +1770,16 @@ class TaskEngine:
     def prune_terminal_tasks(self) -> list[dict[str, Any]]:
         """Remove finished tasks, returning their snapshots for resource cleanup."""
         with self._lock:
+            now = self._delivery_clock()
+            self._binding_tickets = {
+                key: ticket for key, ticket in self._binding_tickets.items() if ticket.expires_at > now
+            }
+            retained = {ticket.task_id for ticket in self._binding_tickets.values() if ticket.task_id}
+            retained.update(entry.task_id for entry in self._outbox.values() if entry.state != "acked")
             pruned = [rec.to_dict() for rec in self._tasks.values()
-                      if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup]
+                      if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup and rec.task_id not in retained]
             for task in pruned:
                 del self._tasks[task["task_id"]]
-                self._watch_notices.pop(task["task_id"], None)
                 self._pruned_dependency_statuses[task["task_id"]] = TaskStatus(task["status"])
             # Keep only outcomes still needed by remaining tasks, without retaining
             # the pruned records or changing active tasks' dependency histories.
@@ -1467,6 +1789,8 @@ class TaskEngine:
                 if task_id in referenced
             }
             self._save_state()
+            for task in pruned:
+                self._watch_notices.pop(task["task_id"], None)
             return pruned
 
     def cancel_task(self, task_id: str, reason: str = "explicit_cancel") -> tuple[bool, dict[str, Any] | str]:
@@ -1479,7 +1803,7 @@ class TaskEngine:
             if rec.status == TaskStatus.RUNNING or rec.active_cli_round is not None:
                 self._finish_cli_round(rec, "cancelled")
             rec.set_status(TaskStatus.CANCELLED)
-            self._emit(rec, "cancelled", f"Task cancelled ({reason})", {"reason": reason})
+            self._emit(rec, "cancelled", f"Task cancelled ({reason})", {"reason": reason}, notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1536,7 +1860,7 @@ class TaskEngine:
     def _fail_task(self, rec: TaskRecord, error: str) -> tuple[bool, dict[str, Any] | str]:
         rec.set_status(TaskStatus.FAILED)
         rec.error = error
-        self._emit(rec, "failed", f"Task failed: {error}", {"error": error})
+        self._emit(rec, "failed", f"Task failed: {error}", {"error": error}, notice=True)
         self._save_state()
         return True, rec.to_dict()
 
@@ -1574,6 +1898,7 @@ class TaskEngine:
         require_trusted: bool = False,
         allow_untrusted_cli: bool = False,
     ) -> tuple[bool, TaskRecord | str]:
+        self._require_writable_state()
         rec = self._tasks.get(task_id)
         if not rec:
             return False, f"Task not found: {task_id}"
@@ -1592,7 +1917,7 @@ class TaskEngine:
             self._record_approval_resolution(rec, now)
             rec.set_status(TaskStatus.FAILED)
             rec.error = "approval_expired"
-            self._emit(rec, "approval_expired", f"Approval {eff_aid} expired")
+            self._emit(rec, "approval_expired", f"Approval {eff_aid} expired", notice=True)
             self._save_state()
             return False, f"Approval {eff_aid} expired"
         if rec.status != TaskStatus.WAITING_FOR_APPROVAL:
@@ -1646,7 +1971,7 @@ class TaskEngine:
                 "approval_id": approval_id, "source": source, "trusted": trusted,
                 "snapshot": list(snapshot), "gates": approval.review_gate_blocks,
                 "missing_gates": approval.missing_gates,
-            })
+            }, notice=True)
             self._save_state()
             return True, rec.to_dict()
 
@@ -1683,6 +2008,7 @@ class TaskEngine:
                 "approval_granted",
                 f"Approval {approval_id} granted by {source}; worktree merged",
                 {"approval_id": approval_id, "source": source, "trusted": trusted, **(merge_info or {})},
+                notice=True,
             )
             self._emit(res, "completed", f"CLI task {task_id} completed after merge")
             self._save_state()
@@ -1736,6 +2062,7 @@ class TaskEngine:
                 "rework_requested",
                 f"Rework #{res.rework_count} requested by {source}",
                 {"approval_id": resolved_aid, "source": source, "instruction": note, "rework_count": res.rework_count},
+                notice=True,
             )
             self._save_state()
             return True, res.to_dict()
@@ -1793,6 +2120,7 @@ class TaskEngine:
                     "approval_rejected",
                     f"Approval {approval_id} rejected by {source}; task stopped",
                     {"approval_id": approval_id, "source": source, "trusted": trusted},
+                    notice=True,
                 )
             self._save_state()
             return True, rec.to_dict()
@@ -1831,7 +2159,7 @@ class TaskEngine:
                 self._record_approval_resolution(rec, now)
                 rec.set_status(TaskStatus.FAILED)
                 rec.error = "approval_expired"
-                self._emit(rec, "approval_expired", f"Approval {rec.approval.approval_id} expired")
+                self._emit(rec, "approval_expired", f"Approval {rec.approval.approval_id} expired", notice=True)
                 return True
             return False
 
@@ -1840,7 +2168,7 @@ class TaskEngine:
             self._finish_cli_round(rec, "failed", finished_at=now)
             rec.set_status(TaskStatus.FAILED)
             rec.error = f"max_runtime_exceeded ({rec.max_runtime_sec}s)"
-            self._emit(rec, "failed", rec.error)
+            self._emit(rec, "failed", rec.error, notice=True)
             return True
 
         # CLI tasks are driven externally by CliTaskDispatcher, not simulated step timers.
@@ -1851,12 +2179,12 @@ class TaskEngine:
                     if dep_status is None:
                         rec.set_status(TaskStatus.FAILED)
                         rec.error = f"dependency_missing:{dep_id}"
-                        self._emit(rec, "failed", f"Missing dependency: {dep_id}")
+                        self._emit(rec, "failed", f"Missing dependency: {dep_id}", notice=True)
                         return True
                     if dep_status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
                         rec.set_status(TaskStatus.FAILED)
                         rec.error = f"dependency_{dep_status.value}:{dep_id}"
-                        self._emit(rec, "failed", f"Dependency {dep_id} ended with {dep_status.value}")
+                        self._emit(rec, "failed", f"Dependency {dep_id} ended with {dep_status.value}", notice=True)
                         return True
             return False
 

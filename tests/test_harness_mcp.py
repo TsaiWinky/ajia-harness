@@ -110,9 +110,8 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
     assert timeout["type"] == ["number", "null"]
     assert (timeout["minimum"], timeout["maximum"]) == (1, 300)
     assert "default" not in timeout
-    assert "watch_ui" in wait_tool["description"]
-    assert "open_harness_ui(task_id=..., watch=true)" in wait_tool["description"]
     assert "after_seq=last_event_seq" in wait_tool["description"]
+    assert "read-only wait" in wait_tool["inputSchema"]["properties"]["watch_id"]["description"]
     for description in (wait_tool["description"], timeout["description"]):
         assert "25 seconds" in description
         assert "150 seconds" in description

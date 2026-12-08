@@ -877,27 +877,20 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             async def ui(name, **kwargs):
                 return await self.call(ctx, types.CallToolRequestParams(name=name, arguments={"task_id": tid, **kwargs}))
 
-            async def timed_wait(expected_timeout, *, status="queued", offer_watch=False, **options):
+            async def timed_wait(expected_timeout, *, status="queued", **options):
                 response = await call(**options)
                 assert not response.is_error
                 body = json.loads(response.content[0].text)
                 assert body["timed_out"] is True
                 assert body["task"]["status"] == status
                 assert wait_for_task.call_args.kwargs["timeout_sec"] == expected_timeout
-                if offer_watch:
-                    assert body["watch_ui"] == {
-                        "tool": "open_harness_ui",
-                        "arguments": {"task_id": options.get("task_id", tid), "watch": True},
-                    }
-                    assert body["task"]["next_action"] == "open_harness_ui"
-                else:
-                    assert "watch_ui" not in body
-                    assert body["task"]["next_action"] == "wait_cli_task"
+                assert "watch_ui" not in body and "background_wait" not in body
+                assert body["task"]["next_action"] == "wait_cli_task"
                 return body["task"]
 
-            initial = await timed_wait(initial_timeout, offer_watch=True)
+            initial = await timed_wait(initial_timeout)
             reversed_targets = list(reversed(props["statuses"]["default"]))
-            await timed_wait(initial_timeout, offer_watch=True, timeout_sec=None, statuses=reversed_targets)
+            await timed_wait(initial_timeout, timeout_sec=None, statuses=reversed_targets)
             cursor = initial["last_event_seq"]
             assert cursor > 0
             await timed_wait(150, after_seq=cursor)
@@ -908,7 +901,7 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
 
             other_tid = engine.start_cli_task("finish", ".")["task_id"]
             assert engine.mark_cli_running(other_tid)[0]
-            await timed_wait(7.5, task_id=other_tid, status="running", offer_watch=True, timeout_sec=7.5)
+            await timed_wait(7.5, task_id=other_tid, status="running", timeout_sec=7.5)
             assert engine.complete_cli_task(other_tid, final_message="Done.")[0]
             completed = await call(task_id=other_tid)
             assert not completed.is_error
@@ -927,49 +920,18 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             opened = await ui("open_harness_ui", watch=True)
             assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
             assert opened.structured_content["load_brief"] is True
-            receipt = opened.structured_content["watch_id"]
+            assert "watch_id" not in opened.structured_content
             assert "notify_after_merge" not in opened.structured_content
 
-            async def poll(receipt, client):
-                return (await ui("app_watch_task", watch_id=receipt, client_id=client)).structured_content
-
-            assert (await poll(receipt, "pane-A"))["accepted"]
-            assert not (await poll(receipt, "pane-B"))["accepted"]
-            await ui("app_watch_task", watch_id=receipt, client_id="pane-B", release=True)
-            assert json.loads((await call(watch_id=receipt)).content[0].text)["background_wait"]
-            # An ACK reply lost after the coordinator has left is safe to replay.
-            assert (await poll(receipt, "pane-A"))["accepted"]
-            assert not (await poll(receipt, "pane-B"))["accepted"]
-            second = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
-            assert (await poll(second, "pane-B"))["accepted"]
-            assert json.loads((await call(watch_id=second, statuses=reversed_targets)).content[0].text)["background_wait"]
-            custom = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
-            assert (await poll(custom, "pane-C"))["accepted"]
-            matched = json.loads((await call(watch_id=custom, statuses=["queued"])).content[0].text)
+            legacy_poll = await ui("app_watch_task", watch_id="legacy", client_id="pane-A")
+            assert legacy_poll.structured_content["accepted"] is False
+            await timed_wait(150, watch_id="legacy")
+            matched = json.loads((await call(watch_id="legacy", statuses=["queued"])).content[0].text)
             assert matched["task"]["status"] == "queued" and not matched["timed_out"]
-            assert not (await poll(custom, "pane-C"))["accepted"]
-            filtered = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
-            assert (await poll(filtered, "pane-C"))["accepted"]
-            timed = json.loads((await call(watch_id=filtered, statuses=["completed"], timeout_sec=1)).content[0].text)
-            assert timed["timed_out"] and timed["task"]["status"] == "queued"
-            unclaimed = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
-            already_ready = (await ui("open_harness_ui", watch=True)).structured_content["watch_id"]
-            assert (await poll(already_ready, "pane-D"))["accepted"]
             engine.set_cli_waiting_approval(tid, "edit", ["file"], "stat", DIFF)
-            # Both tickets were handed off, but only the winning pane may send.
-            assert (await poll(second, "pane-B"))["notify"]
-            assert not (await poll(receipt, "pane-A"))["notify"]
-            assert (await poll(second, "pane-B"))["notify"]
-            assert (await poll(already_ready, "pane-D"))["pending_confirmation"]
-            ready = json.loads((await call(watch_id=already_ready)).content[0].text)
+            ready = json.loads((await call(watch_id="legacy")).content[0].text)
             assert ready["task"]["status"] == "waiting_for_approval" and not ready["timed_out"]
-            assert not (await poll(already_ready, "pane-D"))["accepted"]
-            await ui("app_watch_task", watch_id=second, client_id="pane-B", release=True)
-            assert not (await poll(second, "pane-B"))["accepted"]
-            fallback = await call(watch_id=unclaimed, timeout_sec=1)
-            assert json.loads(fallback.content[0].text)["task"]["status"] == "waiting_for_approval"
-            assert not (await ui("app_watch_task", watch_id=unclaimed)).structured_content["accepted"]
-            assert "watch_id" not in (await ui("open_harness_ui", watch=True)).structured_content
+            assert "background_wait" not in ready
             worker_calls.clear()
             calls.clear()
             task = engine.get_task(tid)

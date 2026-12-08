@@ -22,7 +22,7 @@ from .review_policy import (
     load_review_policy, load_trusted_prechecks, parse_reviewer_verdict, protected_execution_paths, resolve_verify_commands,
     review_gate_scope, run_host_verifications, run_incremental_prechecks, terminate_process_group,
 )
-from .task_engine import TaskEngine, TaskStatus
+from .task_engine import StateCommitError, TaskEngine, TaskStatus
 from .worktree_manager import WorktreeManager
 
 _LOG = logging.getLogger(__name__)
@@ -98,7 +98,7 @@ class CliTaskDispatcher:
         self._cancel_events: dict[str, threading.Event] = {}
         self._execution_counts: dict[str, int] = {}
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, wait: bool = False) -> None:
         with self._lifecycle_lock:
             self._stopping.set()
             with self._lock:
@@ -106,7 +106,8 @@ class CliTaskDispatcher:
             for proc in procs:
                 self._terminate_proc(proc)
             self.hook_runner.shutdown()
-            self._executor.shutdown(wait=False)
+        # Workers take _lifecycle_lock when unwinding a cancelled execution.
+        self._executor.shutdown(wait=wait, cancel_futures=True)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[str]) -> None:
@@ -142,11 +143,16 @@ class CliTaskDispatcher:
             self._terminate_proc(proc)
         self._update_execution(task_id, "set_cli_pid", proc.pid)
 
-    def _unregister_verification(self, task_id: str, proc: subprocess.Popen) -> None:
+    def _forget_process(self, task_id: str, proc: subprocess.Popen) -> None:
         with self._lock:
             if self._procs.get(task_id) is proc:
                 self._procs.pop(task_id)
-        self._update_execution(task_id, "set_cli_pid", None)
+
+    def _unregister_verification(self, task_id: str, proc: subprocess.Popen) -> None:
+        self._forget_process(task_id, proc)
+        task = self.engine.get_task(task_id)
+        if task and task["pid"] == proc.pid:
+            self._update_execution(task_id, "set_cli_pid", None)
 
     def poll_and_dispatch(self) -> int:
         """Schedule ready queued cli_exec tasks whose dependencies are satisfied."""
@@ -346,10 +352,15 @@ class CliTaskDispatcher:
                     return False, str(merge_res)
                 merge_info = merge_res
                 pending_cleanup = self._pending_cleanup(res, repo_root)
-            ok, saved = self.engine.finalize_cli_approval(
-                task_id=task_id, approval_id=approval_id, source=source, trusted=trusted,
-                merge_info=merge_info, commit_subject=commit_subject, pending_cleanup=pending_cleanup,
-            )
+            try:
+                ok, saved = self.engine.finalize_cli_approval(
+                    task_id=task_id, approval_id=approval_id, source=source, trusted=trusted,
+                    merge_info=merge_info, commit_subject=commit_subject, pending_cleanup=pending_cleanup,
+                )
+            except StateCommitError:
+                if merge_info.get("merge_commit"):
+                    return False, f"Git 已合入 {merge_info['merge_commit']}，任务状态落盘失败。请先核对合入记录。"
+                return False, "审批结果落盘失败，请重试。"
             if ok:
                 if pending_cleanup:
                     self._try_cleanup(pending_cleanup)
@@ -519,20 +530,41 @@ class CliTaskDispatcher:
         started_at = time.monotonic()
         if self._update_execution(task_id, "record_cli_activity", role=role, process_started_at=started_at) is not True:
             return None
-        try:
-            return cli_spec.run_cli_subprocess(
-                cmd, run_cwd, timeout_sec, on_start=lambda proc: self._register_verification(task_id, proc),
-                terminate=self._terminate_proc, on_event=record_event,
-            )
-        finally:
-            finished_at = time.time()
-            duration = time.monotonic() - started_at
-            with self._lock:
-                self._procs.pop(task_id, None)
+        process = None
+        reaped = False
+
+        def register(proc: subprocess.Popen[str]) -> None:
+            nonlocal process
+            process = proc
+            self._register_verification(task_id, proc)
+
+        def persist_finish() -> None:
             self._update_execution(
-                task_id, "record_cli_activity", role=role, duration_sec=duration, process_finished_at=finished_at,
+                task_id, "record_cli_activity", role=role, duration_sec=time.monotonic() - started_at,
+                process_finished_at=time.time(),
             )
             self._update_execution(task_id, "set_cli_pid", None)
+
+        try:
+            result = cli_spec.run_cli_subprocess(
+                cmd, run_cwd, timeout_sec, on_start=register, terminate=self._terminate_proc, on_event=record_event,
+            )
+            reaped = True
+            persist_finish()
+            return result
+        except BaseException as exc:
+            if process is not None:
+                # Either callback can raise before run_cli_subprocess reaches wait().
+                self._terminate_proc(process)
+                process.wait()
+            if not reaped:
+                reaped = True
+                if isinstance(exc, Exception) and not isinstance(exc, StateCommitError):
+                    persist_finish()
+            raise
+        finally:
+            if process is not None and reaped:
+                self._forget_process(task_id, process)
 
     def _run_reviewer_and_gate(
         self, task_id: str, changes: dict[str, Any], operation: str, *, final_message: str | None = None,
@@ -757,6 +789,8 @@ class CliTaskDispatcher:
                     reviewer_started = True
                     output = self._execute_cli_subprocess(task_id, cmd, task["worktree_path"], reviewer_spec["timeout_sec"], reviewer=True)
                     verdict = parse_reviewer_verdict(output)
+        except StateCommitError:
+            raise
         except Exception as exc:
             error = error or str(exc)
         if reviewed_snapshot is None and task.get("worktree_path") and (changes["has_changes"] or error):
@@ -960,7 +994,8 @@ class CliTaskDispatcher:
                 sandbox=sandbox, model=spec.get("model"), effort=spec.get("effort"),
                 thread_id=task.get("thread_id"), rework_count=int(task.get("rework_count") or 0),
             )
-            final_message = self._execute_cli_subprocess(task_id, cmd, run_cwd, timeout_sec)
+            output = self._execute_cli_subprocess(task_id, cmd, run_cwd, timeout_sec)
+            final_message = output if isinstance(output, str) else None
             current = self.engine.get_task(task_id)
             if not current or current["status"] != TaskStatus.RUNNING.value:
                 return
@@ -971,6 +1006,9 @@ class CliTaskDispatcher:
 
             changes = WorktreeManager.inspect_changes(Path(run_cwd), base_commit=worktree["base_commit"])
             redispatch = self._run_reviewer_and_gate(task_id, changes, "", final_message=final_message)
+        except StateCommitError:
+            # Storage failure leaves the last committed round intact for recovery.
+            _LOG.exception("Could not persist CLI task %s", task_id)
         except Exception as exc:
             error = str(exc)
             with self._lifecycle_lock:
