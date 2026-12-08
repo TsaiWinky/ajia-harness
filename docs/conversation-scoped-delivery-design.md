@@ -81,7 +81,7 @@ Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`
 
 | 操作 | 凭据 | 请求与结果 |
 | --- | --- | --- |
-| `binding-ticket` | Hook | 提交 `conversation_id`、`tool_name=start_cli_task` 与原始 `arguments` 对象。返回有效期为 60 秒的 `origin_binding_ticket` 和 `origin_host_scope`。 |
+| `binding-ticket` | Hook | 提交 `conversation_id`、`tool_name=start_cli_task` 与原始 `arguments` 对象。返回有效期为 300 秒的 `origin_binding_ticket` 和 `origin_host_scope`。 |
 | `claim` | Hook 或 Sidecar | Hook 须提交 `conversation_id`，Sidecar 可省略以扫描当前宿主范围。返回一条有效期为 120 秒的事件租约，或 `event: null`。若已有可信收件，直接核销该事件并继续查找。 |
 | `ack` | Hook 或 Sidecar | 提交 `conversation_id`、`event_id`、`claim_token`。当前租约须有已落盘的可信收件。成功回执可用原确认令牌重放。 |
 | `nack` | Hook 或 Sidecar | 提交与 `ack` 相同的字段及 `error`。撤销租约并返回本通道的 `next_attempt_at`。 |
@@ -130,19 +130,24 @@ Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话
 
 ## 6. 真实宿主探针
 
-两项均须在目标 Antigravity 版本、实际插件安装形态和真实 A/B 会话中执行。记录宿主版本、命令与退出码、脱敏输入结构、目标轨迹与预期差异。双会话缺陷、探针 B 的包装参数与注入格式，以及探针 A 第一阶段的退出语义已完成真实宿主验证。
+两项均须在目标 Antigravity 版本、实际插件安装形态和真实 A/B 会话中执行。记录宿主版本、命令与退出码、脱敏输入结构、目标轨迹与预期差异。双会话缺陷、探针 B 的包装参数与注入格式，以及探针 A 第一/二阶段的退出语义与跨会话定向唤醒均已完成真实宿主验证。
 
 | 探针 | 步骤与通过条件 | 未通过时的处理 |
 | --- | --- | --- |
 | A. Sidecar 定向唤醒 | 显式启用临时探针 Sidecar。取 A 的真实 `conversationId`，让 A 空闲且关闭面板，B 保持前台。分别执行 `agentapi send-message --as-user <A> <唯一标记>` 和 `agentapi send-message <A> <另一唯一标记>`。逐次验证 A 是否新增消息、是否启动模型及收到的角色，检查 B 消息、模型调用与前台焦点有无变化，记录退出码与 A 收到的先后。覆盖重启、A 忙碌和暂不可达。至少一种模式须可稳定唤醒指定 A 且完全不扰 B。 | 无合格模式时保持 Sidecar 关闭，由 Hook 补投。灰度只使用通过验证的模式，所有模式均使用显式收讫。 |
 | B. PreToolUse 的 MCP 实参 | 临时 Hook 在真实 A 和 B 中截取 `ajia-harness` 派单的 stdin，验证顶层 `conversationId` 和 `toolCall.name`、`toolCall.args` 的实值结构，包括是否为 `call_mcp_tool`、`ServerName`、`ToolName`、`Arguments` 大小写与类型，以及直连模式的命名。脱敏记录字段名、类型及两会话是否区分，再用带 `prompt`、`repo_root` 和施工契约的样本验证浅覆盖保全原字段且绑定可透传，只为 `start_cli_task` 注入派单凭据。同一探针环境验证 Pre/PostInvocation 的关联、注入中止、收讫证据及可选展示字段。 | 未识别的形态保持无绑定并走 `wait_cli_task`，避免用猜测的形态发布 Hook。没有可靠注入回执时采用显式收讫与租约重投。 |
 
-### 探针 A 第一阶段实测记录
+### 探针 A 实测记录
 
-- `agentapi get-conversation-metadata <existing_id>` 返回 `exit 0` 和完整会话元数据。查询不存在的 ID 返回 `exit 1`，错误为 `rpc error: code = NotFound desc = not_found: trajectory not found`。
-- `agentapi send-message <nonexistent_id> <msg>` 返回 **`exit 0`**。这个结果只表示入队，目标存在与实际收件须独立验证。Sidecar **严禁凭 `exit 0` 调用 `ack`**，必须保留租约等待 A 调用 `accept_cli_task_notice` 完成可信收讫与核销。
-- 非 Sidecar 进程执行 `agentapi send-message --as-user` 返回 `exit 1`，错误为 `--as-user can only be used by a sidecar, such as a scheduled automation`。宿主将该标志限定在 Sidecar 进程中使用。
-- 第二阶段待验证。显式启用探针 Sidecar 后，在真实双会话中对比 `agentapi send-message --as-user <A>` 和 `agentapi send-message <A>`，确认哪种模式能唤醒空闲且关闭面板的 A，同时让前台 B 的消息、模型调用和焦点均无变化。
+- **第一阶段（退出语义与权限）**：
+  - `agentapi get-conversation-metadata <existing_id>` 返回 `exit 0` 和完整会话元数据。查询不存在的 ID 返回 `exit 1`，错误为 `rpc error: code = NotFound desc = not_found: trajectory not found`。
+  - `agentapi send-message <nonexistent_id> <msg>` 返回 **`exit 0`**。这个结果只表示入队，目标存在与实际收件须独立验证。Sidecar **严禁凭 `exit 0` 调用 `ack`**，必须保留租约等待 A 调用 `accept_cli_task_notice` 完成可信收讫与核销。
+  - 非 Sidecar 进程执行 `agentapi send-message --as-user` 返回 `exit 1`，错误为 `--as-user can only be used by a sidecar, such as a scheduled automation`。宿主将该标志限定在 Sidecar 进程中使用。
+- **第二阶段（真机双会话定向唤醒实测通过）**：
+  - 在 `~/.gemini/config/config.json` 显式启用 `ajia-harness/conversation-delivery` 后，真实双会话跑通完整闭环（`task_539fd99d25` 合入唤醒 + `task_0164907912` 终极双会话验收）：
+  - 会话 A 不调用 `wait_cli_task` 派单（`conversation_delivery_bound=true`）后关闭侧边栏并空闲；用户切到并停留在前台会话 B，在 B 控制塔批准合入 `task_0164907912`；
+  - Sidecar 通过 `agentapi send-message --as-user` 先后两次（`v1:task_0164907912:12` `waiting_for_approval` 与 `v1:task_0164907912:13` `approval_granted`）精准唤醒后台空闲的 A，A 均在 1 秒内通过 `accept_cli_task_notice` 完成显式收讫核销；`approval_granted` 与 `completed` 未双发；前台 B 零续推消息、零模型唤醒、零焦点干扰。
+  - 另实测发现：Antigravity 在 `PreToolUse` 签发凭据之后才会执行工具调用与人工确认，因此已将 `NOTICE_TICKET_TTL_SEC` 与 `BINDING_TTL_SEC` 放宽至 300 秒、`OUTBOX_LEASE_SEC` 放宽至 120 秒，避免交互确认期间误过期。
 
 ### 探针 B 实测记录
 
@@ -155,12 +160,12 @@ Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话
 
 ### 实施阶段与改动文件
 
-| 阶段 | 改动文件与交付条件 |
+| 阶段 | 状态与改动交付 |
 | --- | --- |
-| 0. 探针 | 探针 B 确认派单与注入协议，探针 A 第一阶段确认收件人预检及退出语义。Sidecar 灰度以探针 A 第二阶段通过真实双会话验证为条件。 |
-| 1. 原子落盘与身份绑定 | 修改 `ajia_harness/task_engine.py`、`ajia_harness/daemon.py`、`ajia_harness/server.py`，引入绑定、Outbox、认领/确认、收件去重和旧状态读取。整合 `ajia_harness/cli_orchestrator.py` 的决策与重试路径。先用临时状态文件和进程内测试验证，保持发送关闭。 |
-| 2. 面板解耦与 Hook 补投 | 修改 `mcp_app/src/views/brief.ts`、`mcp_app/src/task_watch.ts`、`mcp_app/src/main.ts`、`mcp_app/src/rpc.ts` 及对应类型，重建 `web/mcp_app.html`。新增根级 `hooks.json` 与 `scripts/` 中的 Hook 入口。更新 `rules/AGENTS.md`、`skills/ajia-harness/SKILL.md` 和工具说明，切换旧交接指引并推广只读等待。删除旧发送分支后再启用新通道。 |
-| 3. Sidecar 灰度 | 新增 `sidecars/conversation-delivery/sidecar.json`、标准库消费者 `deliver.py` 和 `tests/test_sidecar_delivery.py`。进程内测试覆盖显式收讫、失败补投、凭据轮换、租约恢复及非法输入。用户显式启用后跑完真实宿主主验收并记录投递、补投和重复操作统计。 [插件 Sidecar 配置](https://antigravity.google/docs/sidecars/#configuration) |
+| 0. 探针 | **已完成**。探针 B 确认派单与注入协议；探针 A 第一/二阶段均已在真实双会话中通过 `agentapi send-message --as-user` 定向唤醒验收。 |
+| 1. 原子落盘与身份绑定 | **已合入**。修改 `ajia_harness/task_engine.py`、`ajia_harness/daemon.py`、`ajia_harness/server.py`、`ajia_harness/cli_orchestrator.py`，引入绑定、Outbox、认领/确认、收件去重、排他状态文件锁与旧状态兼容，新增 `tests/test_outbox_delivery.py`。 |
+| 2. 面板解耦与 Hook 补投 | **已合入并通过双会话实测**。解耦 `mcp_app/src/` 面板直发与旧后台等待、启用协议 v2、退役 `watch-notice` 写入路径并重建 `web/mcp_app.html`；更新原 DOM 入口 `web/tests/goals_inline.cjs`（114 项全过）；新增根级 `hooks.json` 与 `scripts/conversation-delivery-hook.py`；同步 `rules/AGENTS.md` 与 `skills/ajia-harness/SKILL.md`；并将 `BINDING_TTL_SEC` / `NOTICE_TICKET_TTL_SEC` 调至 300 秒、`OUTBOX_LEASE_SEC` 调至 120 秒。 |
+| 3. Sidecar 灰度 | **已合入并通过真机主验收**。新增 `sidecars/conversation-delivery/sidecar.json`、标准库消费者 `deliver.py` 和 `tests/test_sidecar_delivery.py`（62 项通过）。在 `~/.gemini/config/config.json` 显式启用后，已完成“A 派单关面板 → B 批准不串 B → Sidecar 隔空唤醒 A 显式收讫”真机闭环。 [插件 Sidecar 配置](https://antigravity.google/docs/sidecars/#configuration) |
 
 兼容旧任务和旧调用时，旧快照中的缺失字段按空值读取，保留原查询结果及工具参数。旧 `watch`、`watch_id` 和界面通知提示参数可在迁移期接受，返回明确的轮询退路。若需保留静默合入选项，改由 A 在派单时设置任务级通知策略，审批所在面板无法改写。先发布面板与服务端的新版审批协议，刷新已挂载的旧侧栏与生成产物，并退役 `watch-notice` 写入路径。切换后服务端拒绝旧 MCP App 的审批和回退请求，避免旧 JavaScript 收到成功响应后直发。全页审批入口与只读查询仍可使用。 [旧版交接指引](../rules/AGENTS.md#L23) · [插件技能中的旧交接指引](../skills/ajia-harness/SKILL.md#L27) · [MCP App 构建产物路径](../mcp_app/build.mjs#L11)
 
