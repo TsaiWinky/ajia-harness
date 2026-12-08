@@ -36,28 +36,78 @@ def resolve_commit_subject(
     return validate_commit_subject(f"cli-task({task_id})") if task_id else None
 
 
-def _read_role_presets(path: Path) -> dict | None:
+def _read_cli_config(path: Path) -> dict[str, Any] | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    roles = raw.get("roles", {}) if isinstance(raw, dict) else None
-    return roles if isinstance(roles, dict) else None
+    return raw if isinstance(raw, dict) else None
+
+
+def _load_cli_config(roles_file: Path | None) -> tuple[dict, dict, Path]:
+    path = resolve_roles_file(roles_file)
+    bundled = BASE_DIR / "agents.json"
+    config = _read_cli_config(path)
+    defaults = (config if path == bundled else _read_cli_config(bundled)) or {}
+    default_roles = _object(defaults.get("roles"))
+    agents = _object(defaults.get("agents"))
+    roles = {}
+    if config is not None:
+        agent_overrides = config.get("agents")
+        if isinstance(agent_overrides, dict):
+            agents = {**agents, **agent_overrides}
+        # An agent-only override inherits role presets and the trusted review policy.
+        inherits_roles = isinstance(agent_overrides, dict) and "roles" not in config
+        presets = config.get("roles", default_roles if inherits_roles else {})
+        if isinstance(presets, dict):
+            roles = presets.copy()
+            for name in ("reviewer", "researcher"):
+                preset = roles.get(name, default_roles.get(name))
+                if isinstance(preset, dict):
+                    roles[name] = {**preset, "sandbox": "read-only", "allow_sandbox_override": False}
+        if inherits_roles and "review_policy" not in config:
+            path = bundled
+    return roles, agents, path
 
 
 def load_roles(roles_file: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Keep trusted role customizations while upgrading the two built-in read-only roles."""
-    path = resolve_roles_file(roles_file)
-    roles = _read_role_presets(path)
-    if roles is None:
-        return {}
-    bundled = BASE_DIR / "agents.json"
-    defaults = roles if path.resolve() == bundled else _read_role_presets(bundled) or {}
-    for name in ("reviewer", "researcher"):
-        preset = roles.get(name, defaults.get(name))
-        if isinstance(preset, dict):
-            roles[name] = {**preset, "sandbox": "read-only", "allow_sandbox_override": False}
+    """Load role presets including disabled roles."""
+    roles, _, _ = _load_cli_config(roles_file)
     return roles
+
+
+def _is_disabled(config: dict) -> bool:
+    return config.get("enabled") is False or config.get("disabled") is True
+
+
+def _disabled_agents(agents: dict) -> set[str]:
+    return {name for name, config in agents.items() if _is_disabled(_object(config))} | {
+        name.strip() for name in os.environ.get("AJIA_HARNESS_DISABLED_AGENTS", "").split(",") if name.strip()
+    }
+
+
+def _preset_agent(preset: dict) -> str:
+    return str(preset.get("agent") or "codex")
+
+
+def available_cli_roles(roles: dict, disabled_agents: set[str]) -> dict:
+    return {
+        name: preset for name, preset in roles.items()
+        if isinstance(preset, dict) and not _is_disabled(preset) and _preset_agent(preset) not in disabled_agents
+    }
+
+
+def cli_roles_payload(*, full: bool = False) -> dict[str, Any]:
+    roles, agents, policy_file = _load_cli_config(None)
+    disabled_agents = _disabled_agents(agents)
+    payload = {
+        "roles": roles if full else available_cli_roles(roles, disabled_agents),
+        "disabled_agents": sorted(disabled_agents),
+        "review_policy": load_review_policy(policy_file),
+    }
+    if full:
+        payload["agents"] = agents
+    return payload
 
 
 def resolve_cli_spec(
@@ -77,16 +127,25 @@ def resolve_cli_spec(
     verify_commands: list[Any] | None = None,
 ) -> tuple[bool, dict[str, Any] | str]:
     """Resolve role defaults + explicit overrides into a normalized cli_spec."""
-    roles = load_roles(roles_file)
+    roles, agents, policy_file = _load_cli_config(roles_file)
+    disabled_agents = _disabled_agents(agents)
     preset: dict[str, Any] = {}
     if role:
         if role not in roles:
-            return False, f"Unknown role: {role} (available: {sorted(roles.keys())})"
+            available = sorted(available_cli_roles(roles, disabled_agents))
+            return False, f"Unknown role: {role} (available: {available})"
         if not isinstance(roles[role], dict):
             return False, f"Invalid role preset for {role!r}"
-        preset = dict(roles[role])
+        preset = roles[role]
+        if _is_disabled(preset):
+            return False, f"Role {role!r} is disabled"
 
-    resolved_agent = str(agent or preset.get("agent") or "codex")
+    preset_agent = _preset_agent(preset)
+    if role and preset_agent in disabled_agents:
+        return False, f"Agent {preset_agent!r} is disabled"
+    resolved_agent = str(agent or preset_agent)
+    if resolved_agent in disabled_agents:
+        return False, f"Agent {resolved_agent!r} is disabled"
     if resolved_agent not in {"codex", "claude"}:
         return False, f"Unsupported agent: {resolved_agent}"
 
@@ -147,11 +206,11 @@ def resolve_cli_spec(
                 for cmd in rp_verify
             ):
                 return False, "Invalid verify_commands: must be a list of non-empty commands"
-            ok_auth, auth_err = authorize_verify_commands(rp_verify, repo_root, roles_file=roles_file, role=role)
+            ok_auth, auth_err = authorize_verify_commands(rp_verify, repo_root, roles_file=policy_file, role=role)
             if not ok_auth:
                 return False, auth_err
     if verify_commands is not None:
-        ok_auth, auth_err = authorize_verify_commands(verify_commands, repo_root, roles_file=roles_file, role=role)
+        ok_auth, auth_err = authorize_verify_commands(verify_commands, repo_root, roles_file=policy_file, role=role)
         if not ok_auth:
             return False, auth_err
 
@@ -178,7 +237,7 @@ def resolve_cli_spec(
         if with_auto_review:
             spec["auto_review"] = True
         if with_auto_review or policy_overrides:
-            spec["review_policy"] = load_review_policy(roles_file, policy_overrides, role=role)
+            spec["review_policy"] = load_review_policy(policy_file, policy_overrides, role=role)
     return True, spec
 
 

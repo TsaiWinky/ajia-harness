@@ -1,4 +1,8 @@
 {
+  "agents": {
+    "codex": {"enabled": true},
+    "claude": {"enabled": true}
+  },
   "roles": {
     "researcher": {
       "agent": "codex",

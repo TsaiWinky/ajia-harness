@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .cli_spec import available_cli_roles
+
 _CHECK_FIELDS = ("host_verification", "prechecks", "commit_preflight")
 
 
@@ -114,11 +116,12 @@ def summarize_tool_result(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     if name == "list_cli_tasks":
         return {**payload, "tasks": [_list_entry(task) for task in payload["tasks"]]}
     if name == "list_cli_roles":
-        roles = {role_name: _fields(role, "agent", "model", "sandbox", "allow_sandbox_override",
-                                   "effort", "timeout_sec", "auto_review")
-                 for role_name, role in payload["roles"].items() if isinstance(role, dict)}
+        disabled_agents = payload.get("disabled_agents", [])
+        available = available_cli_roles(payload["roles"], set(disabled_agents))
+        roles = {name: _fields(role, "agent", "model", "sandbox", "allow_sandbox_override",
+                               "effort", "timeout_sec", "auto_review") for name, role in available.items()}
         policy = _fields(payload["review_policy"], "enabled", "reviewer_role", "max_auto_rework")
-        return {**payload, "roles": roles, "review_policy": policy}
+        return {**payload, "roles": roles, "review_policy": policy, "disabled_agents": disabled_agents}
     task = payload["task"]
     if name == "start_cli_task":
         view = _fields(task, "task_id", "label", "status")
@@ -146,6 +149,9 @@ def validate_tool_payload(name: str, payload: dict) -> None:
     if name == "list_cli_roles":
         if not isinstance(payload.get("roles"), dict) or not isinstance(payload.get("review_policy"), dict):
             raise ValueError("expected roles and review_policy objects")
+        disabled_agents = payload.get("disabled_agents", [])
+        if not isinstance(disabled_agents, list) or any(not isinstance(agent, str) for agent in disabled_agents):
+            raise ValueError("expected a disabled_agents array of strings")
         return
     if name == "list_cli_tasks":
         tasks = payload.get("tasks")

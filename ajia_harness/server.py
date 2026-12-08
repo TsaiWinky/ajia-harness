@@ -31,10 +31,9 @@ from . import __version__ as APP_VERSION
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
-from .cli_spec import resolve_commit_subject, validate_commit_subject
-from .review_policy import load_review_policy
+from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
 from .cli_orchestrator import (
-    CliTaskDispatcher, WorktreeManager, load_roles, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
+    CliTaskDispatcher, WorktreeManager, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
 from .task_engine import CLI_START_ARGUMENTS, TaskEngine
 from .wire_logger import LifecycleLogger, logged_stdio_streams
@@ -687,7 +686,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 idempotentHint=True,
                 openWorldHint=False,
             ),
-            description="只读列出 agents.json 中的 CLI 角色与自动审查策略。",
+            description="列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
             inputSchema={"type": "object", "properties": {}},
         ),
         types.Tool(
@@ -1419,7 +1418,7 @@ async def run_server(
         if mode == "a":
             assert engine is not None and dispatcher is not None
             if name == "list_cli_roles":
-                return model_result({"mode": "a_inproc", "roles": load_roles(), "review_policy": load_review_policy()})
+                return model_result({"mode": "a_inproc", **cli_roles_payload(full=detail == "full")})
             if name == "start_cli_task":
                 if args.get("origin_binding_ticket") is not None:
                     return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
@@ -1530,7 +1529,8 @@ async def run_server(
 
         # Mode B: forward to localhost daemon
         if name == "list_cli_roles":
-            code, body = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/roles")
+            roles_url = f"{daemon_url}/roles" + ("?detail=full" if detail == "full" else "")
+            code, body = await anyio.to_thread.run_sync(_http_json, "GET", roles_url)
             return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
 
         if name == "start_cli_task":

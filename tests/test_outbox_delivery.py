@@ -22,6 +22,8 @@ from ajia_harness import daemon, server, task_engine
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
 from ajia_harness.task_engine import BINDING_TTL_SEC, OUTBOX_LEASE_SEC, StateCommitError, TaskEngine
 
+CONFIRMATION_DELAY_SEC = 90
+
 
 class Clock:
     now = 1000.0
@@ -251,6 +253,7 @@ def test_binding_and_internal_http_authorization(harness):
     assert ticket not in harness.path.read_text()
     harness.restart()
 
+    harness.clock.advance(CONFIRMATION_DELAY_SEC)
     code, result = harness.post("/cli-tasks", payload)
     assert code == 201
     tid = result["task"]["task_id"]
@@ -265,7 +268,7 @@ def test_binding_and_internal_http_authorization(harness):
     assert harness.post("/cli-tasks", dict(reversed(list(payload.items())))) == (200, result)
     harness.state.dispatcher.poll_and_dispatch.assert_not_called()
     assert harness.post("/cli-tasks", payload | {"depends_on": []})[0] == 400
-    harness.clock.advance(BINDING_TTL_SEC)
+    harness.clock.advance(BINDING_TTL_SEC - CONFIRMATION_DELAY_SEC + 1)
     assert harness.post("/cli-tasks", payload)[0] == 400
     assert harness.post("/cli-tasks", {"prompt": "legacy", "origin_conversation_id": "B"})[0] == 201
     unbound = next(task for task in harness.snapshot()["tasks"] if task["task_id"] != tid)
@@ -450,7 +453,7 @@ def test_restart_and_resume_preserve_the_original_recipient(harness):
     assert failed["origin_conversation_id"] == completed["origin_conversation_id"] == "A"
 
 
-def test_current_receipt_atomically_acks_and_preserves_binding_retry(harness):
+def test_delayed_receipt_atomically_acks_and_preserves_binding_retry(harness, monkeypatch):
     arguments = {"prompt": "job"}
     ticket = harness.ticket(arguments)
     dispatch = dict(arguments, origin_conversation_id="A", origin_binding_ticket=ticket)
@@ -458,7 +461,12 @@ def test_current_receipt_atomically_acks_and_preserves_binding_retry(harness):
     assert harness.engine.complete_cli_task(tid)[0]
     claimed = harness.claim()
     notice = harness.notice(claimed, attempt_id=claimed["attempt_id"])
-    accepted = harness.delivery("accept-notice", notice)
+    monkeypatch.setattr(daemon.time, "monotonic", harness.clock)
+    code, signed = harness.delivery("notice-ticket", notice)
+    assert code == 200
+    harness.clock.advance(CONFIRMATION_DELAY_SEC)
+    assert harness.claim() is None
+    accepted = harness.post(daemon.OUTBOX_PREFIX + "accept-notice", notice | signed)
     assert accepted[0] == 200
     entry, = harness.entries(tid)
     assert entry["state"] == "acked" and entry["receipt"] == accepted[1]["receipt"]
@@ -579,7 +587,7 @@ def test_receipt_ticket_is_local_scoped_and_short_lived(harness, monkeypatch):
                      {"notice_receipt_ticket": "forgery"}):
         assert harness.post(accept_path, with_ticket | tampered)[0] == 403
     assert harness.path.read_bytes() == before
-    harness.clock.advance(daemon.NOTICE_TICKET_TTL_SEC)
+    harness.clock.advance(daemon.NOTICE_TICKET_TTL_SEC + 1)
     assert harness.post(accept_path, with_ticket)[0] == 403
     assert harness.path.read_bytes() == before
 
@@ -604,12 +612,14 @@ def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(har
     assert first["attempt_id"] in json.dumps(initial)
     assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 2}, HookClient) == {}
 
-    harness.clock.advance(OUTBOX_LEASE_SEC)
-    recovered = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 3}, HookClient)
+    harness.clock.advance(OUTBOX_LEASE_SEC - 1)
+    assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 3}, HookClient) == {}
+    harness.clock.advance(2)
+    recovered = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 4}, HookClient)
     latest, = harness.entries(tid)
     assert latest["event_id"] == first["event_id"] and latest["attempt_id"] != first["attempt_id"]
     assert latest["attempt_id"] in json.dumps(recovered)
-    assert latest["hook_invocations"] == {first["attempt_id"]: 1, latest["attempt_id"]: 3}
+    assert latest["hook_invocations"] == {first["attempt_id"]: 1, latest["attempt_id"]: 4}
     ids = {key: latest[key] for key in ("event_id", "attempt_id")}
     assert hook.handle("PreToolUse", tool_input("accept_cli_task_notice", ids, conversation="B"), HookClient) == {
         "decision": "allow",
@@ -618,7 +628,7 @@ def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(har
     ticket = acceptance["overwrite"]["Arguments"]["notice_receipt_ticket"]
     assert harness.post(daemon.OUTBOX_PREFIX + "accept-notice",
                         {"conversation_id": "A", "notice_receipt_ticket": ticket, **ids})[0] == 200
-    assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 4}, HookClient) == {}
+    assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 5}, HookClient) == {}
 
 
 def test_mode_b_mcp_forwarding_redaction_and_cross_conversation_reads(harness, tmp_path, monkeypatch):

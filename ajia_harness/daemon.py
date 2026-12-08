@@ -27,10 +27,9 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from . import __version__ as APP_VERSION
-from .cli_spec import resolve_commit_subject, validate_commit_subject
-from .review_policy import load_review_policy
+from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
 from .cli_orchestrator import (
-    CliTaskDispatcher, WorktreeManager, load_roles, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
+    CliTaskDispatcher, WorktreeManager, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
@@ -43,7 +42,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18923
 SESSION_TTL_SEC = 24 * 3600
 TICKET_TTL_SEC = 60
-NOTICE_TICKET_TTL_SEC = 30
+NOTICE_TICKET_TTL_SEC = 300
 DELIVERY_TOKEN_HEADER = "X-Harness-Delivery-Token"
 OUTBOX_PREFIX = "/internal/outbox/"
 _REVIEW_GATE_LABELS = {
@@ -725,7 +724,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                 return
 
             if path == "/roles":
-                self._send_json(HTTPStatus.OK, {"roles": load_roles(), "review_policy": load_review_policy()})
+                self._send_json(HTTPStatus.OK, cli_roles_payload(full=qs.get("detail") == ["full"]))
                 return
 
             if path == "/":

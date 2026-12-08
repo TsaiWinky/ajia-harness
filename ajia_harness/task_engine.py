@@ -58,8 +58,8 @@ CLI_START_ARGUMENTS = (
     "max_runtime_sec", "depends_on", "role", "auto_review", "review_policy",
     "allowed_paths", "forbidden_paths", "verify_commands",
 )
-BINDING_TTL_SEC = 60
-OUTBOX_LEASE_SEC = 30
+BINDING_TTL_SEC = 300
+OUTBOX_LEASE_SEC = 120
 
 
 class DeliveryConflict(ValueError):
