@@ -1,0 +1,23 @@
+{
+  "conversation-delivery": {
+    "PreToolUse": [
+      {
+        "matcher": "^(call_mcp_tool|mcp_(ajia-harness_ajia-harness|ajia-harness)_(start_cli_task|accept_cli_task_notice))$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/conversation-delivery-hook.py PreToolUse",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/conversation-delivery-hook.py PreInvocation",
+        "timeout": 2
+      }
+    ]
+  }
+}

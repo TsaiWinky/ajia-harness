@@ -286,9 +286,7 @@ export interface DashboardPayload {
 }
 
 export interface BriefPayload {
-  watch_id?: string;
   load_brief?: boolean;
-  notify_after_merge?: boolean;
   view?: "brief" | "inline";
   mode?: string;
   timed_out?: boolean;

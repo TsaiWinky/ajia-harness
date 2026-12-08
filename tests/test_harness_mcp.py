@@ -39,7 +39,8 @@ TOOL_HINTS = {
     "app_get_task_brief": (True, False, True, False),
     "app_get_task_diff": (True, False, True, False),
     "open_harness_ui": (False, False, False, False),
-    "app_watch_task": (False, False, True, False),
+    "app_watch_task": (True, False, True, False),
+    "accept_cli_task_notice": (False, False, True, False),
     "steer_cli_task": (False, False, False, False),
     "start_cli_task": (False, False, False, True),
     "rework_cli_task": (False, False, False, True),
@@ -331,6 +332,7 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                 }
                 assert {
                     "start_cli_task",
+                    "accept_cli_task_notice",
                     "wait_cli_task",
                     "inspect_cli_task",
                     "get_cli_task",
@@ -747,7 +749,7 @@ def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
                     assert parsed["files"][0]["additions"] == 1
 
                     # App-only approve merges worktree and records mcp_app_ui source
-                    rollback = {"task_id": tid, "target_round": 1, "mode": "prepare_approval",
+                    rollback = {"task_id": tid, "protocol_version": 2, "target_round": 1, "mode": "prepare_approval",
                                 "request_id": "restore-from-brief", "expected_event_seq": brief.structured_content["task"]["last_event_seq"]}
                     restored = await session.call_tool("app_rollback_round", rollback)
                     assert not restored.is_error
@@ -760,7 +762,7 @@ def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
                     assert stale.is_error and "刷新" in stale.structured_content["error"]
                     approved = await session.call_tool(
                         "app_resolve_approval",
-                        {"task_id": tid, "approval_id": aid, "decision": "approve"},
+                        {"task_id": tid, "approval_id": aid, "decision": "approve", "protocol_version": 2},
                     )
                     assert not approved.is_error
                     assert approved.structured_content["ok"] is True

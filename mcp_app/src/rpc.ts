@@ -102,14 +102,6 @@ export class McpAppRpc implements HarnessRpc {
     }
   }
 
-  watchStatus(taskId: string, clientId: string, receipt?: string, release = false) {
-    return this.call<{ status?: string; accepted?: boolean; pending_confirmation?: boolean; notify?: boolean;
-                       human_merged?: boolean; missing?: boolean; error?: string }>(
-      "app_watch_task", { task_id: taskId, client_id: clientId, ...(receipt ? { watch_id: receipt } : {}),
-                          ...(release ? { release: true } : {}) }
-    );
-  }
-
   listTasks(status?: string | null): Promise<DashboardPayload> {
     const args: Record<string, unknown> = {};
     if (status && status !== "all") args.status = status;
@@ -141,6 +133,7 @@ export class McpAppRpc implements HarnessRpc {
 
   resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload> {
     return this.call<ResolveApprovalPayload>("app_resolve_approval", {
+      protocol_version: 2,
       task_id: params.task_id,
       approval_id: params.approval_id,
       decision: params.decision,
@@ -151,7 +144,7 @@ export class McpAppRpc implements HarnessRpc {
   }
 
   rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_rollback_round", { ...params });
+    return this.call<ResolveApprovalPayload>("app_rollback_round", { ...params, protocol_version: 2 });
   }
 
   pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }> {

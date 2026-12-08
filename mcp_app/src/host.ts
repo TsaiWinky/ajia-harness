@@ -53,25 +53,12 @@ export class HostBridge {
     return ((this.app.getHostCapabilities() as Record<string, unknown> | undefined) ?? {});
   }
 
-  canMessage(): boolean {
-    return Boolean(this.caps().message);
-  }
-
   canUpdateContext(): boolean {
     return Boolean(this.caps().updateModelContext);
   }
 
   getAttachedLabel(): string | null {
     return this.attachedLabel;
-  }
-
-  async sendConversationMessage(text: string): Promise<boolean> {
-    if (!this.app || !this.canMessage()) return false;
-    const result = await this.app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text }],
-    });
-    return !result.isError;
   }
 
   async attachModelContext(label: string, text: string): Promise<boolean> {

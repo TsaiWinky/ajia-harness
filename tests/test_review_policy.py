@@ -919,7 +919,6 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
             assert ok and (repo / "result.txt").read_text() == "first\n"
             task = engine.get_task(task["task_id"])
             assert task["status"] == "completed"
-            assert engine.get_watch_status(task["task_id"])["human_merged"]
         else:
             assert task["status"] == "waiting_for_approval"
             assert checkpoint_refs == [entry["checkpoint_ref"] for entry in rounds]
@@ -1098,6 +1097,7 @@ def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
     app_only_cli = {t.name for t in cli_tools if (t.meta or {}).get("ui", {}).get("visibility") == ["app"]}
     assert model_visible_cli == {
         "start_cli_task", "wait_cli_task", "inspect_cli_task", "rework_cli_task", "resume_cli_task",
+        "accept_cli_task_notice",
         "list_cli_roles", "get_cli_task", "list_cli_tasks", "open_harness_ui",
     }
     assert app_only_cli == {

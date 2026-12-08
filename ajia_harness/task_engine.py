@@ -106,6 +106,7 @@ class OutboxEntry:
     lease_expires_at: float | None = None
     attempt_id: str | None = None
     issued_attempt_ids: list[str] = field(default_factory=list)
+    hook_invocations: dict[str, int] = field(default_factory=dict)
     acked_at: float | None = None
     ack_channel: str | None = None
     ack_evidence: str | None = None
@@ -330,7 +331,6 @@ class TaskEngine:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._tasks: dict[str, TaskRecord] = {}
-        self._watch_notices: dict[str, tuple[tuple[TaskStatus, float | None, str | None], str]] = {}
         self._pruned_dependency_statuses: dict[str, TaskStatus] = {}
         self._cli_process_started: dict[str, tuple[str, float]] = {}
         self._outbox: dict[str, OutboxEntry] = {}
@@ -1562,34 +1562,15 @@ class TaskEngine:
             self._save_state()
             return True, rec.to_dict()
 
-    def get_watch_status(self, task_id: str) -> dict[str, Any] | None:
-        """Read just the state needed by a mounted task watcher."""
+    def get_task_status(self, task_id: str) -> dict[str, Any] | None:
+        """Return the compact state used to open a task brief."""
         with self._lock:
             rec = self._tasks.get(task_id)
-            if rec is None:
-                return None
-            result: dict[str, Any] = {"task_id": task_id, "status": rec.status.value}
-            if (rec.status == TaskStatus.COMPLETED and rec.approval and rec.approval.status == "approved"
-                    and rec.approval.resolution_source != "ai_policy_gate"):
-                result["human_merged"] = True
-            return result
-
-    def claim_watch_notice(self, task_id: str, client_id: str) -> dict[str, Any] | None:
-        """One mounted watcher may deliver each decision or terminal transition."""
-        with self._lock:
-            state = self.get_watch_status(task_id)
-            if state is None or state["status"] in ("queued", "running"):
-                return state
-            rec = self._tasks[task_id]
-            transition = (rec.status, rec.live_activity.get("phase_started_at"),
-                          rec.approval.approval_id if rec.approval else None)
-            claim = self._watch_notices.get(task_id)
-            if claim is None or claim[0] != transition:
-                claim = self._watch_notices[task_id] = (transition, client_id)
-            return {**state, "notify": claim[1] == client_id}
+            return {"task_id": task_id, "status": rec.status.value} if rec else None
 
     def claim_outbox(
         self, host_scope: str, conversation_id: str | None, channel: str,
+        *, invocation_num: int | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             self._require_delivery_state()
@@ -1613,9 +1594,12 @@ class TaskEngine:
                     continue
                 entry.attempt_id = f"att_{secrets.token_urlsafe(18)}"
                 entry.issued_attempt_ids.append(entry.attempt_id)
+                if channel == "hook" and invocation_num is not None:
+                    entry.hook_invocations[entry.attempt_id] = invocation_num
                 entry.attempt_count += 1
                 self._save_state()
-                return {key: value for key, value in asdict(entry).items() if key != "issued_attempt_ids"}
+                return {key: value for key, value in asdict(entry).items()
+                        if key not in {"issued_attempt_ids", "hook_invocations"}}
             if changed:
                 self._save_state()
             return None
@@ -1677,15 +1661,25 @@ class TaskEngine:
             self._save_state()
             return next_attempt_at
 
+    def _notice_attempt(self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str) -> OutboxEntry:
+        entry = self._outbox_entry(host_scope, conversation_id, event_id)
+        if attempt_id not in entry.issued_attempt_ids:
+            raise DeliveryConflict("Unknown attempt for this Outbox event")
+        return entry
+
+    def validate_notice_attempt(self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str) -> None:
+        """Check ownership and the issued attempt before signing a receipt ticket."""
+        with self._lock:
+            self._require_delivery_state()
+            self._notice_attempt(host_scope, conversation_id, event_id, attempt_id)
+
     def accept_cli_task_notice(
         self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str,
     ) -> dict[str, Any]:
         """Record a verified receipt and its single continuation intent."""
         with self._lock:
             self._require_delivery_state()
-            entry = self._outbox_entry(host_scope, conversation_id, event_id)
-            if attempt_id not in entry.issued_attempt_ids:
-                raise DeliveryConflict("Unknown attempt for this Outbox event")
+            entry = self._notice_attempt(host_scope, conversation_id, event_id, attempt_id)
             now = self._delivery_clock()
             ack_current = entry.state == "claimed" and entry.attempt_id == attempt_id and entry.lease_expires_at > now
             new_receipt = entry.receipt is None
@@ -1789,8 +1783,6 @@ class TaskEngine:
                 if task_id in referenced
             }
             self._save_state()
-            for task in pruned:
-                self._watch_notices.pop(task["task_id"], None)
             return pruned
 
     def cancel_task(self, task_id: str, reason: str = "explicit_cancel") -> tuple[bool, dict[str, Any] | str]:

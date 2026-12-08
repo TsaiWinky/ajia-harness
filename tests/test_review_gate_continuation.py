@@ -308,7 +308,9 @@ def test_trusted_transports_return_while_worker_is_reviewing(gates, monkeypatch,
                     app_tool = tools["app_resolve_approval"]
                     assert app_tool.meta["ui"]["visibility"] == ["app"]
                     assert "continue_review" in app_tool.input_schema["properties"]["decision"]["enum"]
-                    response = await self.call(ctx, types.CallToolRequestParams(name="app_resolve_approval", arguments=body))
+                    response = await self.call(ctx, types.CallToolRequestParams(
+                        name="app_resolve_approval", arguments=body | {"protocol_version": 2},
+                    ))
                     assert not response.is_error, response
                     assert response.structured_content["task"]["approval"]["status"] == "continued"
 

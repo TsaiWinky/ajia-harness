@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import html
+import hmac
 import ipaddress
 import json
 import math
@@ -42,6 +43,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18923
 SESSION_TTL_SEC = 24 * 3600
 TICKET_TTL_SEC = 60
+NOTICE_TICKET_TTL_SEC = 30
 DELIVERY_TOKEN_HEADER = "X-Harness-Delivery-Token"
 OUTBOX_PREFIX = "/internal/outbox/"
 _REVIEW_GATE_LABELS = {
@@ -52,7 +54,8 @@ _REVIEW_GATE_LABELS = {
 
 
 _SENSITIVE_QS_RE = re.compile(
-    r'((?:[?&]|^)(?:approval_token|origin_binding_ticket|delivery_token|claim_token|token|ticket|secret|key)=)[^&\s"\']+',
+    r'((?:[?&]|^)(?:approval_token|origin_binding_ticket|notice_receipt_ticket|delivery_token|claim_token'
+    r'|token|ticket|secret|key)=)[^&\s"\']+',
     re.IGNORECASE,
 )
 
@@ -161,10 +164,28 @@ class DaemonState:
         path = engine.state_file
         self.origin_host_scope = hashlib.sha256(os.fsencode(path.resolve())).hexdigest() if isinstance(path, Path) else None
         self.delivery_tokens = {channel: secrets.token_urlsafe(32) for channel in ("hook", "sidecar")}
+        self._notice_ticket_key = secrets.token_bytes(32)
 
     def authorized_delivery(self, channel: str, candidate: str | None) -> bool:
         expected = self.delivery_tokens.get(channel)
         return bool(expected and candidate and candidate.isascii() and secrets.compare_digest(candidate, expected))
+
+    def _notice_signature(self, conversation_id: str, event_id: str, attempt_id: str, expiry: int) -> str:
+        message = json.dumps([self.origin_host_scope, conversation_id, event_id, attempt_id, expiry]).encode("ascii")
+        return hmac.new(self._notice_ticket_key, message, hashlib.sha256).hexdigest()
+
+    def issue_notice_ticket(self, conversation_id: str, event_id: str, attempt_id: str) -> str:
+        expiry = int(time.monotonic()) + NOTICE_TICKET_TTL_SEC
+        return f"{expiry}.{self._notice_signature(conversation_id, event_id, attempt_id, expiry)}"
+
+    def valid_notice_ticket(self, ticket: str, conversation_id: str, event_id: str, attempt_id: str) -> bool:
+        expiry, _, signature = ticket.partition(".")
+        if not expiry.isascii() or not expiry.isdecimal() or not signature.isascii():
+            return False
+        expiry_num = int(expiry)
+        return expiry_num > time.monotonic() and hmac.compare_digest(
+            signature, self._notice_signature(conversation_id, event_id, attempt_id, expiry_num),
+        )
 
     def is_valid_token(self, candidate: str | None) -> bool:
         if not isinstance(candidate, str) or not candidate.strip():
@@ -210,7 +231,8 @@ class DaemonState:
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}"
 
     def prune_terminal_tasks(self) -> list[dict[str, Any]]:
         pruned = prune_terminal_tasks(self.engine, self.dispatcher)
@@ -265,15 +287,21 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
             engine = state.engine
             scope = state.origin_host_scope
             token = self.headers.get(DELIVERY_TOKEN_HEADER)
-            channels = ("hook",) if action in {"binding-ticket", "accept-notice"} else ("hook", "sidecar")
+            hook_only = {"binding-ticket", "notice-ticket", "accept-notice"}
+            channels = ("hook",) if action in hook_only else ("hook", "sidecar")
             channel = next((name for name in channels if state.authorized_delivery(name, token)), None)
-            if not scope or not ipaddress.ip_address(self.client_address[0]).is_loopback or channel is None:
+            mcp_receipt = action == "accept-notice" and token is None
+            if (not scope or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                    or (channel is None and not mcp_receipt)):
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Local delivery credentials required"}, no_store=True)
                 return
             try:
                 body = self._read_json()
                 if not isinstance(body, dict):
                     raise ValueError("Expected a JSON object")
+                if mcp_receipt and not isinstance(body.get("notice_receipt_ticket"), str):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Trusted Hook receipt ticket required"}, no_store=True)
+                    return
                 if body.get("origin_host_scope", scope) != scope:
                     raise ValueError("origin_host_scope does not match this daemon")
                 conversation_id = None
@@ -288,21 +316,37 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                     )
                     result = {"origin_binding_ticket": ticket, "origin_host_scope": scope}
                 elif action == "claim":
-                    result = {"event": engine.claim_outbox(scope, conversation_id, channel)}
+                    invocation_num = body.get("invocation_num")
+                    if invocation_num is not None and (
+                        channel != "hook" or type(invocation_num) is not int or invocation_num < 0
+                    ):
+                        raise ValueError("invocation_num must be a non-negative integer for Hook claims")
+                    result = {"event": engine.claim_outbox(scope, conversation_id, channel, invocation_num=invocation_num)}
+                elif action in {"notice-ticket", "accept-notice"}:
+                    event_id = _required_delivery_text(body, "event_id")
+                    attempt_id = _required_delivery_text(body, "attempt_id")
+                    if action == "notice-ticket":
+                        engine.validate_notice_attempt(scope, conversation_id, event_id, attempt_id)
+                        result = {"notice_receipt_ticket": state.issue_notice_ticket(conversation_id, event_id, attempt_id)}
+                    else:
+                        if mcp_receipt and not state.valid_notice_ticket(
+                            _required_delivery_text(body, "notice_receipt_ticket"), conversation_id, event_id, attempt_id,
+                        ):
+                            self._send_json(
+                                HTTPStatus.FORBIDDEN, {"error": "Invalid or expired Hook receipt ticket"}, no_store=True,
+                            )
+                            return
+                        result = {"receipt": engine.accept_cli_task_notice(scope, conversation_id, event_id, attempt_id)}
                 else:
                     event_id = _required_delivery_text(body, "event_id")
-                    if action == "accept-notice":
-                        attempt_id = _required_delivery_text(body, "attempt_id")
-                        result = {"receipt": engine.accept_cli_task_notice(scope, conversation_id, event_id, attempt_id)}
+                    claim_token = _required_delivery_text(body, "claim_token")
+                    if action == "ack":
+                        engine.ack_outbox(scope, conversation_id, event_id, channel, claim_token)
+                        result = {"ok": True}
                     else:
-                        claim_token = _required_delivery_text(body, "claim_token")
-                        if action == "ack":
-                            engine.ack_outbox(scope, conversation_id, event_id, channel, claim_token)
-                            result = {"ok": True}
-                        else:
-                            error = _required_delivery_text(body, "error", limit=256)
-                            retry_at = engine.nack_outbox(scope, conversation_id, event_id, channel, claim_token, error)
-                            result = {"ok": True, "next_attempt_at": retry_at}
+                        error = _required_delivery_text(body, "error", limit=256)
+                        retry_at = engine.nack_outbox(scope, conversation_id, event_id, channel, claim_token, error)
+                        result = {"ok": True, "next_attempt_at": retry_at}
             except KeyError:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Outbox event not found for this conversation"}, no_store=True)
             except DeliveryConflict as exc:
@@ -593,8 +637,8 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                 return
 
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "status":
-                watch = state.engine.get_watch_status(unquote(parts[1]))
-                self._send_json(HTTPStatus.OK if watch else HTTPStatus.NOT_FOUND, watch or {"error": "Task not found"})
+                status = state.engine.get_task_status(unquote(parts[1]))
+                self._send_json(HTTPStatus.OK if status else HTTPStatus.NOT_FOUND, status or {"error": "Task not found"})
                 return
 
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "inspect":
@@ -889,7 +933,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             path = parsed.path
             if path.startswith(OUTBOX_PREFIX):
                 action = path.removeprefix(OUTBOX_PREFIX)
-                if action in {"binding-ticket", "claim", "ack", "nack", "accept-notice"}:
+                if action in {"binding-ticket", "notice-ticket", "claim", "ack", "nack", "accept-notice"}:
                     self._handle_outbox(action)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown Outbox operation"}, no_store=True)
@@ -933,19 +977,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
 
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "watch-notice":
-                if not state.is_valid_token(self._header_token()):
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing approval token"})
-                    return
-                try:
-                    body = self._read_json()
-                    client_id = body.get("client_id") if isinstance(body, dict) else None
-                    if not isinstance(client_id, str) or not client_id.strip():
-                        raise ValueError("client_id required")
-                except (ValueError, UnicodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                    return
-                result = state.engine.claim_watch_notice(unquote(parts[1]), client_id)
-                self._send_json(HTTPStatus.OK if result else HTTPStatus.NOT_FOUND, result or {"error": "Task not found"})
+                self._send_json(HTTPStatus.GONE, {"error": "Pane notification claims are retired. Refresh the sidebar."})
                 return
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "rollback":
                 try:
@@ -975,6 +1007,9 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     source = body.get("source", "localhost_web_ui")
                     if source not in ("localhost_web_ui", "mcp_app_ui"):
                         raise ValueError("source must be 'localhost_web_ui' or 'mcp_app_ui'")
+                    protocol = body.get("protocol_version")
+                    if source == "mcp_app_ui" and (type(protocol) is not int or protocol != 2):
+                        raise ValueError("请刷新 Ajia Harness 侧边栏后重试。")
                 except (ValueError, UnicodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -1037,6 +1072,9 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                         approval_source = raw_source
                     else:
                         raise ValueError("source must be 'localhost_web_ui' or 'mcp_app_ui'")
+                    protocol = body.get("protocol_version")
+                    if approval_source == "mcp_app_ui" and (type(protocol) is not int or protocol != 2):
+                        raise ValueError("请刷新 Ajia Harness 侧边栏后重试。")
                 except (ValueError, UnicodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -1110,7 +1148,8 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     body = self._read_json()
                     if not isinstance(body, dict):
                         raise ValueError("Expected a JSON object")
-                    if body.get("origin_binding_ticket") is None:
+                    bound = body.get("origin_binding_ticket") is not None
+                    if not bound:
                         rec = state.engine.start_cli_task(**_cli_task_options(body))
                         created = True
                     else:
@@ -1131,7 +1170,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     state.dlog.log("cli_task_started", task_id=rec["task_id"], label=rec["label"],
                                    role=(rec["cli_spec"] or {}).get("role"))
                 self._send_json(HTTPStatus.CREATED if created else HTTPStatus.OK,
-                                {"task": rec, "dashboard_url": state.base_url})
+                                {"task": rec, "dashboard_url": state.base_url, "conversation_delivery_bound": bound})
                 return
 
             if path == "/approve-form":
@@ -1374,6 +1413,8 @@ def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
             data_dir=state_path.parent.parent if state_path.parent.name == "runtime" else get_data_dir(),
         )
         server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+        if not args.port:
+            state.port = server.server_port
         state.server = server
         listener.callback(server.server_close)
 
@@ -1388,6 +1429,7 @@ def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
             dlog.log("approval_token_write_failed", errno=exc.errno)
         try:
             _atomic_write_file(state_path.with_suffix(".delivery-credentials.json"), json.dumps({
+                "daemon_url": state.base_url,
                 "origin_host_scope": state.origin_host_scope,
                 "tokens": state.delivery_tokens,
             }), mode=0o600)

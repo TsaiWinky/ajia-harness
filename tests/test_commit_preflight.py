@@ -616,13 +616,16 @@ def test_mcp_app_approval_subject_in_memory(harness, tmp_path, monkeypatch, mode
             assert tool.meta == {"ui": {"visibility": ["app"]}}
             assert "commit_subject" in tool.input_schema["properties"]
 
-            async def approve(subject):
+            async def approve(subject, **protocol):
                 return await self.call(ctx, types.CallToolRequestParams(
-                    name=tool.name, arguments=approval | {"commit_subject": subject},
+                    name=tool.name, arguments=approval | {"commit_subject": subject} | protocol,
                 ))
 
-            assert (await approve("bad\nsubject")).is_error
-            result = await approve("fix: from app")
+            for old in ({}, {"protocol_version": 1}, {"protocol_version": True}, {"protocol_version": "2"}):
+                stale = await approve("fix: from app", **old)
+                assert stale.is_error and "刷新 Ajia Harness 侧边栏" in stale.structured_content["error"]
+            assert (await approve("bad\nsubject", protocol_version=2)).is_error
+            result = await approve("fix: from app", protocol_version=2)
             assert not result.is_error and result.structured_content["task"]["approval"]["commit_subject"] == "fix: from app"
 
     monkeypatch.setattr(server, "Server", MemoryServer)

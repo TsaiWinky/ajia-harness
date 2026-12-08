@@ -615,7 +615,7 @@ def test_frontend_briefs_and_mcp_app_in_memory():
     if not node:
         pytest.skip("Node is required to exercise the frontend DOM and MCP host messages")
     result = subprocess.run(
-        [node, "web/tests/goals_inline.cjs"], cwd=ROOT, text=True,
+        [node, "tests/mcp_app_delivery.cjs"], cwd=ROOT, text=True,
         capture_output=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -727,35 +727,17 @@ def test_wait_for_task_wakes_on_background_transition(monkeypatch):
             engine.cancel_task(tid)
 
 
-def test_watch_notice_is_atomic_and_scoped_to_each_approval(api):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
+def test_watch_notice_is_gone_and_task_status_is_read_only(api):
     state, _, request = api
-    task = state.engine.start_cli_task("watch", ".")
-    tid = task["task_id"]
+    tid = approval_task(state)["task_id"]
+    before = state.engine.state_file.read_bytes()
     path = f"/tasks/{tid}/watch-notice"
-    assert request("POST", path, b'{"client_id":"other"}', headers={})[0] == 403
-    assert request("POST", path, b"[]")[0] == 400
-    assert "notify" not in state.engine.claim_watch_notice(tid, "early")
-    state.engine.set_cli_waiting_approval(tid, "edit", ["a"], "", "")
-    barrier = Barrier(2)
-
-    def claim(client):
-        barrier.wait(timeout=2)
-        code, _, data = request("POST", path, json.dumps({"client_id": client}).encode())
-        assert code == 200
-        return json.loads(data)["notify"]
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        claims = list(pool.map(claim, ("first", "second")))
-    assert sorted(claims) == [False, True]
-    losing_client = ("first", "second")[claims.index(False)]
-    # Late log events do not reset the claim. A replacement approval does.
-    state.engine.record_cli_event(tid, "output", "late event")
-    assert not state.engine.claim_watch_notice(tid, losing_client)["notify"]
-    state.engine.set_cli_waiting_approval(tid, "edit", ["b"], "", "")
-    assert state.engine.claim_watch_notice(tid, losing_client)["notify"]
+    for headers in ({}, {"X-Approval-Token": state.approval_token}):
+        code, _, result = request("POST", path, b'{"client_id":"old-pane"}', headers=headers)
+        assert code == 410 and "Refresh the sidebar" in json.loads(result)["error"]
+    code, _, result = request("GET", f"/tasks/{tid}/status")
+    assert code == 200 and json.loads(result) == {"task_id": tid, "status": "waiting_for_approval"}
+    assert state.engine.state_file.read_bytes() == before
 
 
 def test_wait_for_task_timeout():
@@ -869,6 +851,11 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             assert props["statuses"]["default"] == ["waiting_for_approval", "completed", "failed", "cancelled"]
             assert "default" not in props["timeout_sec"]
             assert "get_cli_task" in tool.description
+            if mode == "a":
+                receipt = await self.call(ctx, types.CallToolRequestParams(
+                    name="accept_cli_task_notice", arguments={"event_id": "v1:task_123:42", "attempt_id": "att_02"},
+                ))
+                assert receipt.is_error and "wait_cli_task" in receipt.content[0].text
 
             async def call(**options):
                 return await self.call(ctx, types.CallToolRequestParams(
@@ -915,7 +902,8 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
                 opened = await ui("open_harness_ui", notify_after_merge=notify_after_merge)
                 assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
                 assert opened.structured_content["load_brief"] is True
-                assert opened.structured_content["notify_after_merge"] is notify_after_merge
+                assert "notify_after_merge" not in opened.structured_content
+                assert "wait_cli_task" in opened.content[0].text
 
             opened = await ui("open_harness_ui", watch=True)
             assert opened.structured_content["task"] == {"task_id": tid, "status": "queued"}
@@ -924,11 +912,17 @@ def test_wait_cli_task_memory_server(api, tmp_path, monkeypatch, mode, cli_only)
             assert "notify_after_merge" not in opened.structured_content
 
             legacy_poll = await ui("app_watch_task", watch_id="legacy", client_id="pane-A")
-            assert legacy_poll.structured_content["accepted"] is False
+            assert legacy_poll.structured_content == {"task_id": tid, "status": "queued", "accepted": False}
+            assert "wait_cli_task" in opened.content[0].text
+            dashboard = await ui("open_harness_ui", watch=True, view="dashboard")
+            assert dashboard.structured_content["view"] == "dashboard"
+            assert "wait_cli_task" in dashboard.content[0].text
             await timed_wait(150, watch_id="legacy")
             matched = json.loads((await call(watch_id="legacy", statuses=["queued"])).content[0].text)
             assert matched["task"]["status"] == "queued" and not matched["timed_out"]
             engine.set_cli_waiting_approval(tid, "edit", ["file"], "stat", DIFF)
+            pending_poll = await ui("app_watch_task", client_id="pane-B")
+            assert pending_poll.structured_content == {"task_id": tid, "status": "waiting_for_approval", "accepted": False}
             ready = json.loads((await call(watch_id="legacy")).content[0].text)
             assert ready["task"]["status"] == "waiting_for_approval" and not ready["timed_out"]
             assert "background_wait" not in ready
@@ -1249,9 +1243,13 @@ def test_approval_api_include_diff_zero_and_source_allowlist(api):
     code_bad, _, _ = request("POST", "/api/approve", bad_body)
     assert code_bad == 400
 
-    # Allow mcp_app_ui source and forward to dispatcher
+    pane = {"task_id": tid, "approval_id": aid, "decision": "approve", "source": "mcp_app_ui"}
+    code, _, raw = request("POST", "/api/approve", json.dumps(pane).encode())
+    assert code == 400 and "刷新 Ajia Harness 侧边栏" in json.loads(raw)["error"]
+    state.dispatcher.resolve_approval.assert_not_called()
+
     state.dispatcher.resolve_approval.return_value = (True, task)
-    good_body = json.dumps({"task_id": tid, "approval_id": aid, "decision": "approve", "source": "mcp_app_ui"}).encode()
+    good_body = json.dumps({**pane, "protocol_version": 2}).encode()
     code_ok, _, _ = request("POST", "/api/approve", good_body)
     assert code_ok == 200
     assert state.dispatcher.resolve_approval.call_args.kwargs["source"] == "mcp_app_ui"

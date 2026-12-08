@@ -658,6 +658,8 @@ def test_daemon_rollback_validates_payload_and_dispatches_only_rework(harness, m
         code, body = memory_request(state, path, json.dumps(invalid).encode())
         assert code == 400 and body["ok"] is False and body["error"]
     assert memory_request(state, path, b"{")[0] == 400
+    code, body = memory_request(state, path, json.dumps({**rollback, "source": "mcp_app_ui"}).encode())
+    assert code == 400 and "刷新 Ajia Harness 侧边栏" in body["error"]
     assert h.engine.get_task(tid) == task
     code, body = memory_request(state, path, json.dumps(rollback).encode())
     assert code == 200 and body["ok"] and body["task"]["status"] == "waiting_for_approval"
@@ -665,7 +667,7 @@ def test_daemon_rollback_validates_payload_and_dispatches_only_rework(harness, m
     assert_round_one(h, wt, task["rounds"][0]["snapshot"])
     poll.assert_not_called()
 
-    rollback.update(mode="rework", steer_note="check again", source="mcp_app_ui")
+    rollback.update(mode="rework", steer_note="check again", source="mcp_app_ui", protocol_version=2)
     code, body = memory_request(state, path, json.dumps(rollback).encode())
     assert code == 200 and body["task"]["status"] == "queued"
     assert body["task"]["events"][-1]["data"]["source"] == "mcp_app_ui"
@@ -721,15 +723,17 @@ def test_mcp_app_only_rollback_dispatch_in_memory(harness, monkeypatch, mode):
             assert tool.input_schema["required"] == ["task_id", "target_round", "mode"]
             assert tool.input_schema["properties"]["target_round"]["minimum"] == 1
 
-            async def call(round_num):
+            async def call(round_num, **protocol):
                 return await self.call(ctx, types.CallToolRequestParams(
                     name=tool.name,
                     arguments={"task_id": tid, "target_round": round_num, "mode": "rework", "steer_note": "from app",
-                               "request_id": "app-retry", "expected_event_seq": task["last_event_seq"]},
+                               "request_id": "app-retry", "expected_event_seq": task["last_event_seq"], **protocol},
                 ))
 
-            assert (await call(True)).is_error
-            response = await call(1)
+            stale = await call(1)
+            assert stale.is_error and "刷新 Ajia Harness 侧边栏" in stale.structured_content["error"]
+            assert (await call(True, protocol_version=2)).is_error
+            response = await call(1, protocol_version=2)
             assert not response.is_error, response.content
             result = response.structured_content
             assert result["ok"] and result["task"]["status"] == "queued"
@@ -737,7 +741,7 @@ def test_mcp_app_only_rollback_dispatch_in_memory(harness, monkeypatch, mode):
             assert event["data"]["source"] == "mcp_app_ui"
             assert event["data"]["request_id"] == "app-retry"
             assert "from app" in event["data"]["instruction"]
-            assert (await call(1)).structured_content == result
+            assert (await call(1, protocol_version=2)).structured_content == result
 
     monkeypatch.setattr(server, "Server", MemoryServer)
     assert anyio.run(server.run_server, mode, "http://memory", h.tmp / "logs") == 0

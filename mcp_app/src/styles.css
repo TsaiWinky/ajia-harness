@@ -466,21 +466,6 @@ button, input, textarea, select {
   background: var(--danger-bg);
 }
 
-.checkbox-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--secondary-text);
-  font-size: 13px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.checkbox-label input {
-  margin: 0;
-  accent-color: var(--info-text);
-}
-
 .alert {
   display: flex;
   flex-wrap: wrap;
@@ -1365,10 +1350,6 @@ button, input, textarea, select {
   gap: 8px;
 }
 
-.decision-actions .checkbox-label {
-  margin-inline-start: auto;
-}
-
 .review-gate-warning {
   border-inline-start-width: 4px;
   font-weight: 650;
@@ -2242,7 +2223,6 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
   .pr-tabs { margin-top: -10px; }
   .card:where(:not(.task-card)) { padding: 10px; }
   .top-bar-left { flex-basis: 100%; }
-  .decision-actions .checkbox-label { margin-inline-start: 0; }
   .check-summary { flex-wrap: wrap; gap: 4px 7px; }
   .history-row {
     column-gap: 8px;

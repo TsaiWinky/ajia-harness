@@ -145,8 +145,6 @@ export interface BriefViewState {
   showRawEvents: boolean;
   reworkOpen: boolean;
   steerDraft: string;
-  notifyAfterMerge: boolean;
-  notifyAfterIntervention: boolean;
   rejectArmed: boolean;
   skipReviewApprovalId: string | null;
   rollbackAction: "rework" | "prepare_approval" | null;
@@ -162,24 +160,11 @@ export interface BriefViewState {
   diffState: LazyDiffState | null;
 }
 
-interface NotifyPrefs {
-  notifyAfterMerge?: boolean;
-  notifyAfterMergeHint?: boolean;
-  notifyAfterIntervention?: boolean;
-}
-
-const paneNotifyPrefs = new Map<string, NotifyPrefs>();
-
 export function createBriefViewState(
   taskId: string,
   payload: BriefPayload | null,
   inlineMode: boolean
 ): BriefViewState {
-  const prefs = paneNotifyPrefs.get(taskId) ?? {};
-  if (typeof payload?.notify_after_merge === "boolean") {
-    prefs.notifyAfterMergeHint = payload.notify_after_merge;
-    paneNotifyPrefs.set(taskId, prefs);
-  }
   return {
     taskId,
     payload,
@@ -193,8 +178,6 @@ export function createBriefViewState(
     showRawEvents: false,
     reworkOpen: false,
     steerDraft: "",
-    notifyAfterMerge: prefs.notifyAfterMerge ?? prefs.notifyAfterMergeHint ?? true,
-    notifyAfterIntervention: prefs.notifyAfterIntervention ?? true,
     rejectArmed: false,
     skipReviewApprovalId: null,
     rollbackAction: null,
@@ -897,8 +880,6 @@ function renderChecksCard(
 }
 
 export interface BriefCallbacks {
-  watching: boolean;
-  onToggleWatch: () => void;
   rpc: HarnessRpc;
   host: HostBridge;
   onBackToDashboard: () => void;
@@ -906,22 +887,8 @@ export interface BriefCallbacks {
   onRerender: () => void;
 }
 
-function renderNotifyToggle(state: BriefViewState, forIntervention = false): HTMLElement {
-  const field = forIntervention ? "notifyAfterIntervention" : "notifyAfterMerge";
-  const label = el("label", "checkbox-label");
-  const checkbox = el("input");
-  checkbox.type = "checkbox";
-  checkbox.checked = state[field];
-  checkbox.addEventListener("change", () => {
-    state[field] = checkbox.checked;
-    paneNotifyPrefs.set(state.taskId, { ...paneNotifyPrefs.get(state.taskId), [field]: checkbox.checked });
-  });
-  label.append(checkbox, document.createTextNode(forIntervention ? "操作后通知主对话" : "合入后通知主对话继续"));
-  return label;
-}
-
 function renderRollbackActions(
-  task: TaskRecord & { last_event_seq?: number }, round: number, isPending: boolean, state: BriefViewState, cb: BriefCallbacks
+  task: TaskRecord & { last_event_seq?: number }, round: number, state: BriefViewState, cb: BriefCallbacks
 ): HTMLElement {
   const submit = async (mode: "rework" | "prepare_approval") => {
     if (state.submitting) return;
@@ -957,17 +924,6 @@ function renderRollbackActions(
         : `已恢复 R${round} 快照并生成新审批单。`;
       state.feedback = { tone: "ok", text: outcome };
       await cb.onRefresh();
-      if (state.notifyAfterIntervention && cb.host.canMessage()) {
-        try {
-          const followup = mode === "rework" ? "请使用 wait_cli_task 跟进新轮次。" : "请在任务简报中查看新审批单。";
-          const notified = await cb.host.sendConversationMessage(
-            `[Ajia Harness] 任务 ${task.task_id}（${task.label}）${outcome}${followup}`
-          );
-          if (notified) state.feedback = { tone: "ok", text: outcome + " 已通知主对话。" };
-        } catch {
-          // A host notification does not affect the restored worktree.
-        }
-      }
     } catch (err) {
       state.feedback = { tone: "danger", text: `回退调用异常：${String(err)}` };
     } finally {
@@ -1009,7 +965,6 @@ function renderRollbackActions(
     }
   });
   prepare.id = "checkpoint-prepare";
-  if (!isPending && cb.host.canMessage()) actions.appendChild(renderNotifyToggle(state, true));
 
   if (reworkOpen) {
     const drawer = card.appendChild(el("div", "rework-drawer"));
@@ -1173,26 +1128,8 @@ function renderPendingApproval(
         state.steerDraft = "";
         state.submittingPhase = "settled";
         state.settledFeedback = { tone: decision === "reject" ? "warn" : "ok", text: outcome };
+        state.feedback = { tone: "ok", text: outcome };
         cb.onRerender();
-        let notified = false;
-        if ((decision === "approve" ? state.notifyAfterMerge : state.notifyAfterIntervention) && cb.host.canMessage()) {
-          const taskLabel = `任务 ${task.task_id}（${task.label}）`;
-          const chatMsg = {
-            approve: `已批准并合并${taskLabel}，请继续后续步骤。`,
-            rework: `已将${taskLabel}打回返工（指引：${cleanNote.slice(0, 120)}），请使用 wait_cli_task 跟进新轮次。`,
-            reject: `已否定并丢弃${taskLabel}的工作树变更，请确认下一步方案。`,
-            continue_review: `已放行${taskLabel}，请使用 wait_cli_task 跟进后台验证与 AI Reviewer 审查。`,
-          }[decision];
-          try {
-            notified = await cb.host.sendConversationMessage(`[Ajia Harness] ${chatMsg}`);
-          } catch {
-            notified = false;
-          }
-        }
-        state.feedback = {
-          tone: "ok",
-          text: outcome + (notified ? " 已通知主对话继续。" : ""),
-        };
       }
       clearSubmission();
       state.animateResolved = settled;
@@ -1247,10 +1184,6 @@ function renderPendingApproval(
     state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃", icons.x);
   rejectBtn.addEventListener("click", () => void submitDecision("reject"));
   actions.appendChild(rejectBtn);
-
-  if (cb.host.canMessage()) {
-    actions.appendChild(renderNotifyToggle(state, state.reworkOpen || state.rejectArmed));
-  }
 
   if (state.reworkOpen) {
     const drawer = spot.appendChild(el("div", "rework-drawer"));
@@ -1695,14 +1628,6 @@ export function renderBriefView(
   refreshBtn.setAttribute("aria-label", "刷新");
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
-  if (isLive && cb.host.canMessage()) {
-    const watch = el("button", "btn btn-sm", cb.watching ? "停止后台等待" : "后台等待");
-    watch.type = "button";
-    watch.title = "保持控制塔打开，任务待审批或结束时通知主对话";
-    watch.setAttribute("aria-pressed", String(cb.watching));
-    watch.addEventListener("click", cb.onToggleWatch);
-    headerRight.appendChild(watch);
-  }
   headerRight.appendChild(refreshBtn);
 
   // Active model context attachment banner
@@ -1823,7 +1748,7 @@ export function renderBriefView(
   if (active.checkpoint_ref && task.worktree_path && task.worktree_exists &&
       ["waiting_for_approval", "failed", "cancelled"].includes(task.status) &&
       (!isCurrent || task.status !== "waiting_for_approval")) {
-    summaryCard.appendChild(renderRollbackActions(task, active.round, isPending, state, cb));
+    summaryCard.appendChild(renderRollbackActions(task, active.round, state, cb));
   }
   const flow = summaryCard.appendChild(el("div", "brief-section brief-flow"));
   flow.appendChild(renderPipeline(task, approval, round));

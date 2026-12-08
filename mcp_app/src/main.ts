@@ -8,7 +8,6 @@ import {
   applyHostStyleVariables,
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
-import { TaskWatches } from "./task_watch";
 import { HostBridge } from "./host";
 import { el, formatDuration } from "./markdown";
 import { HttpDaemonRpc, McpAppRpc, type HarnessRpc } from "./rpc";
@@ -71,21 +70,6 @@ const app = standaloneWeb ? null : new App({ name: "Ajia Harness", version: "0.3
 const appRpc = app ? new McpAppRpc(app) : null;
 const rpc: HarnessRpc = appRpc ?? new HttpDaemonRpc();
 const host = new HostBridge(app);
-const watches = appRpc && new TaskWatches(appRpc, host, (taskId, error) => {
-  if (mode !== "brief" || briefState?.taskId !== taskId) return;
-  if (error) briefState.feedback = { tone: "warn", text: error };
-  render();
-});
-let lastWatchReceipt: string | undefined;
-
-function armPaneWatch(payload?: BriefPayload | null) {
-  const id = payload?.watch_id;
-  const taskId = payload?.task?.task_id;
-  if (!connected || !id || !taskId || id === lastWatchReceipt || !host.canMessage()) return;
-  lastWatchReceipt = id;
-  watches?.start(taskId, id);
-}
-
 function syncWebUrl(nextUrl: string, replace = false): void {
   if (!standaloneWeb || !window.history) return;
   const current = `${window.location?.pathname || "/"}${window.location?.search || ""}`;
@@ -329,11 +313,6 @@ function render() {
     renderBriefView(root, state, {
       rpc,
       host,
-      watching: watches?.has(state.taskId) ?? false,
-      onToggleWatch: () => {
-        if (watches?.has(state.taskId)) watches.stop(state.taskId);
-        else watches?.start(state.taskId);
-      },
       onBackToDashboard: () => {
         switchView("dashboard");
         syncWebUrl("/");
@@ -430,7 +409,6 @@ function handleStructuredPayload(raw: Record<string, unknown>): boolean {
     briefState = createBriefViewState(tid, bp, view === "inline");
     briefState.goalExpanded = goalExpanded;
     render();
-    armPaneWatch(bp);
     if (connected && bp.load_brief && tid) void refreshBrief(true);
     return true;
   }
@@ -574,7 +552,6 @@ function wireMcpHost(mcpApp: App) {
     connected = false;
     stopTimers();
     clearDashboardFallback();
-    try { await watches?.handBack(); } catch { /* The host may already be disconnected. */ }
     return {};
   };
   mcpApp.onhostcontextchanged = applyHostContext;
@@ -628,7 +605,6 @@ async function boot() {
     await app.connect();
     connected = true;
     applyHostContext(app.getHostContext());
-    armPaneWatch(briefState?.payload);
     if (briefState?.payload?.load_brief) void refreshBrief(true);
     syncTimers();
     scheduleDashboardFallback();

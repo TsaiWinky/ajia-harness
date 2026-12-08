@@ -43,10 +43,11 @@ LOG_DIR = get_log_dir()
 WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
 INITIAL_WAIT_SEC = 25
 LONG_WAIT_SEC = 150
+PANE_PROTOCOL_VERSION = 2
 
 
 _DELIVERY_SECRET_FIELDS = {
-    "origin_binding_ticket", "delivery_token", "claim_token", "x-harness-delivery-token",
+    "origin_binding_ticket", "notice_receipt_ticket", "delivery_token", "claim_token", "x-harness-delivery-token",
 }
 
 
@@ -253,14 +254,20 @@ def _ensure_local_daemon(daemon_url: str, log_dir: Path) -> tuple[bool, str | No
     return False, None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                timeout: float = 15.0, *, headers: dict[str, str] | None = None,
                _allow_auto_start: bool = True) -> tuple[int, dict[str, Any]]:
     bound_submit = method == "POST" and payload is not None and payload.get("origin_binding_ticket") is not None
-    if bound_submit:
+    receipt_submit = method == "POST" and payload is not None and "notice_receipt_ticket" in payload
+    if bound_submit or receipt_submit:
         parsed = urlparse(url)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
-            return 400, {"error": "Origin binding requires a local Mode B daemon"}
+            return 400, {"error": "Delivery credentials require a local Mode B daemon"}
     if _AUTO_START_CONFIG is not None and _DAEMON_CONFLICT_ERROR is not None:
         auto_url, auto_log_dir = _AUTO_START_CONFIG
         if url.startswith(auto_url.rstrip("/")):
@@ -290,9 +297,9 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     urlopen = urllib.request.urlopen
-    if bound_submit:
-        # A binding credential is for the local daemon only, even with a configured HTTP proxy.
-        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    if bound_submit or receipt_submit:
+        # Use a direct local connection even with a configured proxy or redirect.
+        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
     try:
         with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -438,6 +445,27 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="accept_cli_task_notice",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+            ),
+            description=(
+                "Acknowledge an Ajia Harness notice injected into this conversation. Pass the event_id and attempt_id "
+                "from the notice. The trusted host hook supplies the receipt credentials. Read the current task "
+                "state after acceptance."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "event_id": {"type": "string"},
+                    "attempt_id": {"type": "string"},
+                    "origin_conversation_id": {"type": "string", "description": "Reserved for the trusted host hook."},
+                    "notice_receipt_ticket": {"type": "string", "description": "Reserved for the trusted host hook."},
+                },
+                "required": ["event_id", "attempt_id"],
+            },
+        ),
+        types.Tool(
             name="wait_cli_task",
             annotations=types.ToolAnnotations(
                 readOnlyHint=True,
@@ -451,7 +479,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "get_cli_task with scheduled wakeups. "
                 f"{wait_timeout_description} "
                 "Continue with after_seq=last_event_seq after a timeout. "
-                "Returns status, decision and recent state changes."
+                "Returns status, decision and recent state changes. Queries do not acknowledge notices."
             ),
             inputSchema={
                 "type": "object",
@@ -535,6 +563,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             description=(
                 "提交由任务引擎管理的异步本地 CLI 编码任务。"
                 "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
+                "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。"
             ),
             inputSchema={
                 "type": "object",
@@ -672,7 +701,8 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             title="Ajia Harness",
             description=(
                 "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App "
-                "(supports side pane aux_pane and global full-page view)."
+                "(supports side pane aux_pane and global full-page view). "
+                "Opens a view immediately. Use wait_cli_task for read-only progress queries."
             ),
             inputSchema={
                 "type": "object",
@@ -681,11 +711,11 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
                     "watch": {
                         "type": "boolean",
-                        "description": "Legacy option to open the compact task brief.",
+                        "description": "Legacy option to open a compact brief. Use wait_cli_task to follow progress.",
                     },
                     "notify_after_merge": {
                         "type": "boolean",
-                        "description": "Merge notification is enabled by default in the pane. Pass false for a quiet final merge.",
+                        "description": "Legacy option accepted for compatibility. Notices are routed by the daemon.",
                     },
                 },
             },
@@ -694,12 +724,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         types.Tool(
             name="app_watch_task",
             annotations=types.ToolAnnotations(
-                readOnlyHint=False,
+                readOnlyHint=True,
                 destructiveHint=False,
                 idempotentHint=True,
                 openWorldHint=False,
             ),
-            description="App-only: read a watched task's status and acknowledge a message-capable pane.",
+            description="App-only: read compact task status. Pane notification claims have been retired.",
             inputSchema={"type": "object", "properties": {
                 "task_id": {"type": "string"}, "watch_id": {"type": "string"},
                 "client_id": {"type": "string", "minLength": 1},
@@ -784,6 +814,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "protocol_version": {"type": "integer", "description": "Required from current MCP Apps. Use 2."},
                     "task_id": {"type": "string"},
                     "approval_id": {"type": "string"},
                     "decision": {"type": "string", "enum": ["approve", "reject", "rework", "continue_review"]},
@@ -808,6 +839,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "protocol_version": {"type": "integer", "description": "Required from current MCP Apps. Use 2."},
                     "task_id": {"type": "string"},
                     "target_round": {"type": "integer", "minimum": 1},
                     "mode": {"type": "string", "enum": ["rework", "prepare_approval"]},
@@ -902,11 +934,11 @@ async def run_server(
     engine: TaskEngine | None = TaskEngine(mode="mode_a_inproc") if mode == "a" else None
     dispatcher: CliTaskDispatcher | None = CliTaskDispatcher(engine=engine) if engine is not None else None
 
-    async def watch_status(tid: str) -> tuple[int, dict[str, Any]]:
+    async def task_status(tid: str) -> tuple[int, dict[str, Any]]:
         if engine is None:
             return await anyio.to_thread.run_sync(
                 _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/status")
-        state = engine.get_watch_status(tid)
+        state = engine.get_task_status(tid)
         return (200, state) if state else (404, {"error": "Task not found"})
 
     @asynccontextmanager
@@ -972,6 +1004,8 @@ async def run_server(
                         elif name == "wait_cli_task":
                             body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
                 result = body if detail == "full" else summarize_tool_result(name, body)
+                if name == "start_cli_task":
+                    result = {**result, "conversation_delivery_bound": body.get("conversation_delivery_bound", False)}
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 return _text_result({"error": f"Invalid response for {name}: {exc}"}, is_error=True)
             return _text_result(result, compact=detail != "full")
@@ -990,6 +1024,20 @@ async def run_server(
             progress_token=progress_token,
             args=args,
         )
+
+        if name == "accept_cli_task_notice":
+            if engine is not None:
+                return _text_result({"error": "Notice receipts require Mode B. Use wait_cli_task in Mode A."}, is_error=True)
+            fields = ("event_id", "attempt_id", "origin_conversation_id", "notice_receipt_ticket")
+            if any(not isinstance(args.get(key), str) or not args[key].strip() for key in fields):
+                return _text_result({"error": "A notice and trusted Hook receipt credentials are required."}, is_error=True)
+            payload = {key: args[key] for key in fields}
+            payload["conversation_id"] = payload.pop("origin_conversation_id")
+            code, body = await anyio.to_thread.run_sync(partial(
+                _http_json, "POST", f"{daemon_url}/internal/outbox/accept-notice", payload, timeout=3.0,
+                _allow_auto_start=False,
+            ))
+            return _text_result(body, is_error=code >= 400, structured=body)
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
@@ -1024,6 +1072,11 @@ async def run_server(
 
         if name in {"open_harness_ui", *APP_ONLY_TOOLS}:
             mode_tag = "a_inproc" if engine is not None else "b_adapter"
+            if name in {"app_resolve_approval", "app_rollback_round"} and (
+                type(args.get("protocol_version")) is not int or args["protocol_version"] != PANE_PROTOCOL_VERSION
+            ):
+                payload = {"mode": mode_tag, "ok": False, "error": "请刷新 Ajia Harness 侧边栏后重试。"}
+                return _text_result(payload, is_error=True, structured=payload)
 
             def daemon_error_payload(view: str, code: int, body: dict[str, Any]) -> dict[str, Any]:
                 return {
@@ -1107,14 +1160,12 @@ async def run_server(
             if name == "open_harness_ui":
                 tid_opt = args.get("task_id")
                 req_view = args.get("view")
-                notify_after_merge = args.get("notify_after_merge")
-                if args.get("watch") and (not isinstance(tid_opt, str) or not tid_opt.strip() or req_view == "dashboard"):
-                    return _text_result({"error": "watch requires a task brief and task_id"}, is_error=True)
+                legacy = "watch" in args or "notify_after_merge" in args
                 if isinstance(tid_opt, str) and tid_opt.strip() and req_view != "dashboard":
-                    if args.get("watch") or isinstance(notify_after_merge, bool):
+                    if legacy:
                         # The host may discard large UI tool results. Send the compact
                         # result and let the pane load its brief separately.
-                        code_u, state = await watch_status(tid_opt.strip())
+                        code_u, state = await task_status(tid_opt.strip())
                         if code_u == 200:
                             payload_u = {"view": "brief", "task": state, "load_brief": True}
                         elif code_u >= 400:
@@ -1128,12 +1179,6 @@ async def run_server(
                         if code_u < 400
                         else f"Ajia Harness UI error ({code_u}): {payload_u.get('error', 'unknown')}"
                     )
-                    if code_u < 400:
-                        if isinstance(notify_after_merge, bool):
-                            payload_u["notify_after_merge"] = notify_after_merge
-                        if args.get("watch") is True:
-                            status = payload_u["task"]["status"]
-                            summary += f" Status: {status}."
                 else:
                     code_u, payload_u = await _fetch_dashboard()
                     counts = payload_u.get("counts") or {}
@@ -1144,6 +1189,8 @@ async def run_server(
                         if code_u < 400
                         else f"Ajia Harness UI daemon {daemon_state} ({code_u}): {payload_u.get('error', 'unknown')}"
                     )
+                if code_u < 400 and legacy:
+                    summary += " Use wait_cli_task to follow task progress."
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=summary)],
                     structured_content=payload_u,
@@ -1152,23 +1199,8 @@ async def run_server(
 
             if name == "app_watch_task":
                 tid = str(args["task_id"])
-                client_id = args.get("client_id")
-                if "watch_id" in args:
-                    if args.get("release"):
-                        return _text_result({})
-                    denied = {"task_id": tid, "accepted": False}
-                    return _text_result(denied, structured=denied)
-                code_w, body_w = await watch_status(tid)
-                if client_id and code_w == 200 and body_w.get("status") in WATCH_STATUSES:
-                    if engine is None:
-                        code_w, body_w = await anyio.to_thread.run_sync(partial(
-                            _http_json, "POST", f"{daemon_url}/tasks/{quote(tid, safe='')}/watch-notice",
-                            {"client_id": client_id}, headers=_approval_headers()))
-                    else:
-                        claimed = engine.claim_watch_notice(tid, client_id)
-                        code_w, body_w = (200, claimed) if claimed else (404, {"error": "Task not found"})
-                if code_w == 404:
-                    body_w["missing"] = True
+                code_w, status = await task_status(tid)
+                body_w = {**status, "accepted": False}
                 return _text_result(body_w, is_error=code_w >= 400, structured=body_w)
 
             if name == "app_list_tasks":
@@ -1282,6 +1314,7 @@ async def run_server(
                             "decision": decision,
                             "steer_note": steer_note,
                             "source": "mcp_app_ui",
+                            "protocol_version": PANE_PROTOCOL_VERSION,
                             **subject_args,
                         },
                         headers=_approval_headers(),
@@ -1318,6 +1351,7 @@ async def run_server(
                     code, body = await anyio.to_thread.run_sync(partial(
                         _http_json, "POST", f"{daemon_url}/api/tasks/{quote(tid, safe='')}/rollback",
                         {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note, "source": source,
+                         "protocol_version": PANE_PROTOCOL_VERSION,
                          "request_id": request_id, "expected_event_seq": expected_seq},
                         timeout=120.0,
                         headers=_approval_headers(),

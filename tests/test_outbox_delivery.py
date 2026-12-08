@@ -17,6 +17,7 @@ from mcp import ClientSession
 import pytest
 
 from test_approval_api import in_memory_requests
+from test_hook_scripts import hook, tool_input
 from ajia_harness import daemon, server, task_engine
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
 from ajia_harness.task_engine import BINDING_TTL_SEC, OUTBOX_LEASE_SEC, StateCommitError, TaskEngine
@@ -133,6 +134,7 @@ def test_daemon_refuses_shared_state_before_loading_or_rotating_credentials(tmp_
     monkeypatch.setattr(daemon.signal, "signal", Mock())
     assert daemon.main() == 0
     before_restart = credentials.read_bytes()
+    assert json.loads(before_restart)["daemon_url"] == "http://127.0.0.1:19001"
     fake_server.assert_called_once()
     with pytest.raises(StateCommitError, match="stopped"):
         engines[0].start_task()
@@ -550,11 +552,80 @@ def test_restart_receipt_and_intent_dedup_with_prune(harness, monkeypatch):
     assert harness.delivery("accept-notice", notice) == result
 
 
+def test_receipt_ticket_is_local_scoped_and_short_lived(harness, monkeypatch):
+    tid = harness.start()
+    assert harness.engine.complete_cli_task(tid)[0]
+    code, claimed = harness.delivery("claim", {"conversation_id": "A", "invocation_num": 8})
+    assert code == 200
+    event = claimed["event"]
+    assert harness.entries(tid)[0]["hook_invocations"] == {event["attempt_id"]: 8}
+    assert "hook_invocations" not in event
+    notice = harness.notice(event, attempt_id=event["attempt_id"])
+    sign_path = daemon.OUTBOX_PREFIX + "notice-ticket"
+    accept_path = daemon.OUTBOX_PREFIX + "accept-notice"
+    before = harness.path.read_bytes()
+    assert harness.post(sign_path, notice, {"X-Approval-Token": "approver"})[0] == 403
+    assert harness.delivery("notice-ticket", notice, "sidecar")[0] == 403
+    assert harness.delivery("notice-ticket", notice | {"conversation_id": "B"})[0] == 404
+    assert harness.delivery("notice-ticket", notice | {"attempt_id": "unknown"})[0] == 409
+    assert harness.post(accept_path, notice, {"X-Approval-Token": "approver"})[0] == 403
+    assert harness.delivery("claim", {"conversation_id": "A", "invocation_num": True})[0] == 400
+
+    monkeypatch.setattr(daemon.time, "monotonic", harness.clock)
+    code, signed = harness.delivery("notice-ticket", notice)
+    assert code == 200
+    with_ticket = notice | signed
+    for tampered in ({"conversation_id": "B"}, {"attempt_id": "att_other"}, {"event_id": "v1:task_other:1"},
+                     {"notice_receipt_ticket": "forgery"}):
+        assert harness.post(accept_path, with_ticket | tampered)[0] == 403
+    assert harness.path.read_bytes() == before
+    harness.clock.advance(daemon.NOTICE_TICKET_TTL_SEC)
+    assert harness.post(accept_path, with_ticket)[0] == 403
+    assert harness.path.read_bytes() == before
+
+    _, renewed = harness.delivery("notice-ticket", notice)
+    harness.restart()
+    assert harness.post(accept_path, notice | renewed)[0] == 403
+    assert harness.path.read_bytes() == before
+
+
+def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(harness):
+    class HookClient:
+        def post(self, action, data):
+            status, result = harness.delivery(action, data)
+            return result if status == 200 else {}
+
+    tid = harness.start()
+    assert harness.engine.complete_cli_task(tid)[0]
+    assert hook.handle("PreInvocation", {"conversationId": "B", "invocationNum": 1}, HookClient) == {}
+    initial = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 1}, HookClient)
+    first, = harness.entries(tid)
+    assert first["state"] == "claimed" and first["receipt"] is None
+    assert first["attempt_id"] in json.dumps(initial)
+    assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 2}, HookClient) == {}
+
+    harness.clock.advance(OUTBOX_LEASE_SEC)
+    recovered = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 3}, HookClient)
+    latest, = harness.entries(tid)
+    assert latest["event_id"] == first["event_id"] and latest["attempt_id"] != first["attempt_id"]
+    assert latest["attempt_id"] in json.dumps(recovered)
+    assert latest["hook_invocations"] == {first["attempt_id"]: 1, latest["attempt_id"]: 3}
+    ids = {key: latest[key] for key in ("event_id", "attempt_id")}
+    assert hook.handle("PreToolUse", tool_input("accept_cli_task_notice", ids, conversation="B"), HookClient) == {
+        "decision": "allow",
+    }
+    acceptance = hook.handle("PreToolUse", tool_input("accept_cli_task_notice", ids), HookClient)
+    ticket = acceptance["overwrite"]["Arguments"]["notice_receipt_ticket"]
+    assert harness.post(daemon.OUTBOX_PREFIX + "accept-notice",
+                        {"conversation_id": "A", "notice_receipt_ticket": ticket, **ids})[0] == 200
+    assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 4}, HookClient) == {}
+
+
 def test_mode_b_mcp_forwarding_redaction_and_cross_conversation_reads(harness, tmp_path, monkeypatch):
     args = {"prompt": "original prompt", "repo_root": ".", "sandbox": "workspace-write", "allowed_paths": ["x"]}
     ticket = harness.ticket(args)
 
-    def http(method, url, payload=None, timeout=15, *, headers=None):
+    def http(method, url, payload=None, timeout=15, *, headers=None, _allow_auto_start=True):
         parsed = urlsplit(url)
         path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         body = json.dumps(payload).encode() if payload else b""
@@ -582,7 +653,9 @@ def test_mode_b_mcp_forwarding_redaction_and_cross_conversation_reads(harness, t
                         args, origin_conversation_id="A", origin_binding_ticket=ticket, detail="full",
                     ))
                     assert not result.is_error
-                    tid = json.loads(result.content[0].text)["task"]["task_id"]
+                    started = json.loads(result.content[0].text)
+                    assert started["conversation_delivery_bound"] is True
+                    tid = started["task"]["task_id"]
                     assert harness.engine.complete_cli_task(tid)[0]
                     before = harness.path.read_bytes()
                     cursor = harness.engine.get_task(tid)["last_event_seq"]
@@ -599,16 +672,41 @@ def test_mode_b_mcp_forwarding_redaction_and_cross_conversation_reads(harness, t
                     assert harness.path.read_bytes() == before
                     assert harness.entries(tid)[0]["state"] == "pending"
                     assert harness.claim("B") is None
-                    assert harness.claim()["task_id"] == tid
+                    event = harness.claim()
+                    assert event["task_id"] == tid
+                    ids = {key: event[key] for key in ("event_id", "attempt_id")}
+                    code, signed = harness.delivery("notice-ticket", {"conversation_id": "A", **ids})
+                    assert code == 200
+                    receipt_ticket = signed["notice_receipt_ticket"]
+                    before = harness.path.read_bytes()
+                    for denied in (ids, ids | signed | {"origin_conversation_id": "B"},
+                                   ids | {"origin_conversation_id": "A", "notice_receipt_ticket": "fake-mcp-ticket"}):
+                        assert (await session.call_tool("accept_cli_task_notice", denied)).is_error
+                        assert harness.path.read_bytes() == before
+                    accepted = await session.call_tool("accept_cli_task_notice", ids | signed | {"origin_conversation_id": "A"})
+                    assert not accepted.is_error
+                    receipt = accepted.structured_content["receipt"]
+                    assert receipt["event_id"] == event["event_id"]
+                    assert receipt["intent"]["task_id"] == tid and receipt["intent"]["state"] == "pending"
+                    entry, = harness.entries(tid)
+                    assert entry["receipt"] == receipt and entry["state"] == "acked"
+                    assert entry["ack_evidence"] == event["attempt_id"]
+                    before = harness.path.read_bytes()
+                    retry = await session.call_tool("accept_cli_task_notice", ids | signed | {"origin_conversation_id": "A"})
+                    assert not retry.is_error and retry.structured_content == accepted.structured_content
+                    assert harness.path.read_bytes() == before
+                    assert harness.claim() is None
+                    return receipt_ticket
 
     monkeypatch.setattr(server, "_http_json", http)
     monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
     monkeypatch.setattr(server.signal, "signal", Mock())
-    anyio.run(run)
+    receipt_ticket = anyio.run(run)
 
     for file in (tmp_path / "protocol_mode_b.jsonl", tmp_path / "lifecycle_mode_b.log"):
         contents = file.read_text()
         assert ticket not in contents and "origin_binding_ticket" not in contents
+        assert receipt_ticket not in contents and "fake-mcp-ticket" not in contents and "notice_receipt_ticket" not in contents
         assert "original prompt" in contents and "allowed_paths" in contents
 
 
@@ -623,3 +721,13 @@ def test_bound_submission_requires_local_daemon_with_outbox_capability(monkeypat
     fake_urlopen.return_value = health
     assert server._http_json("POST", "http://127.0.0.1/cli-tasks", payload)[0] == 503
     assert fake_urlopen.call_count == 1
+
+
+def test_mcp_receipt_credential_cannot_be_forwarded_to_remote_daemon(monkeypatch):
+    network = Mock()
+    monkeypatch.setattr(server.urllib.request, "urlopen", network)
+    monkeypatch.setattr(server.urllib.request, "build_opener", network)
+    code, _ = server._http_json("POST", "http://other.example/internal/outbox/accept-notice",
+                                {"notice_receipt_ticket": "sensitive"})
+    assert code == 400
+    network.assert_not_called()
