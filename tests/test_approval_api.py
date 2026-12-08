@@ -615,7 +615,7 @@ def test_frontend_briefs_and_mcp_app_in_memory():
     if not node:
         pytest.skip("Node is required to exercise the frontend DOM and MCP host messages")
     result = subprocess.run(
-        [node, "tests/mcp_app_delivery.cjs"], cwd=ROOT, text=True,
+        [node, "web/tests/goals_inline.cjs"], cwd=ROOT, text=True,
         capture_output=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
