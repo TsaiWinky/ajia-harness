@@ -577,6 +577,13 @@ button, input, textarea, select {
   min-height: 32px;
 }
 
+.dashboard-action.locale-toggle {
+  min-width: 34px;
+  padding-inline: 6px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
 .dashboard-action.auto-refresh {
   flex-direction: row;
   border-color: var(--hairline-strong);
@@ -2238,6 +2245,12 @@ button.diff-stat-row:hover { background: var(--surface-hover); }
   .approval-stamp { inset-inline-end: calc(10% + 6px); }
   .approval-stamp svg { width: 74px; height: 74px; }
   .diff-file-chips { flex-basis: 100%; }
+  :root[lang="en"] .dashboard-filters .seg-tab,
+  :root[lang="en"] .decision-actions .btn {
+    padding-inline: 6px;
+    font-size: 12px;
+  }
+  :root[lang="en"] .decision-actions { gap: 5px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -8,7 +8,7 @@ const { descendants, harness } = require('./dom_harness.cjs');
 
 function mcpHarness(bundle, task, {
   hostContext = {}, hostCapabilities = {}, dashboardTasks = [task],
-  clipboard,
+  clipboard, language, storage,
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
   getBrief = () => ({ view: 'brief', task }),
   getDiff = () => ({}),
@@ -76,9 +76,10 @@ function mcpHarness(bundle, task, {
   Object.assign(context, {
     URL, AbortController, TextDecoder, requestAnimationFrame(callback) { frames.push(callback); },
     ResizeObserver: class { observe() {} },
-    navigator: { clipboard },
+    navigator: { clipboard, language },
     console: { ...console, debug() {} },
   });
+  if (storage) context.localStorage = storage;
   const outgoing = [];
   const attachments = [];
   const messages = [];
@@ -2477,13 +2478,13 @@ test('Turning dashboard auto-refresh back on refreshes immediately and resumes p
 
   const toolbarLabels = () => byClass(app.root, 'top-bar-right')[0].children.map(button => button.textContent.trim());
   assert.equal(byClass(byClass(app.root, 'top-bar')[0], 'brand-logo').length, 1);
-  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '']);
+  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '', 'EN']);
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
   const sync = () => app.button('实时同步');
   assert.equal(sync().getAttribute('aria-pressed'), 'true');
   assert.equal(sync().title, '自动刷新已开启');
   sync().fire('click');
-  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '']);
+  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '', 'EN']);
   assert.equal(sync().getAttribute('aria-pressed'), 'false');
   assert.equal(sync().title, '自动刷新已关闭');
   assert.equal(app.intervals.size, 0);
@@ -4756,4 +4757,290 @@ test('A pane does not notify for a receipt returned to an ordinary filtered wait
   assert.deepEqual(app.outgoing, ['app_get_task_brief']);
   assert.equal(app.intervals.size, 0);
   assert.deepEqual(app.messages, []);
+});
+
+function localeStorage(initialValue) {
+  const values = new Map();
+  if (initialValue !== undefined) values.set('ajia-harness-locale', initialValue);
+  return {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  };
+}
+
+const localeToggle = app => byClass(byClass(app.root, 'top-bar-right')[0], 'locale-toggle')[0];
+const documentLang = app => app.document.documentElement.getAttribute('lang');
+
+test('Locale initialization prefers saved settings, then host, then browser, with a Chinese default', async () => {
+  for (const [saved, host, language, expected] of [
+    ['zh', 'en-US', 'en-GB', 'zh-CN'],
+    ['en', 'zh-Hant', 'zh-TW', 'en'],
+    ['es', 'EN-gb', 'zh-TW', 'en'],
+    [undefined, 'zh-Hant', 'en-US', 'zh-CN'],
+    [undefined, 'fr-FR', 'en-CA', 'en'],
+    [undefined, undefined, 'EN-us', 'en'],
+    [undefined, 'english', 'fr-FR', 'zh-CN'],
+    [undefined, undefined, undefined, 'zh-CN'],
+  ]) {
+    const storage = localeStorage(saved);
+    const app = mcpHarness(bundle, {}, { hostContext: host ? { locale: host } : {}, language, storage, dashboardTasks: [] });
+    await app.flush();
+    await app.afterFallbackDelay();
+    assert.equal(documentLang(app), expected, JSON.stringify({ saved, host, language }));
+    assert.equal(localeToggle(app).textContent, expected === 'en' ? '中' : 'EN');
+    assert.equal(storage.getItem('ajia-harness-locale'), saved ?? null);
+  }
+});
+
+test('Host locale updates the app and a manual choice survives blocked storage and later updates', async () => {
+  const denied = () => { throw new Error('Storage blocked'); };
+  const app = mcpHarness(bundle, {}, { storage: { getItem: denied, setItem: denied }, dashboardTasks: [] });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.equal(documentLang(app), 'zh-CN');
+  app.changeHostContext({ locale: 'en-AU' });
+  await app.flush();
+  assert.equal(documentLang(app), 'en');
+  assert.equal(app.document.title, 'Ajia Harness Control Tower');
+  localeToggle(app).fire('click');
+  app.changeHostContext({ locale: 'en-CA' });
+  await app.flush();
+  assert.equal(documentLang(app), 'zh-CN');
+  assert.equal(app.document.title, 'Ajia Harness 控制塔');
+});
+
+test('Review summaries use the values quoted for each round in Chinese and English', async () => {
+  const r1 = 'R1 reported verdict="rework", risk_level="high", tests_passed=false.';
+  const r2 = 'R2 reported verdict="approve", risk_level="low", tests_passed=true.';
+  const r1English = 'R1 reported Recommend rework · High risk · Tests failed.';
+  const r2English = 'R2 reported Recommend approval · Low risk · Tests passed.';
+  const task = {
+    task_id: 'cross-round-review', label: 'review: Compare rounds', status: 'completed', rework_count: 1,
+    rounds: [
+      { round: 1, ai_review: { verdict: 'rework', risk_level: 'high', tests_passed: false, summary: `${r2} ${r1}` } },
+      { round: 2, ai_review: { verdict: 'approve', risk_level: 'low', tests_passed: true, summary: `${r1} ${r2}` } },
+    ],
+    final_message: `${r1} ${r2}`,
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+
+  const reviewSummary = () => byClass(byClass(app.root, 'check-body')[0], 'rich-text')[0].textContent;
+  assert.equal(reviewSummary(), `${r1} ${r2}`);
+  app.button('R1').fire('click');
+  assert.equal(reviewSummary(), `${r2} ${r1}`);
+
+  localeToggle(app).fire('click');
+  assert.equal(reviewSummary(), `${r2English} ${r1English}`);
+  app.button('R2 · Current').fire('click');
+  assert.equal(reviewSummary(), `${r1English} ${r2English}`);
+
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+  const historySummary = () => byClass(app.root, 'task-excerpt')[0].textContent;
+  assert.equal(historySummary(), `${r1English} ${r2English}`);
+  localeToggle(app).fire('click');
+  assert.equal(historySummary(), 'R1 reported 建议返工 · 高风险 · 测试未通过. R2 reported 建议批准 · 低风险 · 测试通过.');
+});
+
+test('English inline status translates the current backend activity and its tooltip', async () => {
+  const task = {
+    task_id: 'inline-activity', status: 'running', kind: 'cli_exec',
+    live_activity: { phase: 'coding', current_action: '执行命令 npm test' },
+  };
+  const app = mcpHarness(bundle, task, { hostContext: { locale: 'en-US' } });
+  await app.flush();
+  app.result({ view: 'inline', timed_out: true, task });
+  await app.flush();
+
+  const [detail] = byClass(app.root, 'inline-task-detail');
+  assert.equal(detail.textContent, 'Run npm test');
+  assert.equal(detail.title, 'Run npm test');
+});
+
+test('Dashboard and Brief switch languages in place, including Diff and folded activity', async () => {
+  const storage = localeStorage();
+  const changed_files = Array.from({ length: 9 }, (_, index) => `src/file-${index}.ts`);
+  const path = changed_files[0];
+  const activity = (seq, ts, kind, summary, target, source = 'coder') => ({ seq, ts, kind, summary, target, source });
+  const task = {
+    task_id: 'bilingual', label: 'Bilingual test task', status: 'completed', rework_count: 1,
+    approval: { status: 'approved', changed_files, diff_stat: `${path} | 10 +++---` },
+    rounds: [{ round: 1 }, { round: 2, ai_review: { verdict: 'approve', risk_level: 'low' } }],
+    cli_spec: { prompt: 'Project goal '.repeat(36), allowed_paths: ['src/'] },
+    steering_messages: [{ seq: 1, instruction: 'Keep the original instructions.' }],
+    live_activity: { phase: 'completed', recent: [
+      activity(1, 91, 'search', '搜索 needle', null, 'system'),
+      activity(2, 92, 'read', '读取文件 src/input.ts', null),
+      activity(3, 93, 'tool', '查看 target', null),
+      activity(4, 100.1, 'edit', `修改文件 ${path}`, path),
+      activity(5, 100.8, 'edit', `修改文件 ${path}`, path),
+      activity(6, 102, 'command', '执行命令 npm test', 'npm test'),
+      activity(7, 104, 'command', '命令结束 npm test', 'npm test'),
+      activity(8, 106, 'command', '执行命令 npm run check', 'npm run check'),
+    ] },
+    events: [{ event_type: 'completed', message: 'verdict=approve, risk_level=low, tests_passed=true' }],
+  };
+  const otherTasks = [
+    { task_id: 'rejected', status: 'cancelled', error: 'approval_rejected' },
+    { task_id: 'expired', status: 'cancelled', error: 'approval_expired' },
+    { task_id: 'cancelled', status: 'cancelled', error: 'cancelled_by_user' },
+    { task_id: 'review-report', status: 'completed', label: 'review: Check this',
+      final_message: 'verdict=rework, risk_level=medium, tests_passed=false' },
+  ];
+  const copied = [];
+  const app = mcpHarness(bundle, task, {
+    storage, dashboardTasks: [task, ...otherTasks],
+    clipboard: { async writeText(text) { copied.push(text); } },
+    getDiff: () => ({ diff: 'sample diff', parsed_diff: { files: [{ path, status: 'modified', hunks: [] }] } }),
+  });
+  await app.flush();
+  await app.afterFallbackDelay();
+
+  let toggle = localeToggle(app);
+  assert.equal(toggle.title, 'Switch to English');
+  assert.equal(toggle.getAttribute('aria-label'), toggle.title);
+  toggle.focus();
+  toggle.fire('click');
+  toggle = localeToggle(app);
+  assert.equal(app.document.activeElement, toggle);
+  assert.equal(toggle.title, '切换为中文');
+  assert.equal(toggle.getAttribute('aria-label'), toggle.title);
+  assert.equal(documentLang(app), 'en');
+  assert.equal(app.document.title, 'Ajia Harness Control Tower');
+  assert.equal(storage.getItem('ajia-harness-locale'), 'en');
+  assert.match(app.root.textContent, /Online.*Prune.*Live Sync.*Needs Review.*History/);
+  assert.match(app.root.textContent, /Merge rejected.*Approval expired.*Cancelled by user/);
+  assert.match(app.root.textContent, /Recommend rework · Medium risk · Tests failed/);
+  byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id).fire('click', { button: 0 });
+  await app.flush();
+
+  const tab = key => app.document.getElementById('brief-tab-' + key);
+  const stamp = () => byClass(app.root, 'approval-stamp')[0];
+  const stampText = name => descendants(stamp()).find(node => node.getAttribute('class') === name);
+  const stampLabels = () => ['approval-stamp-subtitle', 'approval-stamp-verdict']
+    .map(name => stampText(name).textContent);
+  assert.deepEqual(stampLabels(), ['MERGED', 'APPROVED']);
+  assert.equal(stampText('approval-stamp-verdict').getAttribute('lengthAdjust'), 'spacingAndGlyphs');
+  assert.equal(stamp().getAttribute('aria-label'), 'Approval verdict: APPROVED');
+  assert.match(app.root.textContent, /Control Tower.*Overview.*Code Changes.*Activity/);
+  assert.match(app.root.textContent, /Rework #1.*R2 · Current.*Changed Files.*Automated Checks.*Task Goal/);
+  assert.equal(byClass(app.root, 'goal-toggle')[0].getAttribute('aria-label'), 'Expand full goal');
+  byClass(app.root, 'brief-copy-id')[0].fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /Copied task ID: bilingual/);
+
+  tab('diff').fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /Diff Stat.*All files \(9\).*Unified.*Split.*Copy Diff.*Open Source/);
+  assert.equal(byClass(app.root, 'diff-refresh')[0].title, 'Refresh Diff');
+  app.button('Copy Diff').fire('click');
+  await app.flush();
+  assert.ok(app.button('Copied'));
+  assert.deepEqual(copied, [task.task_id, 'sample diff']);
+
+  tab('activity').fire('click');
+  assert.match(app.root.textContent, /Live Activity.*Workspace Contract.*Rework History.*Task Events/);
+  const summaries = () => byClass(app.root, 'live-event-summary').map(node => node.textContent);
+  assert.deepEqual(summaries(), ['Run npm run check', 'Finished npm test', `Edit ${path}`, 'Inspect target', 'Read src/input.ts', 'Search needle']);
+  assert.equal(byClass(app.root, 'live-event-duration')[0].textContent, '2.0s');
+  assert.equal(byClass(app.root, 'live-event-repeat')[0].textContent, '×2');
+  assert.equal(byClass(app.root, 'live-event-icon')[0].getAttribute('aria-label'), 'Command');
+  assert.equal(byClass(app.root, 'live-event-source').at(-1).textContent, 'System');
+  assert.match(app.root.textContent, /Recommend approval · Low risk · Tests passed/);
+  localeToggle(app).focus();
+  localeToggle(app).fire('click');
+  assert.equal(documentLang(app), 'zh-CN');
+  assert.equal(storage.getItem('ajia-harness-locale'), 'zh');
+  assert.equal(app.document.activeElement, localeToggle(app));
+  assert.equal(tab('activity').getAttribute('aria-selected'), 'true');
+  assert.deepEqual(stampLabels(), ['APPROVED', '已批准']);
+  assert.deepEqual(summaries(), ['执行命令 npm run check', 'npm test', `修改文件 ${path}`, '查看 target', '读取文件 src/input.ts', '搜索 needle']);
+  assert.equal(byClass(app.root, 'live-event-repeat')[0].textContent, '×2');
+  assert.match(app.root.textContent, /已复制任务 ID：bilingual/);
+
+  const reopened = mcpHarness(bundle, task, { storage, hostContext: { locale: 'en-US' } });
+  await reopened.flush();
+  assert.equal(documentLang(reopened), 'zh-CN');
+});
+
+test('Pending Approval actions, warnings, presets, and spinner follow the selected language', async () => {
+  for (const [decision, activeLabel, expected] of [
+    ['approve', 'Merging…', 'Approve & Merge'],
+    ['rework', 'Requesting Rework…', 'Request Rework'],
+    ['reject', 'Discarding…', 'Confirm Discard'],
+    ['continue_review', 'Continuing…', 'Continue Review'],
+  ]) {
+    const bypassed = decision === 'continue_review';
+    const task = { task_id: decision, status: 'waiting_for_approval', kind: 'cli_exec', approval: {
+      status: 'pending', is_pending: true, approval_id: 'pending', remaining_sec: 65,
+      ...(bypassed ? { review_bypassed: true, missing_gates: ['prechecks'], can_continue_review: true } : {}),
+    } };
+    let settle;
+    const submitted = [];
+    const app = mcpHarness(bundle, task, {
+      resolveApproval(args) { submitted.push(args); return new Promise(resolve => { settle = resolve; }); },
+    });
+    await app.flush();
+    app.result({ view: 'brief', task });
+    await app.flush();
+    localeToggle(app).fire('click');
+
+    assert.match(app.root.textContent, /Approval Required.*01:05 left/);
+    const countdown = [...app.intervals.values()].find(timer => timer.ms === 1000);
+    countdown.fn();
+    assert.match(app.root.textContent, /01:04 left/);
+    for (const label of [bypassed ? 'Merge Without Review' : 'Approve & Merge', 'Rework', 'Discard']) {
+      assert.ok(app.button(label), label);
+    }
+    if (decision === 'reject') {
+      app.button('Discard').fire('click');
+      assert.match(app.root.textContent, /permanently discard/);
+      assert.equal(submitted.length, 0);
+    }
+    if (decision === 'rework') {
+      app.button('Rework').fire('click');
+      const preset = 'Add or fix unit tests and make sure all tests pass.';
+      app.button(preset).fire('click');
+      assert.equal(app.document.getElementById('brief-steer-draft').value, preset);
+    }
+    app.button(expected).fire('click');
+    assert.ok(app.button(activeLabel).firstChild.classList.contains('is-spinning'));
+    await app.flush();
+    assert.equal(submitted[0].decision, decision);
+    localeToggle(app).fire('click');
+    assert.equal(documentLang(app), 'zh-CN');
+    assert.match(byClass(app.root, 'approval-action-active')[0].textContent, /正在/);
+    localeToggle(app).fire('click');
+    assert.ok(app.button(activeLabel).disabled);
+    settle({ ok: false, error: 'Test response' });
+    await app.flush();
+    assert.match(app.root.textContent, /Could not submit decision: Test response/);
+  }
+});
+
+test('All English approval stamps use the labels for their resolution', async () => {
+  const app = mcpHarness(bundle, {}, { hostContext: { locale: 'en-US' } });
+  await app.flush();
+  for (const [status, decision, subtitle, verdict] of [
+    ['approved', 'auto_approved', 'AI REVIEW', 'AUTO PASS'],
+    ['rework', undefined, 'ROUND', 'REWORK'],
+    ['rejected', undefined, 'DISCARDED', 'REJECTED'],
+    ['continued', undefined, 'RELEASED', 'CONTINUED'],
+    ['expired', undefined, 'TIMEOUT', 'EXPIRED'],
+  ]) {
+    app.result({ view: 'brief', task: {
+      task_id: status, status: 'completed', approval: { status, is_pending: false },
+      ...(decision ? { ai_review: { decision } } : {}),
+    } });
+    await app.flush();
+    const [stamp] = byClass(app.root, 'approval-stamp');
+    const [svg] = stamp.children;
+    const labels = descendants(svg).filter(node => node.tag === 'text');
+    assert.equal(svg.getAttribute('viewBox'), '0 0 88 88');
+    assert.deepEqual(labels.slice(0, 2).map(node => node.textContent), [subtitle, verdict]);
+    assert.doesNotMatch(stamp.textContent, /\p{Script=Han}/u);
+  }
 });

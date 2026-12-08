@@ -1,13 +1,6 @@
+import { t, type MessageKey } from "../i18n";
 import { el, taskStatusLabel } from "../markdown";
 import type { AiReview, ApprovalRecord, LiveActivity, LiveActivityItem, TaskRecord, TaskUsage, UsageBucket } from "../types";
-
-export const VERDICT_LABELS: Record<string, string> = {
-  approve: "建议批准",
-  rework: "建议返工",
-  escalate: "建议升级人工",
-  reject: "建议拒绝",
-};
-export const RISK_LABELS: Record<string, string> = { low: "低风险", medium: "中风险", high: "高风险" };
 
 export interface ApprovalReason {
   kind: "escalation" | "manual";
@@ -15,15 +8,18 @@ export interface ApprovalReason {
   text: string;
 }
 
-const REVIEW_GATE_LABELS: Record<string, string> = {
-  prechecks: "增量静态预检",
-  host_verification: "宿主机验证",
-  ai_review: "AI Reviewer 审查",
-};
+const REVIEW_GATE_LABELS = new Map<string, "prechecks" | "hostVerification" | "reviewGateAi">([
+  ["prechecks", "prechecks"],
+  ["host_verification", "hostVerification"],
+  ["ai_review", "reviewGateAi"],
+]);
 
 export function reviewGateReason(approval: ApprovalRecord): string {
-  const missing = (approval.missing_gates || []).map((gate) => REVIEW_GATE_LABELS[gate] || gate);
-  return `前置策略拦截，尚未经过：${missing.join("、") || "验证与审查"}`;
+  const missing = (approval.missing_gates || []).map((gate) => {
+    const key = REVIEW_GATE_LABELS.get(gate);
+    return key ? t(key) : gate;
+  });
+  return t("reviewGatesMissing", { gates: missing.join(t("listSeparator")) || t("reviewGatesFallback") });
 }
 
 export function resolveExplicitEscalationReason(
@@ -39,35 +35,35 @@ export function resolveApprovalReason(
   const explicit = resolveExplicitEscalationReason(task, approval, activeReview);
   const mergeError = task.merge_error?.trim();
   const escalation = explicit || (approval?.review_bypassed === true && reviewGateReason(approval)) ||
-    (mergeError && `合入失败：${mergeError}`);
-  if (escalation) return { kind: "escalation", label: "升级人工原因：", text: escalation };
+    (mergeError && t("mergeError", { error: mergeError }));
+  if (escalation) return { kind: "escalation", label: t("escalationReason"), text: escalation };
 
   if (!(approval?.is_pending || approval?.status === "pending" || task.status === "waiting_for_approval")) return null;
 
-  let text = "等待人工审阅变更并决定是否合并";
+  let text = t("manualReview");
   if (approval?.checkpoint_round != null) {
-    text = `已回退至第 ${approval.checkpoint_round} 轮检查点，等待人工审阅并决定是否合并`;
+    text = t("checkpointReview", { round: approval.checkpoint_round });
   } else if ((activeReview ?? task.ai_review)?.decision === "awaiting_human_merge") {
-    text = "后台审查已通过，等待人工确认合并";
+    text = t("humanMerge");
   } else if (task.cli_spec && (task.cli_spec.auto_review !== true || task.cli_spec.review_policy?.enabled === false)) {
-    text = "未启用自动审查，需人工审阅变更并决定是否合并";
+    text = t("manualReviewOnly");
   }
-  return { kind: "manual", label: "待定夺原因：", text };
+  return { kind: "manual", label: t("manualReason"), text };
 }
 
-const PHASE_LABELS: Record<LiveActivity["phase"], string> = {
-  queued: "排队中",
-  creating_worktree: "创建隔离工作区",
-  coding: "Coder 编码中",
-  prechecking: "增量静态预检中",
-  commit_preflight: "提交预检中",
-  verifying: "宿主机验证中",
-  reviewing: "Reviewer 审查中",
-  waiting_for_approval: "待定夺",
-  completed: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
-};
+const PHASE_LABELS = {
+  queued: "queued",
+  creating_worktree: "creatingWorktree",
+  coding: "coding",
+  prechecking: "prechecking",
+  commit_preflight: "commitPrechecking",
+  verifying: "verifying",
+  reviewing: "reviewing",
+  waiting_for_approval: "needsReview",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+} as const satisfies Record<LiveActivity["phase"], MessageKey>;
 
 export function formatActivitySummary(item: LiveActivityItem, worktree?: string | null): string {
   const { kind, summary, target } = item;
@@ -87,10 +83,10 @@ export function formatActivitySummary(item: LiveActivityItem, worktree?: string 
 export function taskPhaseLabel(task: TaskRecord): string {
   const phase = task.live_activity?.phase;
   if (task.cli_spec?.role === "researcher" && (phase === "coding" || phase === "reviewing")) {
-    return "只读调研中";
+    return t("researching");
   }
-  return phase && !(phase === "coding" && task.kind === "mock")
-    ? PHASE_LABELS[phase] || taskStatusLabel(task.status)
+  return phase && Object.hasOwn(PHASE_LABELS, phase) && !(phase === "coding" && task.kind === "mock")
+    ? t(PHASE_LABELS[phase])
     : taskStatusLabel(task.status);
 }
 
@@ -104,7 +100,7 @@ export function renderPhaseClock(startedAt?: number | null): HTMLElement | null 
   if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return null;
   const clock = el("span", "phase-clock mono", phaseElapsed(startedAt, Date.now() / 1000));
   clock.dataset.phaseStartedAt = String(startedAt);
-  clock.title = "当前阶段已耗时";
+  clock.title = t("phaseClock");
   return clock;
 }
 
@@ -146,7 +142,7 @@ export function usageBadge(usage?: UsageBucket): string {
 export function renderUsageLedger(usage?: TaskUsage, roundDuration?: number): HTMLElement | null {
   const ledger = el("div", "usage-ledger");
   ledger.setAttribute("role", "group");
-  ledger.setAttribute("aria-label", "Token、缓存与耗时账本");
+  ledger.setAttribute("aria-label", t("usageLedger"));
   for (const [label, bucket] of [["Coder", usage?.coder], ["Reviewer", usage?.reviewer]] as const) {
     if (!bucket) continue;
     const cache = cachePercent(bucket);
@@ -164,7 +160,7 @@ export function renderUsageLedger(usage?: TaskUsage, roundDuration?: number): HT
     row.appendChild(el("span", "mono", details.join(" · ")));
   }
   if (roundDuration != null && roundDuration > 0) {
-    ledger.appendChild(el("span", "usage-entry muted", `本轮共 ${compactDuration(roundDuration)}`));
+    ledger.appendChild(el("span", "usage-entry muted", t("roundTime", { time: compactDuration(roundDuration) })));
   }
   return ledger.childElementCount ? ledger : null;
 }

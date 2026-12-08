@@ -1,3 +1,5 @@
+import { getLocale, t, toggleLocale } from "./i18n";
+
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className = "",
@@ -7,6 +9,18 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
+}
+
+export function renderLocaleToggle(onRerender: () => void): HTMLButtonElement {
+  const button = el("button", "btn btn-sm dashboard-action locale-toggle", getLocale() === "zh" ? "EN" : "中");
+  button.type = "button";
+  button.title = t("switchLanguage");
+  button.setAttribute("aria-label", button.title);
+  button.addEventListener("click", () => {
+    toggleLocale();
+    onRerender();
+  });
+  return button;
 }
 
 export type FileClickHandler = (target: string) => void | Promise<void>;
@@ -32,10 +46,10 @@ function createLocalFileChip(
       await onFileClick(target);
       return;
     }
-    let fb = "复制失败";
+    let fb = t("copyFailed");
     try {
       await navigator.clipboard.writeText(target);
-      fb = "已复制";
+      fb = t("copied");
     } catch {
       // clipboard blocked in sandbox
     }
@@ -199,7 +213,7 @@ export function cleanPrompt(prompt: string | null | undefined): string {
       break;
     }
   }
-  return text || "未记录任务指令。";
+  return text || t("noGoal");
 }
 
 export function summarizePrompt(prompt: string | null | undefined): string {
@@ -273,16 +287,19 @@ export function formatDuration(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 
+const TASK_STATUS_LABELS = {
+  queued: "queued",
+  running: "running",
+  waiting_for_approval: "needsReview",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+} as const;
+
 export function taskStatusLabel(status?: string): string {
-  const map: Record<string, string> = {
-    queued: "排队中",
-    running: "执行中",
-    waiting_for_approval: "待定夺",
-    completed: "已完成",
-    failed: "失败",
-    cancelled: "已取消",
-  };
-  return (status && map[status]) || status || "未知";
+  return status && Object.hasOwn(TASK_STATUS_LABELS, status)
+    ? t(TASK_STATUS_LABELS[status as keyof typeof TASK_STATUS_LABELS])
+    : status || t("unknown");
 }
 
 export function statusTone(status?: string): string {
@@ -307,7 +324,7 @@ export function renderTaskProgress(status: string, progress?: number): HTMLEleme
   const row = el("div", "task-progress");
   const track = row.appendChild(el("div", "progress-wrap"));
   track.setAttribute("role", "progressbar");
-  track.setAttribute("aria-label", "任务进度");
+  track.setAttribute("aria-label", t("progressLabel"));
   track.setAttribute("aria-valuenow", String(percent));
   const fill = track.appendChild(el("div", "progress-fill"));
   fill.style.width = `${Math.max(percent, status === "running" ? 12 : 4)}%`;

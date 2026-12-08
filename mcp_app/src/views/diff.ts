@@ -1,4 +1,5 @@
 import type { HostBridge } from "../host";
+import { message, t, translateTaskError } from "../i18n";
 import * as icons from "../icons";
 import { el, type FileClickHandler } from "../markdown";
 import type { HarnessRpc } from "../rpc";
@@ -104,7 +105,7 @@ export function renderDiffStatValues(entry: DiffStatEntry, compact = false): HTM
   // Git can scale mixed +/- graphs to fit its output width.
   if (addedMarks && deletedMarks && count !== marks) {
     values.appendChild(el("span", "diff-stat-estimate", "≈"));
-    values.title = `共 ${count} 行变动，增删数为估算`;
+    values.title = t("diffStatEstimate", { count });
   }
   const added = Math.round(count * addedMarks / marks);
   values.append(el("span", "stat-add", `+${added}`), el("span", "stat-del", `-${count - added}`),
@@ -342,7 +343,7 @@ export function createLazyDiffState(taskId: string, changedFiles: string[], scop
 export interface DiffHostOptions {
   host: HostBridge;
   onOpenFile: FileClickHandler;
-  onNotice: (tone: "ok" | "warn" | "danger", text: string) => void;
+  onNotice: (tone: "ok" | "warn" | "danger", text: () => string) => void;
 }
 
 export function renderLazyDiffPanel(
@@ -405,8 +406,8 @@ export function renderLazyDiffPanel(
     ? [...filesForPicker, selectedFile] : filesForPicker;
   if (paths.length > 8) {
     const fileSelect = el("select", "select-input");
-    fileSelect.setAttribute("aria-label", "选择 Diff 文件");
-    const allOpt = el("option", "", `全部文件（${paths.length}）`);
+    fileSelect.setAttribute("aria-label", t("diffSelectFile"));
+    const allOpt = el("option", "", t("diffAllFiles", { count: paths.length }));
     allOpt.value = "";
     fileSelect.appendChild(allOpt);
     for (const path of paths) {
@@ -423,7 +424,7 @@ export function renderLazyDiffPanel(
     pathLabel.title = paths[0];
   } else if (paths.length >= 2) {
     const fileBar = toolbar.appendChild(el("div", "diff-file-chips"));
-    const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, "全部");
+    const allChip = el("button", `chip-btn ${diffState.selectedFile === null ? "active" : ""}`, t("all"));
     allChip.type = "button";
     allChip.setAttribute("aria-pressed", String(diffState.selectedFile === null));
     allChip.addEventListener("click", () => selectFile(null));
@@ -444,15 +445,15 @@ export function renderLazyDiffPanel(
   const rightControls = toolbar.appendChild(el("div", "diff-toolbar-group"));
   const refreshBtn = rightControls.appendChild(el("button", "btn btn-sm dashboard-action diff-refresh"));
   refreshBtn.type = "button";
-  refreshBtn.title = "刷新 Diff";
+  refreshBtn.title = t("diffRefresh");
   refreshBtn.setAttribute("aria-label", refreshBtn.title);
   refreshBtn.disabled = diffState.loading.has(selectedFile);
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", reload);
   const modeTabs = rightControls.appendChild(el("div", "diff-mode-tabs seg-tabs"));
   modeTabs.setAttribute("role", "group");
-  modeTabs.setAttribute("aria-label", "切换代码视图");
-  for (const [mode, label] of [["unified", "单栏"], ["split", "双栏"]] as const) {
+  modeTabs.setAttribute("aria-label", t("diffChooseMode"));
+  for (const [mode, label] of [["unified", t("diffUnified")], ["split", t("diffSplit")]] as const) {
     const button = modeTabs.appendChild(el("button", "seg-tab", label));
     button.type = "button";
     button.id = `diff-mode-${mode}`;
@@ -464,60 +465,62 @@ export function renderLazyDiffPanel(
     });
   }
 
-  const copyBtn = el("button", "btn btn-sm", "复制 Diff");
+  const copyBtn = el("button", "btn btn-sm", t("diffCopy"));
   copyBtn.type = "button";
   copyBtn.disabled = !currentPayload?.diff;
   copyBtn.addEventListener("click", async () => {
     if (!currentPayload?.diff) return;
     try {
       await navigator.clipboard.writeText(currentPayload.diff);
-      copyBtn.textContent = "已复制";
+      copyBtn.textContent = t("copied");
     } catch {
-      copyBtn.textContent = "复制受限";
+      copyBtn.textContent = t("clipboardBlocked");
     }
     window.setTimeout(() => {
-      copyBtn.textContent = "复制 Diff";
+      copyBtn.textContent = t("diffCopy");
     }, 1200);
   });
   rightControls.appendChild(copyBtn);
 
   if (diffState.loading.has(selectedFile)) {
-    container.appendChild(el("div", "empty-box", "正在加载代码变更…")).setAttribute("role", "status");
+    container.appendChild(el("div", "empty-box", t("diffLoading"))).setAttribute("role", "status");
     return;
   }
 
   if (error) {
     const errBox = container.appendChild(el("div", "alert danger"));
     errBox.setAttribute("role", "alert");
-    errBox.appendChild(el("span", "", `加载 Diff 失败：${error}`));
+    errBox.appendChild(el("span", "", t("diffError", { error: translateTaskError(error) })));
     const retryBtn = el("button", "btn btn-sm icon-label");
     retryBtn.type = "button";
-    retryBtn.append(icons.refresh(), document.createTextNode("重试"));
+    retryBtn.append(icons.refresh(), document.createTextNode(t("retry")));
     retryBtn.addEventListener("click", reload);
     errBox.appendChild(retryBtn);
     return;
   }
 
   if (currentPayload?.round_unavailable) {
-    container.appendChild(el("div", "empty-box", `未能读取 R${diffState.round} 的 Diff 快照。`)).setAttribute("role", "status");
+    const notice = diffState.round === undefined ? t("diffMissingCurrent")
+      : t("diffMissingSnapshot", { round: diffState.round });
+    container.appendChild(el("div", "empty-box", notice)).setAttribute("role", "status");
     return;
   }
 
   const parsed = currentPayload?.parsed_diff;
   const files = parsed?.files || [];
   if (currentPayload?.truncated) {
-    let message = "Diff 超过单次预览上限，已截断显示。";
+    let message = t("diffTruncated");
     if (currentPayload.archive_status === "partial") {
-      message = "归档中的此文件 Diff 可能不完整，已显示可用内容。";
+      message = t("diffArchiveTruncated");
     } else if (selectedFile === null && paths.length > 1) {
-      message += "可在上方切换文件，逐个查看改动。";
+      message += t("diffSwitchFiles");
     }
     container.appendChild(el("div", "alert warn", message));
   }
   if (!files.length) {
     const message = currentPayload?.archive_status === "missing"
-      ? "归档中未保留此文件的 Diff。"
-      : "当前任务或所选文件暂无代码 Diff。";
+      ? t("diffArchiveMissingFile")
+      : t("diffEmpty");
     container.appendChild(el("div", "empty-box", message));
     return;
   }
@@ -545,17 +548,18 @@ export function renderLazyDiffPanel(
       if (file.status !== "deleted") {
         const openBtn = el("button", "btn btn-xs icon-label");
         openBtn.type = "button";
-        const label = diffState.round === undefined ? "打开源码" : "打开当前源码";
+        const isCurrent = diffState.round === undefined;
+        const label = t(isCurrent ? "openSource" : "openCurrentSource");
         openBtn.append(icons.externalLink(), document.createTextNode(label));
-        openBtn.title = `在 IDE 侧边栏${label}`;
+        openBtn.title = t(isCurrent ? "diffOpenSourceTitle" : "diffOpenCurrentTitle");
         openBtn.addEventListener("click", () => void hostOpts.onOpenFile(file.path));
         actions.appendChild(openBtn);
       }
 
       if (canAttach) {
-        const attachBtn = el("button", "btn btn-xs", "附带到对话");
+        const attachBtn = el("button", "btn btn-xs", t("diffAttach"));
         attachBtn.type = "button";
-        attachBtn.title = "将该文件 Diff 附带为下一条对话消息的上下文";
+        attachBtn.title = t("diffAttachTitle");
         attachBtn.addEventListener("click", async () => {
           const roundLabel = diffState.round === undefined ? "" : `R${diffState.round} `;
           const ok = await hostOpts.host.attachModelContext(
@@ -563,7 +567,7 @@ export function renderLazyDiffPanel(
             roundLabel + formatFileDiffForContext(diffState.taskId, file)
           );
           if (ok) {
-            hostOpts.onNotice("ok", `已将 ${file.path} 的 Diff 附带到输入框上下文。`);
+            hostOpts.onNotice("ok", message("diffAttached", { path: file.path }));
           }
         });
         actions.appendChild(attachBtn);
@@ -572,9 +576,9 @@ export function renderLazyDiffPanel(
 
     const body = card.appendChild(el("div", "diff-file-body"));
     if (file.is_binary) {
-      body.appendChild(el("div", "empty-box", "二进制文件改动，不展示文本 Diff。"));
+      body.appendChild(el("div", "empty-box", t("diffBinary")));
     } else if (!file.hunks?.length) {
-      body.appendChild(el("div", "empty-box", "无文本 hunk（可能为空文件改动或已被截断）。"));
+      body.appendChild(el("div", "empty-box", t("diffNoHunks")));
     } else {
       body.appendChild(
         diffState.viewMode === "split" ? buildSplitTable(file) : buildUnifiedTable(file)

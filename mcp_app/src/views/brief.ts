@@ -1,4 +1,8 @@
 import type { HostBridge } from "../host";
+import {
+  getLocale, message, reviewRiskLabel, reviewVerdictLabel, t, translateActivitySummary,
+  translateReviewSummary, translateTaskError, type MessageKey,
+} from "../i18n";
 import * as icons from "../icons";
 import {
   cleanPrompt,
@@ -9,6 +13,7 @@ import {
   formatTime,
   formatTime24,
   GOAL_PREVIEW_LENGTH,
+  renderLocaleToggle,
   renderRichSummary,
   renderTaskProgress,
   statusTone,
@@ -33,8 +38,6 @@ import {
   renderLazyDiffPanel, type LazyDiffState,
 } from "./diff";
 import {
-  RISK_LABELS,
-  VERDICT_LABELS,
   formatActivitySummary,
   renderPhaseClock,
   renderUsageLedger,
@@ -45,20 +48,15 @@ import {
   type ApprovalReason,
 } from "./observability";
 
-const ACTIVITY_LABELS: Record<LiveActivityItem["kind"], string> = {
-  read: "读取",
-  edit: "编辑",
-  command: "命令",
-  search: "搜索",
-  message: "消息",
-  review: "审查",
-  tool: "工具",
-};
-const ACTIVITY_SOURCES: Record<LiveActivityItem["source"], string> = {
-  coder: "Coder",
-  reviewer: "Reviewer",
-  system: "系统",
-};
+const ACTIVITY_LABELS = {
+  read: "activityRead",
+  edit: "activityEdit",
+  command: "activityCommand",
+  search: "activitySearch",
+  message: "activityMessage",
+  review: "activityReview",
+  tool: "activityTool",
+} as const satisfies Record<LiveActivityItem["kind"], MessageKey>;
 const TASK_EVENT_TONES = new Map([
   ["completed", "ok"],
   ["approval_granted", "ok"],
@@ -88,45 +86,40 @@ const ACTIVITY_ICON_PATHS: Record<LiveActivityItem["kind"], string> = {
   tool: "M8.2 6.7a3.7 3.7 0 0 1 4.5-4.5l-2.1 2.1 1.8 1.8 2.1-2.1a3.7 3.7 0 0 1-4.5 4.5l-5.3 5.3a1.3 1.3 0 0 1-1.8-1.8l5.3-5.3Z",
 };
 
-const QUICK_STEERS = [
-  "请补充或修复单元测试并确保全部通过",
-  "请缩小修改范围，严格遵守施工契约路径边界",
-  "请修复边界条件与错误处理逻辑",
-];
+const QUICK_STEERS = ["presetTests", "presetScope", "presetEdgeCases"] as const;
 
-const DECISION_LABELS: Record<string, string> = {
-  auto_approved: "AI 自动批准",
-  awaiting_human_merge: "审查通过，待人工合入",
-  auto_rework: "自动返工",
-  escalated: "升级人工定夺",
-  pending: "待定夺",
-  approved: "已批准",
-  rejected: "已否定",
-  rework: "已转返工",
-  continued: "已放行审查",
-  expired: "已过期",
-};
+const DECISION_LABELS = {
+  auto_approved: "decisionAutoApproved",
+  awaiting_human_merge: "decisionHumanMerge",
+  auto_rework: "decisionAutoRework",
+  escalated: "decisionEscalated",
+  pending: "needsReview",
+  approved: "decisionApproved",
+  rejected: "decisionRejected",
+  rework: "decisionRework",
+  continued: "decisionContinued",
+  expired: "decisionExpired",
+} as const;
+
+function approvalDecisionLabel(status: string): string {
+  return Object.hasOwn(DECISION_LABELS, status) ? t(DECISION_LABELS[status as keyof typeof DECISION_LABELS]) : status;
+}
 
 const APPROVAL_STAMP_VERDICTS = new Map([
-  ["approved", { label: "已批准", subtitle: "APPROVED", tone: "ok" }],
-  ["continued", { label: "已放行", subtitle: "CONTINUED", tone: "ok" }],
-  ["rework", { label: "已转返工", subtitle: "REWORK", tone: "warn" }],
-  ["rejected", { label: "已否定", subtitle: "REJECTED", tone: "danger" }],
-  ["expired", { label: "已过期", subtitle: "EXPIRED", tone: "muted" }],
+  ["approved", { zh: ["APPROVED", "已批准"], en: ["MERGED", "APPROVED"], tone: "ok" }],
+  ["auto_approved", { zh: ["AUTO PASS", "自动批准"], en: ["AI REVIEW", "AUTO PASS"], tone: "ok" }],
+  ["continued", { zh: ["CONTINUED", "已放行"], en: ["RELEASED", "CONTINUED"], tone: "ok" }],
+  ["rework", { zh: ["REWORK", "已转返工"], en: ["ROUND", "REWORK"], tone: "warn" }],
+  ["rejected", { zh: ["REJECTED", "已否定"], en: ["DISCARDED", "REJECTED"], tone: "danger" }],
+  ["expired", { zh: ["EXPIRED", "已过期"], en: ["TIMEOUT", "EXPIRED"], tone: "muted" }],
 ]);
 
-const APPROVAL_STEPS: Record<ApprovalDecision, { button: string; active: string; outcome: string }> = {
-  approve: { button: "正在合并…", active: "正在批准并合并变更到目标分支…", outcome: "已批准并合并变更到目标分支。" },
-  rework: { button: "正在打回返工…", active: "正在提交返工指引…", outcome: "已打回返工，工作树与 CLI 会话已保留。" },
-  reject: { button: "正在丢弃…", active: "正在否定审批并丢弃工作树变更…", outcome: "已否定并丢弃该任务工作树。" },
-  continue_review: { button: "正在放行…", active: "正在放行以继续后台验证与审查…", outcome: "已放行，后台将继续验证与审查。" },
-};
-
-const TASK_ERROR_LABELS = new Map([
-  ["approval_rejected", "已否定并丢弃该任务工作树变更"],
-  ["approval_expired", "审批已过期"],
-  ["cancelled_by_user", "任务已手动取消"],
-]);
+const APPROVAL_STEPS = {
+  approve: { button: "merging", active: "mergeInProgress", outcome: "mergeDone" },
+  rework: { button: "requestingRework", active: "reworkInProgress", outcome: "reworkDone" },
+  reject: { button: "discarding", active: "discardInProgress", outcome: "discardDone" },
+  continue_review: { button: "continuing", active: "continueInProgress", outcome: "continueDone" },
+} as const satisfies Record<ApprovalDecision, Record<"button" | "active" | "outcome", MessageKey>>;
 
 function visibleApprovalStatus(approval: ApprovalRecord): string {
   return approval.is_pending === false && approval.status === "pending" ? "expired" : approval.status;
@@ -154,9 +147,9 @@ export interface BriefViewState {
   submittingAction: ApprovalDecision | null;
   submittingFromDrawer: boolean;
   submittingPhase: "resolving" | "settled" | null;
-  settledFeedback: { tone: "ok" | "warn"; text: string } | null;
+  settledFeedback: { tone: "ok" | "warn"; text: () => string } | null;
   animateResolved: boolean;
-  feedback: { tone: "ok" | "danger" | "warn"; text: string } | null;
+  feedback: { tone: "ok" | "danger" | "warn"; text: () => string } | null;
   diffState: LazyDiffState | null;
 }
 
@@ -205,12 +198,13 @@ export function renderInlineTaskStatus(task: TaskRecord, onExpand: () => void): 
   const activity = task.live_activity;
   const startedAt = activity?.phase_started_at ?? task.created_at;
   const elapsed = typeof startedAt === "number" && Number.isFinite(startedAt)
-    ? `耗时 ${formatDuration(Date.now() / 1000 - startedAt)}` : "";
-  const details = [elapsed, activity?.current_action].filter(Boolean).join(" · ");
+    ? t("elapsed", { time: formatDuration(Date.now() / 1000 - startedAt) }) : "";
+  const action = activity?.current_action;
+  const details = [elapsed, action ? translateActivitySummary(action) : ""].filter(Boolean).join(" · ");
   if (details) {
     status.appendChild(el("span", "inline-task-detail muted", details)).title = details;
   }
-  const expand = bar.appendChild(el("button", "btn btn-xs", "展开简报"));
+  const expand = bar.appendChild(el("button", "btn btn-xs", t("expandBrief")));
   expand.type = "button";
   expand.addEventListener("click", onExpand);
   return bar;
@@ -223,7 +217,7 @@ function renderGoal(
   onFileClick: FileClickHandler
 ) {
   const card = root.appendChild(el("section", "card"));
-  card.appendChild(el("h2", "card-title", "任务目标"));
+  card.appendChild(el("h2", "card-title", t("taskGoal")));
   const body = card.appendChild(el("div", "rich-text"));
   const full = cleanPrompt(prompt);
   if (Array.from(full).length <= GOAL_PREVIEW_LENGTH) {
@@ -240,7 +234,7 @@ function renderGoal(
   const update = () => {
     renderRichSummary(body, state.goalExpanded ? full : preview, onFileClick);
     body.classList.toggle("is-clamped", !state.goalExpanded);
-    const label = state.goalExpanded ? "收起目标" : "展开完整目标";
+    const label = state.goalExpanded ? t("collapseGoal") : t("expandGoal");
     toggle.title = label;
     toggle.setAttribute("aria-label", label);
     toggle.setAttribute("aria-expanded", String(state.goalExpanded));
@@ -343,7 +337,7 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   const recent = [...(activity?.recent ?? [])].sort((a, b) => b.seq - a.seq);
   const card = el("section", "card live-activity");
   const top = card.appendChild(el("div", "row-between"));
-  top.appendChild(el("h2", "card-title", "实时活动流"));
+  top.appendChild(el("h2", "card-title", t("liveActivity")));
   const status = top.appendChild(el("div", "pill-row"));
   const tone = statusTone(task.status);
   status.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskPhaseLabel(task)));
@@ -355,15 +349,15 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
   if (action && (isLive || (action !== recent[0]?.summary && action !== firstCommand?.text))) {
     const latest = recent[0];
     const displayAction = action === latest?.summary ? formatActivitySummary(latest, task.worktree_path) : action;
-    const line = card.appendChild(el("p", "live-action", displayAction));
+    const line = card.appendChild(el("p", "live-action", translateActivitySummary(displayAction)));
     if (displayAction !== action && latest?.target) line.title = latest.target;
   }
   if (!recent.length) {
-    card.appendChild(el("p", "live-action muted", "等待活动上报"));
+    card.appendChild(el("p", "live-action muted", t("awaitingActivity")));
     return card;
   }
   const list = card.appendChild(el("ol", "live-event-list"));
-  list.setAttribute("aria-label", "最近活动，最新在前");
+  list.setAttribute("aria-label", t("recentActivity"));
   for (let index = 0; index < recent.length; index += 1) {
     const item = recent[index];
     const command = index === 0 ? firstCommand : pairActivityCommand(item, recent[index + 1]);
@@ -374,8 +368,9 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
       repeats += 1;
     }
     const kind = Object.hasOwn(ACTIVITY_LABELS, item.kind) ? item.kind : null;
-    const label = kind ? ACTIVITY_LABELS[kind] : "活动";
-    const source = Object.hasOwn(ACTIVITY_SOURCES, item.source) ? ACTIVITY_SOURCES[item.source] : item.source;
+    const label = kind ? t(ACTIVITY_LABELS[kind]) : t("activity");
+    const source = item.source === "system" ? t("activitySystem")
+      : item.source === "coder" ? "Coder" : item.source === "reviewer" ? "Reviewer" : item.source;
     const commandStart = item.kind === "command" && item.summary.startsWith("执行命令 ");
     const row = list.appendChild(el("li", `live-event${commandStart ? " is-command-start" : ""}`));
     const rail = row.appendChild(el("span", "live-event-rail"));
@@ -387,12 +382,14 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
 
     const detail = row.appendChild(el("span", "live-event-detail"));
     detail.appendChild(el("span", `live-event-source${item.source === "reviewer" ? " is-reviewer" : ""}`, source));
-    const summaryText = command?.text ?? formatActivitySummary(item, task.worktree_path);
+    const summaryText = command
+      ? t("pairedCommand", { command: command.text })
+      : translateActivitySummary(formatActivitySummary(item, task.worktree_path));
     const summary = detail.appendChild(el("span", `live-event-summary${kind === "command" ? " mono is-command" : ""}`, summaryText));
     if (item.target) summary.title = item.target;
     if (repeats > 1) {
       const count = detail.appendChild(el("span", "live-event-repeat mono", `×${repeats}`));
-      count.title = `同一秒内重复编辑 ${repeats} 次`;
+      count.title = t("repeatEdit", { count: repeats });
     }
     if (command?.duration != null) {
       detail.appendChild(el("span", "live-event-duration mono", `${command.duration.toFixed(1)}s`));
@@ -411,7 +408,7 @@ function renderPipeline(
   { rounds, active, isCurrent }: ReturnType<typeof resolveRound>
 ): HTMLElement {
   const pipeline = el("ol", "pipeline");
-  pipeline.setAttribute("aria-label", "执行阶段");
+  pipeline.setAttribute("aria-label", t("executionStages"));
   const step = (label: string, state: PipelineState, detail: string, ts?: number, current = state === "current") => {
     const item = pipeline.appendChild(el("li", `pipeline-step step-${state}`));
     if (current) item.setAttribute("aria-current", "step");
@@ -423,7 +420,7 @@ function renderPipeline(
         const exactTime = epoch?.toLocaleTimeString([], {
           hour: "2-digit", minute: "2-digit", second: "2-digit",
         }) ?? formatTime(ts);
-        item.title = `${label} · ${detail}（完成于 ${exactTime}）`;
+        item.title = t("stageCompletion", { label, detail, time: exactTime });
       }
     }
     const icon = item.appendChild(el("span", "pipeline-icon"));
@@ -524,26 +521,26 @@ function renderPipeline(
     (reworked && reworkEvent ? reworkEvent.timestamp : undefined) ??
     (active.outcome !== "waiting_for_approval" && (completed || outcome === "auto_rework") ? active.finished_at : undefined);
 
-  const dispatchDetail = isCurrent ? taskPhaseLabel(task) : "排队中";
-  step("派单", queued ? "current" : "done", queued ? dispatchDetail : "已派单", dispatchAt);
+  const dispatchDetail = isCurrent ? taskPhaseLabel(task) : t("queued");
+  step(t("dispatch"), queued ? "current" : "done", queued ? dispatchDetail : t("dispatched"), dispatchAt);
   if (!readOnly) {
-    const label = task.kind === "cli_exec" ? "Coder" : "任务执行";
-    if (executionDone) step(label, "done", "已结束", coderAt);
-    else if (running) step(label, "current", "执行中");
-    else if (stopped) step(label, "stopped", "已中断", coderAt);
-    else step(label, "idle", "待执行");
+    const label = task.kind === "cli_exec" ? "Coder" : t("executeTask");
+    if (executionDone) step(label, "done", t("ended"), coderAt);
+    else if (running) step(label, "current", t("running"));
+    else if (stopped) step(label, "stopped", t("interrupted"), coderAt);
+    else step(label, "idle", t("awaitingExecution"));
   }
   if (prechecks) {
-    step("增量静态预检", prechecks.all_passed ? "done" : "warn",
-      `${prechecks.passed_count} 通过 · ${prechecks.failed_count} 失败`, precheckAt);
+    step(t("prechecks"), prechecks.all_passed ? "done" : "warn",
+      t("checkCounts", { passed: prechecks.passed_count, failed: prechecks.failed_count }), precheckAt);
   } else if (precheckStarted && (running || stopped)) {
-    step("增量静态预检", stopped ? "stopped" : "current", stopped ? "已中断" : "预检中");
+    step(t("prechecks"), stopped ? "stopped" : "current", stopped ? t("interrupted") : t("precheckRunning"));
   }
   if (commitPreflight) {
-    const detail = commitPreflight.all_passed ? "已通过" : commitPreflight.action === "escalate" ? "需人工处理" : "未通过";
-    step("提交预检", commitPreflight.all_passed ? "done" : "warn", detail, commitPreflightAt);
+    const detail = commitPreflight.all_passed ? t("passedState") : commitPreflight.action === "escalate" ? t("requiresAttention") : t("didNotPass");
+    step(t("commitPreflight"), commitPreflight.all_passed ? "done" : "warn", detail, commitPreflightAt);
   } else if (commitPreflightStarted && (running || stopped)) {
-    step("提交预检", stopped ? "stopped" : "current", stopped ? "已中断" : "预检中");
+    step(t("commitPreflight"), stopped ? "stopped" : "current", stopped ? t("interrupted") : t("precheckRunning"));
   }
   if ((!readOnly && task.kind === "cli_exec") || verification || verifyStarted || verifyFinished) {
     const policyVerifyCommands = task.cli_spec?.review_policy?.verify_commands;
@@ -556,45 +553,46 @@ function renderPipeline(
     );
     const verifyNotConfigured = task.cli_spec?.auto_review !== true && !hasExplicitVerify;
     const verifyPassedThrough = !queued && !running && !stopped && !verifyBypassed;
-    if (passed === true) step("验证", "done", "已通过", verifyAt);
-    else if (passed === false) step("验证", "warn", "未通过", verifyAt);
-    else if (verifyStarted && !reviewerStarted && !verifyFinished && running) step("验证", "current", "验证中");
-    else if (verifyStarted && !reviewerStarted && !verifyFinished && stopped) step("验证", "stopped", "已中断");
-    else if (verifyNotConfigured && !verifyBypassed) step("验证", "idle", "跳过");
-    else if (queued || running) step("验证", "idle", "待验证");
-    else if (verifyPassedThrough) step("验证", "idle", "跳过");
-    else step("验证", "idle", "未执行");
+    if (passed === true) step(t("verification"), "done", t("passedState"), verifyAt);
+    else if (passed === false) step(t("verification"), "warn", t("didNotPass"), verifyAt);
+    else if (verifyStarted && !reviewerStarted && !verifyFinished && running) step(t("verification"), "current", t("verificationRunning"));
+    else if (verifyStarted && !reviewerStarted && !verifyFinished && stopped) step(t("verification"), "stopped", t("interrupted"));
+    else if (verifyNotConfigured && !verifyBypassed) step(t("verification"), "idle", t("skipped"));
+    else if (queued || running) step(t("verification"), "idle", t("awaitingVerification"));
+    else if (verifyPassedThrough) step(t("verification"), "idle", t("skipped"));
+    else step(t("verification"), "idle", t("notRun"));
   }
   if (policyOnly) {
-    step("策略拦截", "warn", "已升级人工");
+    step(t("policyGate"), "warn", t("escalated"));
   } else if (readOnly || reviewReported || reviewerStarted || task.cli_spec?.auto_review === true) {
     const research = readOnly && task.cli_spec?.role === "researcher";
-    const stage = research ? "只读调研" : "Reviewer";
+    const stage = research ? t("research") : "Reviewer";
     if (reviewReported || (readOnly && completed)) {
       const verdict = review?.verdict;
       step(stage, verdict && verdict !== "approve" ? "warn" : "done",
-        (verdict && VERDICT_LABELS[verdict]) || "已结束", reviewerAt);
+        reviewVerdictLabel(verdict) || t("ended"), reviewerAt);
     } else if (running && (reviewerStarted || readOnly)) {
-      step(stage, "current", research ? "调研中" : "审查中");
+      step(stage, "current", research ? t("researchRunning") : t("reviewRunning"));
     } else if (stopped && (reviewerStarted || readOnly)) {
-      step(stage, "stopped", "已中断", reviewerAt);
+      step(stage, "stopped", t("interrupted"), reviewerAt);
     } else {
-      const action = research ? "调研" : "审查";
-      step(stage, "idle", (queued || running ? "待" : "未") + action);
+      const awaiting = queued || running;
+      step(stage, "idle", research ? t(awaiting ? "awaitingResearch" : "researchNotRun")
+        : t(awaiting ? "awaitingReview" : "reviewNotRun"));
     }
   }
 
   if (showsApprovalDecision) {
-    step(approvalStatus === "approved" ? "完成" : "人工定夺",
+    step(approvalStatus === "approved" ? t("finishStep") : t("manualApproval"),
       approvalStatus === "approved" ? "done" : "stopped",
-      review?.decision === "auto_approved" ? DECISION_LABELS.auto_approved : DECISION_LABELS[approvalStatus] || approvalStatus,
+      review?.decision === "auto_approved" ? t("decisionAutoApproved") : approvalDecisionLabel(approvalStatus),
       decisionAt);
   } else if (reworked) {
-    step("返工", "warn", "已转入返工", decisionAt);
+    step(t("reworkStep"), "warn", t("enteredRework"), decisionAt);
   } else if (outcome === "waiting_for_approval") {
-    step("人工定夺", "warn", isCurrent ? "待你定夺" : "曾进入审批", decisionAt, isCurrent);
+    step(t("manualApproval"), "warn", isCurrent ? t("awaitingYourReview") : t("priorApproval"), decisionAt, isCurrent);
   } else if (completed) {
-    step("完成", "done", "执行结束", decisionAt);
+    step(t("finishStep"), "done", t("executionEnded"), decisionAt);
   } else if (stopped) {
     const wasWaiting = active.outcome === "waiting_for_approval";
     const restoredApproval = isCurrent && approval?.status === "pending" && approval.checkpoint_round === active.round;
@@ -614,9 +612,9 @@ function renderPipeline(
     } else if (!wasWaiting) {
       stoppedAt ??= active.finished_at;
     }
-    step("执行结束", "stopped", taskStatusLabel(outcome), stoppedAt);
+    step(t("executionEnded"), "stopped", taskStatusLabel(outcome), stoppedAt);
   } else {
-    step(readOnly ? "完成" : "人工定夺", "idle", "待处理");
+    step(readOnly ? t("finishStep") : t("manualApproval"), "idle", t("awaitingAction"));
   }
   return pipeline;
 }
@@ -676,7 +674,7 @@ function sumCheckDurations(results: { duration_sec?: number }[]): number {
 }
 
 function resultStatus(result: Omit<HostVerificationResult, "command">): string {
-  return result.cancelled ? "已取消" : result.timed_out ? "超时" : result.passed ? "通过" : "失败";
+  return result.cancelled ? t("cancelled") : result.timed_out ? t("timedOut") : result.passed ? t("passed") : t("failed");
 }
 
 function renderCheckResult(
@@ -693,13 +691,13 @@ function renderCheckResult(
   const status = head.appendChild(el("span", `pill check-badge ${tone}`));
   status.append(CHECK_ICONS[tone](), document.createTextNode(resultStatus(result)));
   const meta = [
-    result.returncode != null ? `退出码 ${result.returncode}` : "",
+    result.returncode != null ? t("exitCode", { code: result.returncode }) : "",
     checkDuration(result.duration_sec),
   ].filter(Boolean).join(" · ");
   if (meta) head.appendChild(el("span", "muted mono", meta));
   if (attach) head.appendChild(attach);
-  if (matchedFiles) entry.appendChild(el("div", "muted small", `命中文件：${matchedFiles.join("、")}`));
-  entry.appendChild(el("pre", "raw-pre", result.output_tail || "（无输出）"));
+  if (matchedFiles) entry.appendChild(el("div", "muted small", t("matchedFiles", { files: matchedFiles.join(t("listSeparator")) })));
+  entry.appendChild(el("pre", "raw-pre", result.output_tail || t("noOutput")));
 }
 
 function renderChecksCard(
@@ -709,7 +707,7 @@ function renderChecksCard(
   openRows: BriefViewState["checkOpen"],
   host: HostBridge,
   onFileClick: FileClickHandler,
-  onNotice: (tone: "ok" | "danger", message: string) => void
+  onNotice: (tone: "ok" | "danger", text: () => string) => void
 ): void {
   const prechecks = active.prechecks ?? active.ai_review?.prechecks;
   const preflight = active.commit_preflight ?? active.ai_review?.commit_preflight;
@@ -721,22 +719,22 @@ function renderChecksCard(
   if (!prechecks && !preflight && !verification && !hasReview) return;
 
   const card = container.appendChild(el("section", "brief-section checks-card"));
-  card.appendChild(el("h3", "brief-section-title", "自动化检查"));
+  card.appendChild(el("h3", "brief-section-title", t("automatedChecks")));
   const list = card.appendChild(el("div", "check-list"));
 
   const attachButton = (label: string, getText: () => string) => {
-    const button = el("button", "btn btn-xs", "附带给对话");
+    const button = el("button", "btn btn-xs", t("attachCheck"));
     button.type = "button";
-    button.setAttribute("aria-label", `附带${label}`);
+    button.setAttribute("aria-label", t("attachLabel", { label }));
     button.addEventListener("click", async (event) => {
       event.preventDefault();
       event.stopPropagation();
       try {
         if (await host.attachModelContext(label, getText())) {
-          onNotice("ok", `已附带到输入框上下文：${label}`);
+          onNotice("ok", message("attachedCheck", { label }));
         }
       } catch (error) {
-        onNotice("danger", `附带失败：${String(error)}`);
+        onNotice("danger", message("attachError", { error: String(error) }));
       }
     });
     return button;
@@ -773,16 +771,16 @@ function renderChecksCard(
   };
 
   if (prechecks) {
-    const counts = `${prechecks.passed_count} 通过 · ${prechecks.failed_count} 失败`;
-    const body = addRow("prechecks", "增量静态预检", {
+    const counts = t("checkCounts", { passed: prechecks.passed_count, failed: prechecks.failed_count });
+    const body = addRow("prechecks", t("prechecks"), {
       label: counts,
       tone: prechecks.all_passed ? "ok" : prechecks.action === "warn" ? "warn" : "danger",
       defaultOpen: !prechecks.all_passed,
       duration: sumCheckDurations(prechecks.results),
       getText: () => [
-        `增量静态预检 (${taskId}) · ${counts}`,
+        `${t("checkContextTitle", { label: t("prechecks"), taskId })} · ${counts}`,
         ...prechecks.results.map((item) =>
-          `- ${item.name}（${resultStatus(item)}）\n$ ${item.command.join(" ")}\n命中文件：${item.matched_files.join("、")}\n${item.output_tail}`
+          `${t("checkContextStatus", { name: item.name, status: resultStatus(item) })}\n$ ${item.command.join(" ")}\n${t("matchedFiles", { files: item.matched_files.join(t("listSeparator")) })}\n${item.output_tail}`
         ),
       ].join("\n\n"),
     });
@@ -793,16 +791,16 @@ function renderChecksCard(
   }
 
   if (preflight) {
-    const body = addRow("commitPreflight", "提交预检", {
-      label: preflight.all_passed ? "通过" : "需处理",
+    const body = addRow("commitPreflight", t("commitPreflight"), {
+      label: preflight.all_passed ? t("passed") : t("checkNeedsAction"),
       tone: preflight.all_passed ? "ok" : "danger",
       defaultOpen: !preflight.all_passed,
       duration: sumCheckDurations(preflight.results),
       getText: () => [
-        `提交预检 (${taskId})`,
+        t("checkContextTitle", { label: t("commitPreflight"), taskId }),
         preflight.commit_subject,
         preflight.reason,
-        ...preflight.results.map((hook) => `- ${hook.name}（${resultStatus(hook)}）\n${hook.output_tail}`),
+        ...preflight.results.map((hook) => `${t("checkContextStatus", { name: hook.name, status: resultStatus(hook) })}\n${hook.output_tail}`),
       ].filter(Boolean).join("\n\n"),
     });
     body.appendChild(el("div", "mono", preflight.commit_subject));
@@ -812,10 +810,10 @@ function renderChecksCard(
 
   if (verification) {
     const results = verification.results ?? [];
-    const status = verification.all_passed === true ? "通过" : verification.all_passed === false ? "未通过" : "未执行";
+    const status = verification.all_passed === true ? t("passed") : verification.all_passed === false ? t("didNotPass") : t("notRun");
     const counts = verification.passed_count != null && verification.total != null
       ? `${verification.passed_count}/${verification.total} ` : "";
-    const body = addRow("hostVerification", "宿主机验证", {
+    const body = addRow("hostVerification", t("hostVerification"), {
       label: counts + status,
       tone: verification.all_passed === true ? "ok" : verification.all_passed === false ? "danger" : "muted",
       defaultOpen: verification.all_passed === false,
@@ -824,7 +822,7 @@ function renderChecksCard(
         const failed = results.filter((result) => !result.passed || result.cancelled || result.timed_out);
         const selected = verification.all_passed === true || !failed.length ? results : failed;
         return [
-          `宿主机验证 (${taskId}) · ${counts}${status}`,
+          `${t("checkContextTitle", { label: t("hostVerification"), taskId })} · ${counts}${status}`,
           formatVerifyContext(taskId, selected),
         ].join("\n\n");
       },
@@ -832,7 +830,7 @@ function renderChecksCard(
     for (const result of results) {
       const cmd = Array.isArray(result.command) ? result.command.join(" ") : result.command;
       const attach = results.length > 1 && host.canUpdateContext()
-        ? attachButton(`验证${resultStatus(result)}：${cmd.slice(0, 40)}`, () => formatVerifyContext(taskId, [result]))
+        ? attachButton(t("verifyCheckLabel", { status: resultStatus(result), command: cmd.slice(0, 40) }), () => formatVerifyContext(taskId, [result]))
         : undefined;
       renderCheckResult(body, `$ ${cmd}`, result, undefined, attach);
     }
@@ -841,14 +839,14 @@ function renderChecksCard(
   if (review && hasReview) {
     const escalated = review.decision === "escalated";
     const defaultOpen = review.verdict !== "approve" || escalated || Boolean(review.escalation_reason) || Boolean(review.rework_instruction);
-    const decision = escalated ? "策略已转人工" : review.decision && (DECISION_LABELS[review.decision] || review.decision);
-    const verdict = review.verdict && (VERDICT_LABELS[review.verdict] || review.verdict);
-    const risk = review.risk_level && (RISK_LABELS[review.risk_level] || `风险 ${review.risk_level}`);
+    const decision = escalated ? t("policyEscalation") : review.decision && approvalDecisionLabel(review.decision);
+    const verdict = review.verdict && (reviewVerdictLabel(review.verdict) || review.verdict);
+    const risk = review.risk_level && (reviewRiskLabel(review.risk_level) || t("riskOther", { risk: review.risk_level }));
     const agreesOnEscalation = review.verdict === "escalate" && escalated;
     const outcome = agreesOnEscalation ? verdict
-      : [verdict && `Reviewer ${verdict}`, decision].filter(Boolean).join(" · ") || "待审查";
+      : [verdict && `Reviewer ${verdict}`, decision].filter(Boolean).join(" · ") || t("awaitingReview");
     const usage = active.usage?.reviewer;
-    const body = addRow("aiReview", "AI 审查", {
+    const body = addRow("aiReview", t("aiReview"), {
       label: [risk, outcome].filter(Boolean).join(" · "),
       tone: review.verdict === "reject" ? "danger" : defaultOpen ? "warn" : "ok",
       defaultOpen,
@@ -864,16 +862,17 @@ function renderChecksCard(
         `${usage.input_tokens} in · ${usage.output_tokens} out tokens`,
     ].filter(Boolean).join(" · ");
     if (meta) body.appendChild(el("div", "muted mono small", meta));
-    if (agreesOnEscalation) body.appendChild(el("div", "muted small", DECISION_LABELS.escalated));
+    if (agreesOnEscalation) body.appendChild(el("div", "muted small", t("decisionEscalated")));
     if (review.summary) {
-      renderRichSummary(body.appendChild(el("div", "rich-text")), review.summary, onFileClick);
+      const summary = getLocale() === "en" ? translateReviewSummary(review.summary) : review.summary;
+      renderRichSummary(body.appendChild(el("div", "rich-text")), summary, onFileClick);
     }
     if (review.escalation_reason && review.escalation_reason !== review.summary) {
-      renderApprovalReason(body, { kind: "escalation", label: "升级人工原因：", text: review.escalation_reason });
+      renderApprovalReason(body, { kind: "escalation", label: t("escalationReason"), text: review.escalation_reason });
     }
     if (review.rework_instruction) {
       const rework = body.appendChild(el("div", "sub-box"));
-      rework.appendChild(el("div", "label", "Reviewer 返工建议"));
+      rework.appendChild(el("div", "label", t("reviewerRework")));
       renderRichSummary(rework.appendChild(el("div", "rich-text")), review.rework_instruction, onFileClick);
     }
   }
@@ -909,7 +908,7 @@ function renderRollbackActions(
     try {
       const result = await cb.rpc.rollbackRound(request);
       if (!result.ok || result.error || !result.task) {
-        state.feedback = { tone: "danger", text: `回退失败：${result.error || "未知错误"}` };
+        state.feedback = { tone: "danger", text: () => t("rollbackError", { error: result.error ? translateTaskError(result.error) : t("unknownError") }) };
         return;
       }
       state.rollbackRequest = null;
@@ -920,12 +919,12 @@ function renderRollbackActions(
       state.rejectArmed = false;
       state.diffState = null;
       const outcome = mode === "rework"
-        ? `已回退至 R${round} 并排队返工。`
-        : `已恢复 R${round} 快照并生成新审批单。`;
+        ? message("rollbackReworkDone", { round })
+        : message("rollbackApprovalDone", { round });
       state.feedback = { tone: "ok", text: outcome };
       await cb.onRefresh();
     } catch (err) {
-      state.feedback = { tone: "danger", text: `回退调用异常：${String(err)}` };
+      state.feedback = { tone: "danger", text: message("rollbackCallError", { error: String(err) }) };
     } finally {
       state.submitting = false;
       cb.onRerender();
@@ -933,10 +932,10 @@ function renderRollbackActions(
   };
 
   const card = el("div", "checkpoint-actions");
-  card.appendChild(el("div", "label", "Checkpoint 回退"));
+  card.appendChild(el("div", "label", t("checkpointRollback")));
   const actions = card.appendChild(el("div", "action-row"));
   const reworkOpen = state.rollbackAction === "rework";
-  const rework = actions.appendChild(el("button", "btn btn-sm", `回退到 R${round} 并返工`));
+  const rework = actions.appendChild(el("button", "btn btn-sm", t("rollbackRework", { round })));
   rework.type = "button";
   rework.disabled = state.submitting;
   rework.setAttribute("aria-expanded", String(reworkOpen));
@@ -950,7 +949,7 @@ function renderRollbackActions(
   const armed = state.rollbackAction === "prepare_approval";
   const prepare = actions.appendChild(el(
     "button", `btn btn-sm${armed ? " btn-warn" : ""}`,
-    armed ? `确认恢复 R${round} 并待批` : `恢复 R${round} 快照直接待批`
+    armed ? t("rollbackApprovalConfirm", { round }) : t("rollbackApproval", { round })
   ));
   prepare.type = "button";
   prepare.disabled = state.submitting;
@@ -968,7 +967,7 @@ function renderRollbackActions(
 
   if (reworkOpen) {
     const drawer = card.appendChild(el("div", "rework-drawer"));
-    const label = drawer.appendChild(el("label", "label", "返工指引（选填）"));
+    const label = drawer.appendChild(el("label", "label", t("optionalSteering")));
     label.htmlFor = "checkpoint-steer-draft";
     const input = drawer.appendChild(el("textarea", "textarea"));
     input.id = label.htmlFor;
@@ -980,12 +979,12 @@ function renderRollbackActions(
       }
       state.rollbackDraft = input.value;
     });
-    const confirm = drawer.appendChild(el("button", "btn btn-sm btn-warn", `确认回退到 R${round} 并返工`));
+    const confirm = drawer.appendChild(el("button", "btn btn-sm btn-warn", t("rollbackReworkConfirm", { round })));
     confirm.type = "button";
     confirm.disabled = state.submitting;
     confirm.addEventListener("click", () => void submit("rework"));
   }
-  if (armed) card.appendChild(el("div", "alert warn", `再次点击将用 R${round} 快照替换当前工作区，并生成新审批单。`));
+  if (armed) card.appendChild(el("div", "alert warn", t("rollbackWarning", { round })));
   return card;
 }
 
@@ -1002,11 +1001,11 @@ function renderFeedback(root: HTMLElement, state: BriefViewState, refresh: HTMLB
   const toast = root.appendChild(el("div", `toast-banner tone-${tone}`));
   const message = toast.appendChild(el("div", "toast-message"));
   message.setAttribute("role", tone === "danger" ? "alert" : "status");
-  message.append(tone === "ok" ? icons.checkCircle() : icons.alertTriangle(), el("span", "", text));
+  message.append(tone === "ok" ? icons.checkCircle() : icons.alertTriangle(), el("span", "", text()));
   const dismiss = toast.appendChild(el("button", "btn btn-sm dashboard-action toast-dismiss"));
   dismiss.type = "button";
-  dismiss.title = "关闭提示";
-  dismiss.setAttribute("aria-label", "关闭提示");
+  dismiss.title = t("dismissNotice");
+  dismiss.setAttribute("aria-label", t("dismissNotice"));
   dismiss.appendChild(icons.close());
   dismiss.addEventListener("click", () => {
     state.feedback = null;
@@ -1027,8 +1026,8 @@ function renderPendingApproval(
     const settled = root.appendChild(el("section", `card spotlight is-settled tone-${tone}`));
     settled.setAttribute("role", "status");
     const status = settled.appendChild(el("div", "approval-step icon-label"));
-    status.append(tone === "ok" ? icons.checkCircle() : icons.infoCircle(), el("strong", "", text));
-    status.appendChild(el("span", "muted approval-sync", "正在同步最新状态…"));
+    status.append(tone === "ok" ? icons.checkCircle() : icons.infoCircle(), el("strong", "", text()));
+    status.appendChild(el("span", "muted approval-sync", t("syncingStatus")));
     return;
   }
 
@@ -1036,21 +1035,21 @@ function renderPendingApproval(
   const spot = root.appendChild(el("section", `card spotlight tone-warn is-pending${activeAction ? " is-submitting" : ""}`));
   const toolbar = spot.appendChild(el("div", "row-between spotlight-toolbar"));
   const titleGroup = toolbar.appendChild(el("div", "pill-row spotlight-head"));
-  titleGroup.appendChild(el("h2", "card-title", "待定夺焦点"));
-  const status = titleGroup.appendChild(el("span", "pill status-pill warn", DECISION_LABELS[approval.status] || approval.status));
+  titleGroup.appendChild(el("h2", "card-title", t("approvalRequired")));
+  const status = titleGroup.appendChild(el("span", "pill status-pill warn", approvalDecisionLabel(approval.status)));
   if (approval.resolution_source) status.title = approval.resolution_source;
   if (typeof approval.remaining_sec === "number") {
-    const countdown = el("span", "pill countdown-pill warn", `剩余 ${formatDuration(approval.remaining_sec)}`);
+    const countdown = el("span", "pill countdown-pill warn", t("countdown", { time: formatDuration(approval.remaining_sec) }));
     countdown.id = "brief-countdown";
     titleGroup.appendChild(countdown);
   }
   if (activeAction) {
-    const step = spot.appendChild(el("div", "approval-step muted", APPROVAL_STEPS[activeAction].active));
+    const step = spot.appendChild(el("div", "approval-step muted", t(APPROVAL_STEPS[activeAction].active)));
     step.setAttribute("role", "status");
   }
   if (reviewBypassed) {
     const warning = spot.appendChild(el("div", "alert warn review-gate-warning",
-      `当前改动因${reviewGateReason(approval)}。`));
+      t("reviewGateWarning", { reason: reviewGateReason(approval) })));
     warning.setAttribute("role", "alert");
   }
 
@@ -1065,7 +1064,7 @@ function renderPendingApproval(
     const spinner = isActive ? icons.loader() : icon();
     if (isActive) spinner.classList.add("is-spinning");
     const button = iconButton(className, isActive
-      ? (fromDrawer ? "正在发送返工…" : APPROVAL_STEPS[decision].button) : label, spinner);
+      ? (fromDrawer ? t("sendingRework") : t(APPROVAL_STEPS[decision].button)) : label, spinner);
     button.disabled = state.submitting;
     if (isActive) button.classList.add("approval-action-active");
     return button;
@@ -1084,19 +1083,19 @@ function renderPendingApproval(
     if (decision === "approve" && reviewBypassed && !skipArmed) {
       state.skipReviewApprovalId = approval.approval_id;
       state.rejectArmed = false;
-      state.feedback = { tone: "warn", text: "警告：将跳过剩余验证与审查直接合入，再次点击确认。" };
+      state.feedback = { tone: "warn", text: message("skipReviewWarning") };
       cb.onRerender();
       return;
     }
     if (decision === "reject" && !state.rejectArmed) {
       state.skipReviewApprovalId = null;
       state.rejectArmed = true;
-      state.feedback = { tone: "warn", text: "再次点击「确认否定并丢弃」将永久丢弃该工作树改动。" };
+      state.feedback = { tone: "warn", text: message("discardWarning") };
       cb.onRerender();
       return;
     }
     if (decision === "rework" && !(note || "").trim()) {
-      state.feedback = { tone: "warn", text: "请输入具体的返工指引后再提交。" };
+      state.feedback = { tone: "warn", text: message("steeringRequired") };
       cb.onRerender();
       return;
     }
@@ -1120,10 +1119,10 @@ function renderPendingApproval(
       });
       const settled = res.ok === true && !res.error;
       if (!settled) {
-        state.feedback = { tone: "danger", text: `提交失败：${res.error || "未知错误"}` };
+        state.feedback = { tone: "danger", text: () => t("approvalFailed", { error: res.error ? translateTaskError(res.error) : t("unknownError") }) };
         if (decision !== "approve") return;
       } else {
-        const outcome = APPROVAL_STEPS[decision].outcome;
+        const outcome = message(APPROVAL_STEPS[decision].outcome);
         state.reworkOpen = false;
         state.steerDraft = "";
         state.submittingPhase = "settled";
@@ -1136,7 +1135,7 @@ function renderPendingApproval(
       await cb.onRefresh(true);
       refreshed = true;
     } catch (err) {
-      state.feedback = { tone: "danger", text: `调用异常：${String(err)}` };
+      state.feedback = { tone: "danger", text: message("approvalCallError", { error: String(err) }) };
     } finally {
       if (!refreshed) {
         clearSubmission();
@@ -1148,19 +1147,19 @@ function renderPendingApproval(
   if (mergeError) {
     const failure = spot.appendChild(el("div", "alert danger merge-failure"));
     failure.setAttribute("role", "alert");
-    failure.appendChild(el("strong", "", "合入失败"));
+    failure.appendChild(el("strong", "", t("mergeFailedTitle")));
     failure.appendChild(el("pre", "raw-pre", mergeError));
-    const button = failure.appendChild(decisionButton("rework", "btn", "带失败原因打回返工", icons.rotateCcw));
-    button.addEventListener("click", () => void submitDecision("rework", `请修复合入失败的原因。\n${mergeError}`));
+    const button = failure.appendChild(decisionButton("rework", "btn", t("reworkMergeFailure"), icons.rotateCcw));
+    button.addEventListener("click", () => void submitDecision("rework", t("reworkMergeInstruction", { error: mergeError })));
   }
 
   const actions = toolbar.appendChild(el("div", "action-row decision-actions"));
   if (reviewBypassed && approval.can_continue_review) {
-    const continueBtn = actions.appendChild(decisionButton("continue_review", "btn btn-success", "放行并继续验证/审查", icons.shieldCheck));
+    const continueBtn = actions.appendChild(decisionButton("continue_review", "btn btn-success", t("continueReview"), icons.shieldCheck));
     continueBtn.addEventListener("click", () => void submitDecision("continue_review"));
   }
   const approveBtn = decisionButton("approve", reviewBypassed ? "btn btn-warn" : "btn btn-success", reviewBypassed
-    ? (skipArmed ? "确认跳过审查直接合并" : "跳过审查直接合并") : "批准并合并", icons.check);
+    ? (skipArmed ? t("confirmSkipReview") : t("skipReview")) : t("approveMerge"), icons.check);
   approveBtn.addEventListener("keydown", (event) => {
     if (reviewBypassed && event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   });
@@ -1169,7 +1168,7 @@ function renderPendingApproval(
   });
   actions.appendChild(approveBtn);
 
-  const reworkBtn = iconButton(`btn btn-warn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? "收起返工指引" : "打回返工", icons.rotateCcw());
+  const reworkBtn = iconButton(`btn btn-warn${state.reworkOpen ? " active" : ""}`, state.reworkOpen ? t("hideRework") : t("requestRework"), icons.rotateCcw());
   reworkBtn.disabled = state.submitting;
   reworkBtn.setAttribute("aria-expanded", String(state.reworkOpen));
   reworkBtn.addEventListener("click", () => {
@@ -1181,18 +1180,18 @@ function renderPendingApproval(
   actions.appendChild(reworkBtn);
 
   const rejectBtn = decisionButton("reject", `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
-    state.rejectArmed ? "确认否定并丢弃" : "否定并丢弃", icons.x);
+    state.rejectArmed ? t("confirmDiscard") : t("discard"), icons.x);
   rejectBtn.addEventListener("click", () => void submitDecision("reject"));
   actions.appendChild(rejectBtn);
 
   if (state.reworkOpen) {
     const drawer = spot.appendChild(el("div", "rework-drawer"));
-    const label = drawer.appendChild(el("label", "label", "返工指引"));
+    const label = drawer.appendChild(el("label", "label", t("steering")));
     label.htmlFor = "brief-steer-draft";
     const textarea = el("textarea", "textarea");
     textarea.id = label.htmlFor;
     textarea.rows = 3;
-    textarea.placeholder = "输入返工指引，CLI Worker 将在原工作树继续修改...";
+    textarea.placeholder = t("steeringPlaceholder");
     textarea.value = state.steerDraft;
     textarea.disabled = state.submitting;
     textarea.addEventListener("input", () => {
@@ -1201,7 +1200,8 @@ function renderPendingApproval(
     drawer.appendChild(textarea);
 
     const quickRow = drawer.appendChild(el("div", "chip-row"));
-    for (const preset of QUICK_STEERS) {
+    for (const key of QUICK_STEERS) {
+      const preset = t(key);
       const qBtn = el("button", "chip-btn", preset);
       qBtn.type = "button";
       qBtn.disabled = state.submitting;
@@ -1213,7 +1213,7 @@ function renderPendingApproval(
     }
 
     const rwActions = drawer.appendChild(el("div", "action-row"));
-    const sendRw = decisionButton("rework", "btn btn-warn", "发送返工指令", icons.rotateCcw, true);
+    const sendRw = decisionButton("rework", "btn btn-warn", t("sendRework"), icons.rotateCcw, true);
     sendRw.addEventListener("click", () => void submitDecision("rework", state.steerDraft, true));
     rwActions.appendChild(sendRw);
   }
@@ -1225,14 +1225,11 @@ function renderApprovalStamp(
 ) {
   const autoApproved = status === "approved" &&
     (active.ai_review?.decision === "auto_approved" || task.ai_review?.decision === "auto_approved");
-  const { label, subtitle, tone } = autoApproved
-    ? { label: "自动批准", subtitle: "AUTO PASS", tone: "ok" }
-    : APPROVAL_STAMP_VERDICTS.get(status) ?? {
-      label: Object.hasOwn(DECISION_LABELS, status) ? DECISION_LABELS[status] : status,
-      subtitle: status.toUpperCase().slice(0, 10),
-      tone: "muted",
-    };
-  const verdict = `审批结论：${label}`;
+  const locale = getLocale();
+  const stampVerdict = APPROVAL_STAMP_VERDICTS.get(autoApproved ? "auto_approved" : status);
+  const [subtitle, label] = stampVerdict?.[locale] ?? [status.toUpperCase().slice(0, 10), approvalDecisionLabel(status)];
+  const tone = stampVerdict?.tone ?? "muted";
+  const verdict = t("stampVerdict", { label });
   const fullTime = formatFullDateTime(approval.resolved_at ?? active.finished_at ?? task.finished_at);
   const stamp = el("span", `approval-stamp tone-${tone}${animate ? " is-stamping" : ""}`);
   stamp.setAttribute("role", "img");
@@ -1262,7 +1259,12 @@ function renderApprovalStamp(
   appendSvg(rings, "path", { d: "M12 33h64M12 55h64", "stroke-width": "1.2", opacity: "0.82" });
 
   const text = appendSvg(ink, "g", { fill: "currentColor", "text-anchor": "middle" });
-  appendSvg(text, "text", { class: "approval-stamp-subtitle", x: "44", y: "25.5" }).textContent = subtitle;
+  const subtitleText = appendSvg(text, "text", { class: "approval-stamp-subtitle", x: "44", y: "25.5" });
+  subtitleText.textContent = subtitle;
+  if (locale === "en" && subtitle.length >= 9) {
+    subtitleText.setAttribute("textLength", "50");
+    subtitleText.setAttribute("lengthAdjust", "spacingAndGlyphs");
+  }
   const verdictText = appendSvg(text, "text", { class: "approval-stamp-verdict", x: "44", y: "49" });
   verdictText.textContent = label;
   if (label.length > 5) {
@@ -1277,32 +1279,32 @@ function renderApprovalStamp(
 
 function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
   const errCard = root.appendChild(el("section", "card spotlight tone-danger"));
-  const errorLabel = TASK_ERROR_LABELS.get(task.error?.trim() ?? "");
-  errCard.appendChild(el("div", "alert danger", errorLabel || task.error || `任务状态：${taskStatusLabel(task.status)}`));
+  errCard.appendChild(el("div", "alert danger", task.error
+    ? translateTaskError(task.error) : t("taskStatus", { status: taskStatusLabel(task.status) })));
   renderRecoveryActions(errCard, task, state, cb);
 }
 
 function renderRecoveryActions(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
   if (task.kind !== "cli_exec") return;
   const actions = root.appendChild(el("div", "action-row"));
-  const retryBtn = iconButton("btn btn-sm", "重新执行", icons.rotateCcw());
+  const retryBtn = iconButton("btn btn-sm", t("retryTask"), icons.rotateCcw());
   retryBtn.disabled = state.submitting;
   retryBtn.addEventListener("click", async () => {
-    const res = await cb.rpc.retryTask(task.task_id);
-    state.feedback = res.error
-      ? { tone: "danger", text: res.error }
-      : { tone: "ok", text: "已重新排队执行。" };
+    const { error } = await cb.rpc.retryTask(task.task_id);
+    state.feedback = error
+      ? { tone: "danger", text: () => translateTaskError(error) }
+      : { tone: "ok", text: message("retryQueued") };
     await cb.onRefresh();
   });
   actions.appendChild(retryBtn);
   if (task.worktree_path || task.thread_id) {
-    const resumeBtn = iconButton("btn btn-sm", "继续执行", icons.play());
+    const resumeBtn = iconButton("btn btn-sm", t("resumeTask"), icons.play());
     resumeBtn.disabled = state.submitting;
     resumeBtn.addEventListener("click", async () => {
-      const res = await cb.rpc.resumeTask(task.task_id);
-      state.feedback = res.error
-        ? { tone: "danger", text: res.error }
-        : { tone: "ok", text: "已在原工作树恢复执行。" };
+      const { error } = await cb.rpc.resumeTask(task.task_id);
+      state.feedback = error
+        ? { tone: "danger", text: () => translateTaskError(error) }
+        : { tone: "ok", text: message("resumed") };
       await cb.onRefresh();
     });
     actions.appendChild(resumeBtn);
@@ -1325,7 +1327,7 @@ function renderActivityTab(
   const contractFields = contract.filter(([, value]) => value);
   if (contractFields.length) {
     const section = tabBody.appendChild(el("section", "workspace-contract"));
-    section.appendChild(el("h2", "brief-section-title", "工作区契约"));
+    section.appendChild(el("h2", "brief-section-title", t("workspaceContract")));
     const fields = section.appendChild(el("dl", "brief-contract mono"));
     for (const [name, value] of contractFields) {
       fields.appendChild(el("dt", "muted", name));
@@ -1343,7 +1345,7 @@ function renderActivityTab(
 
   if (task.steering_messages?.length) {
     const steerSec = tabBody.appendChild(el("div", "brief-section"));
-    steerSec.appendChild(el("h2", "brief-section-title", `历史返工指引（${task.steering_messages.length} 次）`));
+    steerSec.appendChild(el("h2", "brief-section-title", t("reworkHistory", { count: task.steering_messages.length })));
     const ul = steerSec.appendChild(el("ul", "event-list"));
     for (const s of task.steering_messages) {
       ul.appendChild(el("li", "", `#${s.seq ?? ""} ${s.instruction || ""}`));
@@ -1354,9 +1356,9 @@ function renderActivityTab(
   const events = task.events || [];
   const filtered = state.showRawEvents ? events : events.filter((e) => !isRawEvent(e));
   evHead.appendChild(
-    el("h2", "brief-section-title", `任务事件流（显示 ${filtered.length} / 总计 ${task.events_total ?? events.length}）`)
+    el("h2", "brief-section-title", t("taskEvents", { shown: filtered.length, total: task.events_total ?? events.length }))
   );
-  const rawToggle = el("button", "btn btn-sm", state.showRawEvents ? "隐藏原始流事件" : "显示原始流事件");
+  const rawToggle = el("button", "btn btn-sm", state.showRawEvents ? t("hideRawEvents") : t("showRawEvents"));
   rawToggle.type = "button";
   rawToggle.addEventListener("click", () => {
     state.showRawEvents = !state.showRawEvents;
@@ -1366,7 +1368,7 @@ function renderActivityTab(
 
   const list = tabBody.appendChild(el("ul", "event-list"));
   if (!filtered.length) {
-    list.appendChild(el("li", "muted", "暂无事件记录。"));
+    list.appendChild(el("li", "muted", t("noEvents")));
   } else {
     for (const ev of [...filtered].reverse()) {
       const li = list.appendChild(el("li", "event-item"));
@@ -1375,7 +1377,9 @@ function renderActivityTab(
       if (fullTime) time.title = fullTime;
       const type = ev.event_type || "event";
       li.appendChild(el("span", `pill mono ${TASK_EVENT_TONES.get(type) ?? "muted"}`, type));
-      li.appendChild(el("span", "", ev.message || ""));
+      const summary = ev.message || "";
+      li.appendChild(el("span", "", getLocale() === "en"
+        ? translateReviewSummary(translateActivitySummary(translateTaskError(summary))) : summary));
     }
   }
 }
@@ -1400,11 +1404,11 @@ function renderPrTabs(
   rerender: () => void
 ): void {
   tabs.setAttribute("role", "tablist");
-  tabs.setAttribute("aria-label", "任务详情");
+  tabs.setAttribute("aria-label", t("taskDetails"));
   const items = [
-    { key: "overview", label: "概览", icon: icons.fileText },
-    { key: "diff", label: "代码变更", icon: icons.code, count: fileCount },
-    { key: "activity", label: "活动轨迹", icon: icons.activity, count: activityCount },
+    { key: "overview", label: t("overviewTab"), icon: icons.fileText },
+    { key: "diff", label: t("diffTab"), icon: icons.code, count: fileCount },
+    { key: "activity", label: t("activityTab"), icon: icons.activity, count: activityCount },
   ] as const;
   const activate = (key: BriefViewState["activeTab"]) => {
     if (state.activeTab !== key) showBriefTab(state, key, rerender);
@@ -1436,13 +1440,13 @@ function renderChangedFiles(
   const stat = parseDiffStat(statText, files);
   const stats = new Map(stat?.entries.map((entry) => [entry.path, entry]));
   const section = container.appendChild(el("section", "brief-section"));
-  section.appendChild(el("h3", "brief-section-title", `变更文件 · ${files.length}`));
+  section.appendChild(el("h3", "brief-section-title", t("changedFiles", { count: files.length })));
   const list = section.appendChild(el("ul", "brief-file-list"));
   if (stat) list.setAttribute("style", `--diff-stat-number-width: ${stat.numberWidth}ch`);
   for (const path of files) {
     const row = list.appendChild(el("li", "brief-file-row"));
     const diff = row.appendChild(iconButton("brief-file-link mono", path, icons.fileText()));
-    diff.title = `查看 ${path} 的 Diff`;
+    diff.title = t("viewFileDiff", { path });
     diff.addEventListener("click", () => onDiff(path));
     row.addEventListener("click", (event) => {
       if (event.target === row) onDiff(path);
@@ -1456,7 +1460,7 @@ function renderChangedFiles(
 
     const open = row.appendChild(el("button", "btn btn-xs brief-file-open"));
     open.type = "button";
-    open.title = `在侧边栏打开源码：${path}`;
+    open.title = t("openFileTitle", { path });
     open.setAttribute("aria-label", open.title);
     open.appendChild(icons.externalLink());
     open.addEventListener("click", () => void onOpenFile(path));
@@ -1469,6 +1473,7 @@ export function renderBriefView(
   cb: BriefCallbacks
 ): void {
   const focused = document.activeElement;
+  const focusedLocale = focused?.classList.contains("locale-toggle");
   const focusedTab = focused?.classList.contains("pr-tab") ? focused.id : null;
   const focusedDiffControl = focused?.closest(".diff-mode-tabs, .diff-stat-list") ? focused.id : null;
   root.replaceChildren();
@@ -1477,25 +1482,31 @@ export function renderBriefView(
   const header = root.appendChild(el("header", "top-bar brief-header"));
   const headerLeft = header.appendChild(el("div", "top-bar-left"));
   const backBtn = headerLeft.appendChild(iconButton(
-    "btn btn-sm dashboard-action brief-back-btn", state.inlineMode ? "控制塔" : "返回控制塔", icons.chevronLeft()
+    "btn btn-sm dashboard-action brief-back-btn", state.inlineMode ? t("controlTower") : t("backToDashboard"), icons.chevronLeft()
   ));
   backBtn.addEventListener("click", cb.onBackToDashboard);
+  const headerRight = header.appendChild(el("div", "top-bar-right"));
+  const appendLocaleToggle = () => {
+    const toggle = headerRight.appendChild(renderLocaleToggle(cb.onRerender));
+    if (focusedLocale) toggle.focus({ preventScroll: true });
+  };
 
   if (!payload || payload.daemon_conflict || payload.error || !payload.task) {
-    headerLeft.appendChild(el("h1", "top-title title", state.taskId ? `任务 ${state.taskId}` : "任务简报"));
+    appendLocaleToggle();
+    headerLeft.appendChild(el("h1", "top-title title", state.taskId ? t("taskHeading", { taskId: state.taskId }) : t("brief")));
     const alert = root.appendChild(el("div", "alert danger"));
     if (payload?.daemon_conflict) {
       alert.setAttribute("role", "alert");
       const message = alert.appendChild(el("div"));
-      message.appendChild(el("strong", "", "Mode B 守护进程版本或目录冲突"));
-      if (payload.error) message.appendChild(el("p", "", payload.error));
-      message.appendChild(el("p", "", "请停止并重启守护进程，然后重新打开任务简报。"));
+      message.appendChild(el("strong", "", t("daemonConflictTitle")));
+      if (payload.error) message.appendChild(el("p", "", translateTaskError(payload.error)));
+      message.appendChild(el("p", "", t("briefDaemonRestart")));
       message.appendChild(el("pre", "raw-pre", "python3 ctl.py daemon-stop\npython3 ctl.py daemon-start"));
     } else {
       alert.textContent =
         payload?.daemon_unreachable
-          ? `无法连接 Mode B 守护进程（${payload.daemon_url || "http://127.0.0.1:18923"}）。请确认已启动 daemon。`
-          : `加载任务简报失败：${payload?.error || "任务不存在"}`;
+          ? t("briefDaemonUnreachable", { url: payload.daemon_url || "http://127.0.0.1:18923" })
+          : t("briefError", { error: payload?.error ? translateTaskError(payload.error) : t("taskMissing") });
     }
     return;
   }
@@ -1521,7 +1532,7 @@ export function renderBriefView(
   const statText = (active.diff_stat ?? (isCurrent ? approval?.diff_stat : ""))?.trim() ?? "";
   const tabs = !state.inlineMode ? root.appendChild(el("div", "pr-tabs")) : null;
 
-  const setNotice = (tone: "ok" | "warn" | "danger", text: string) => {
+  const setNotice = (tone: "ok" | "warn" | "danger", text: () => string) => {
     state.feedback = { tone, text };
     cb.onRerender();
   };
@@ -1529,11 +1540,11 @@ export function renderBriefView(
   const handleOpenFile: FileClickHandler = async (target: string) => {
     const res = await cb.host.openWorkspaceFile(target, repoRoot);
     if (res.outcome === "opened") {
-      setNotice("ok", `已在侧边栏打开：${res.displayPath}`);
+      setNotice("ok", message("openFileOk", { path: res.displayPath }));
     } else if (res.outcome === "copied") {
-      setNotice("warn", `当前视图无侧边栏，已复制路径：${res.displayPath}`);
+      setNotice("warn", message("openFileCopied", { path: res.displayPath }));
     } else {
-      setNotice("warn", `无法在当前视图打开：${res.displayPath}`);
+      setNotice("warn", message("openFileFailed", { path: res.displayPath }));
     }
   };
 
@@ -1553,7 +1564,6 @@ export function renderBriefView(
   const diffState = state.diffState;
   const files = roundFiles ?? diffState.changedFiles;
 
-  const headerRight = header.appendChild(el("div", "top-bar-right"));
   const titleWrap = header.appendChild(el("div", "title-wrap"));
   const titleRow = titleWrap.appendChild(el("div", "brief-title-row"));
   const title = task.label || task.task_id;
@@ -1569,20 +1579,20 @@ export function renderBriefView(
   const statusPill = subPills.appendChild(el("span", `pill status-pill ${tone}${isLive ? " is-live" : ""}`, taskStatusLabel(task.status)));
   const copyId = subPills.appendChild(el("button", "pill mono muted brief-copy-id", task.task_id));
   copyId.type = "button";
-  copyId.title = "点击复制任务 ID";
-  copyId.setAttribute("aria-label", `复制任务 ID：${task.task_id}`);
+  copyId.title = t("copyTaskIdTitle");
+  copyId.setAttribute("aria-label", t("copyTaskId", { taskId: task.task_id }));
   copyId.appendChild(icons.copy());
   copyId.addEventListener("click", async () => {
     try {
       const copy = navigator.clipboard?.writeText?.(task.task_id);
       if (!copy) {
-        setNotice("warn", "当前环境不支持剪贴板，请手动复制任务 ID。");
+        setNotice("warn", message("copyTaskIdUnavailable"));
         return;
       }
       await copy;
-      setNotice("ok", `已复制任务 ID：${task.task_id}`);
+      setNotice("ok", message("taskIdCopied", { taskId: task.task_id }));
     } catch {
-      setNotice("warn", "复制失败，请手动复制任务 ID。");
+      setNotice("warn", message("copyTaskIdFailed"));
     }
   });
   const agentTag = [spec.role, spec.model || spec.agent, spec.effort].filter(Boolean).join(" · ");
@@ -1604,7 +1614,7 @@ export function renderBriefView(
       subPills.appendChild(el("span", "pill muted brief-role-meta", reviewerTag));
     }
   }
-  if (task.rework_count) subPills.appendChild(el("span", "pill warn", `返工 #${task.rework_count}`));
+  if (task.rework_count) subPills.appendChild(el("span", "pill warn", t("reworkNumber", { count: task.rework_count })));
   if (approval && resolvedStatus !== null) {
     titleWrap.classList.add("has-approval-stamp");
     const { stamp } = renderApprovalStamp(task, current, approval, resolvedStatus, animateResolved);
@@ -1614,7 +1624,7 @@ export function renderBriefView(
   state.animateResolved = false;
 
   if (state.inlineMode) {
-    const expandBtn = el("button", "btn btn-sm", "展开完整简报");
+    const expandBtn = el("button", "btn btn-sm", t("expandFullBrief"));
     expandBtn.type = "button";
     expandBtn.addEventListener("click", () => {
       state.inlineMode = false;
@@ -1624,18 +1634,19 @@ export function renderBriefView(
   }
   const refreshBtn = el("button", "btn btn-sm dashboard-action refresh-action");
   refreshBtn.type = "button";
-  refreshBtn.title = "刷新";
-  refreshBtn.setAttribute("aria-label", "刷新");
+  refreshBtn.title = t("refresh");
+  refreshBtn.setAttribute("aria-label", t("refresh"));
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
   headerRight.appendChild(refreshBtn);
+  appendLocaleToggle();
 
   // Active model context attachment banner
   const attachedLabel = cb.host.getAttachedLabel();
   if (attachedLabel && cb.host.canUpdateContext()) {
     const ctxBanner = root.appendChild(el("div", "alert info row-between"));
-    ctxBanner.appendChild(el("span", "", `已附带到下一条消息：${attachedLabel}`));
-    const clearCtxBtn = el("button", "btn btn-xs", "清除上下文");
+    ctxBanner.appendChild(el("span", "", t("attachedContext", { label: attachedLabel })));
+    const clearCtxBtn = el("button", "btn btn-xs", t("clearContext"));
     clearCtxBtn.type = "button";
     clearCtxBtn.addEventListener("click", async () => {
       await cb.host.clearModelContext();
@@ -1661,7 +1672,7 @@ export function renderBriefView(
     return;
   }
   if (tabs && state.activeTab === "diff") {
-    if (hasOtherRounds) panel.appendChild(el("h2", "brief-section-title", `R${active.round} · 代码变更`));
+    if (hasOtherRounds) panel.appendChild(el("h2", "brief-section-title", t("roundCodeChanges", { round: active.round })));
     if (statText) {
       const stat = panel.appendChild(el("details", "diff-stat"));
       stat.open = state.diffStatOpen;
@@ -1671,7 +1682,7 @@ export function renderBriefView(
         state.diffStatOpen = lastOpen = stat.open;
       });
       const label = stat.appendChild(el("summary", "icon-label"));
-      label.append(icons.chevronDown(), document.createTextNode("变更统计"));
+      label.append(icons.chevronDown(), document.createTextNode(t("diffStat")));
       const totals = renderDiffStatSummary(statText);
       if (totals) label.appendChild(totals);
       stat.appendChild(renderDiffStatBody(statText, (file) => {
@@ -1695,11 +1706,11 @@ export function renderBriefView(
     const error = task.error?.trim();
     if (task.status === "cancelled" && ((resolvedStatus === "rejected" && error === "approval_rejected") ||
         (resolvedStatus === "expired" && error === "approval_expired"))) {
-      recoveryMessage = TASK_ERROR_LABELS.get(error);
+      recoveryMessage = translateTaskError(error);
     }
     if (reason || recoveryMessage) {
       const strip = panel.appendChild(el("div", `approval-resolved-strip${animateResolved ? " is-entering" : ""}`));
-      if (reason) strip.appendChild(el("span", "approval-evidence", `升级人工原因：${reason}`));
+      if (reason) strip.appendChild(el("span", "approval-evidence", t("escalationEvidence", { reason })));
       if (recoveryMessage) {
         strip.appendChild(el("span", "", recoveryMessage));
         renderRecoveryActions(strip, task, state, cb);
@@ -1713,11 +1724,11 @@ export function renderBriefView(
 
   const summaryCard = panel.appendChild(el("section", "card brief-overview"));
   const sumTop = summaryCard.appendChild(el("div", "row-between brief-overview-head"));
-  sumTop.appendChild(el("h2", "card-title", "执行概览"));
+  sumTop.appendChild(el("h2", "card-title", t("overview")));
   if (hasOtherRounds) {
     const switcher = sumTop.appendChild(el("div", "pill-row brief-rounds"));
     switcher.setAttribute("role", "group");
-    switcher.setAttribute("aria-label", "执行轮次");
+    switcher.setAttribute("aria-label", t("rounds"));
     const roundNumbers = [...new Set([...rounds.map((r) => r.round), currentNum])].sort((a, b) => a - b);
     for (const number of roundNumbers) {
       const isCurrentRound = number === currentNum;
@@ -1725,9 +1736,9 @@ export function renderBriefView(
       const selected = number === active.round;
       const btn = el("button", `chip-btn${selected ? " active" : ""}`, `R${number}${isCurrentRound ? " " : ""}`);
       if (isCurrentRound) {
-        btn.appendChild(el("span", "brief-round-current", "· 当前"));
-        btn.setAttribute("aria-label", `R${number}，当前轮次`);
-        btn.title = "跟随当前轮次";
+        btn.appendChild(el("span", "brief-round-current", t("currentRound")));
+        btn.setAttribute("aria-label", t("currentRoundAria", { round: number }));
+        btn.title = t("followRound");
       }
       btn.type = "button";
       btn.disabled = state.submitting;
@@ -1757,12 +1768,12 @@ export function renderBriefView(
   }
 
   const conclusion = summaryCard.appendChild(el("div", "brief-section brief-conclusion"));
-  renderRichSummary(
-    conclusion.appendChild(el("div", "rich-text")),
-    active.coder_summary || (isCurrent && !approval?.checkpoint_round && task.status !== "queued" && task.final_message) ||
-      (isCurrent && task.status === "running" ? "正在执行中..." : "暂无输出总结。"),
-    handleOpenFile
-  );
+  const summary = active.coder_summary ||
+    (isCurrent && !approval?.checkpoint_round && task.status !== "queued" && task.final_message) ||
+    t(isCurrent && task.status === "running" ? "executionRunning" : "noSummary");
+  renderRichSummary(conclusion.appendChild(el("div", "rich-text")),
+    getLocale() === "en" ? translateReviewSummary(summary) : summary, handleOpenFile);
+
 
   const openDiff = (file?: string) => {
     if (file) diffState.selectedFile = file;
@@ -1781,7 +1792,7 @@ export function renderBriefView(
   if (state.inlineMode) {
     if (files.length || approval?.has_diff || payload.has_diff) {
       const footer = panel.appendChild(el("div", "inline-footer"));
-      const label = files.length ? `展开代码 Diff（${files.length} 文件）` : "展开代码 Diff";
+      const label = files.length ? t("showDiffCount", { count: files.length }) : t("showDiff");
       const button = footer.appendChild(iconButton("btn btn-sm", label, icons.code()));
       button.addEventListener("click", () => openDiff());
     }

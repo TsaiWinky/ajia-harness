@@ -9,6 +9,7 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import { HostBridge } from "./host";
+import { getLocale, initLocale, message, t, translateTaskError } from "./i18n";
 import { el, formatDuration } from "./markdown";
 import { HttpDaemonRpc, McpAppRpc, type HarnessRpc } from "./rpc";
 import type { BriefPayload, DashboardPayload } from "./types";
@@ -83,14 +84,14 @@ function syncWebUrl(nextUrl: string, replace = false): void {
 }
 
 function syncDocumentTitle(): void {
-  if (!standaloneWeb) return;
-  if (mode === "brief" && briefState) {
+  if ((mode === "brief" || mode === "inline-status") && briefState) {
     const label = briefState.payload?.task?.label || briefState.taskId;
-    document.title = label ? `${label} · Ajia Harness` : "Ajia Harness 决策简报";
+    document.title = label ? `${label} · Ajia Harness` : t("brandBrief");
     return;
   }
   const pending = dashboardState.payload?.counts?.waiting_for_approval ?? 0;
-  document.title = pending > 0 ? `(${pending} 待定夺) Ajia Harness 控制塔` : "Ajia Harness 控制塔";
+  document.title = pending === 1 ? t("brandDashboardOnePending")
+    : pending > 1 ? t("brandDashboardPending", { count: pending }) : t("brandDashboard");
 }
 
 type ViewMode = "dashboard" | "brief" | "inline-status" | "waiting" | "cancelled";
@@ -115,11 +116,22 @@ let dashboardFallbackTimer: number | null = null;
 let pollTimer: number | null = null;
 let displayTimer: number | null = null;
 let refreshRequest: symbol | null = null;
+let loadingLabel: (() => string) | null = null;
+
+function showLoading(label: () => string): void {
+  loadingLabel = label;
+  root.replaceChildren(el("div", "loading-shell", label()));
+  syncDocumentTitle();
+}
 
 function applyHostContext(ctx: McpUiHostContext | undefined) {
   if (!ctx) return;
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.locale && getLocale() !== initLocale(ctx.locale)) {
+    if (loadingLabel) showLoading(loadingLabel);
+    else render();
+  }
   if (ctx.toolInfo) {
     const callId = ctx.toolInfo.id;
     if (callId != null && (cancelledToolCallIds.has(callId) || previousToolCallIds.has(callId))) return;
@@ -286,16 +298,17 @@ function syncTimers() {
       const approval = briefState.payload.approval ?? briefState.payload.task?.approval;
       if (!approval?.is_pending || typeof approval.remaining_sec !== "number") return;
       approval.remaining_sec = Math.max(0, approval.remaining_sec - 1);
-      countdown.textContent = `剩余 ${formatDuration(approval.remaining_sec)}`;
+      countdown.textContent = t("countdown", { time: formatDuration(approval.remaining_sec) });
     }, 1000);
   }
 }
 
 function render() {
+  loadingLabel = null;
   if (mode === "waiting" || mode === "cancelled") {
     const text = mode === "waiting"
-      ? toolTaskId ? `正在等待任务 ${toolTaskId} 状态更新…` : "正在等待任务状态更新…"
-      : toolTaskId ? `任务 ${toolTaskId} 的工具调用已取消。` : "工具调用已取消。";
+      ? toolTaskId ? t("waitingTask", { taskId: toolTaskId }) : t("waiting")
+      : toolTaskId ? t("cancelledTaskCall", { taskId: toolTaskId }) : t("cancelledCall");
     const status = el("div", "inline-task-bar");
     status.setAttribute("role", "status");
     status.appendChild(el("span", "inline-task-detail", text)).title = text;
@@ -333,7 +346,7 @@ function render() {
         switchView("brief");
         briefState = createBriefViewState(taskId, null, false);
         syncWebUrl(buildWebBriefUrl(taskId, approvalId));
-        root.replaceChildren(el("div", "loading-shell", `正在加载任务 ${taskId} 决策简报...`));
+        showLoading(message("loadingBrief", { taskId }));
         void refreshBrief(true, approvalId);
       },
       onRefresh: () => refreshDashboard(false),
@@ -348,7 +361,7 @@ async function refreshDashboard(silent: boolean): Promise<void> {
   if (mode !== "dashboard" || refreshRequest) return;
   const request = refreshRequest = Symbol();
   if (!silent && !dashboardState.payload) {
-    root.replaceChildren(el("div", "loading-shell", "正在加载控制塔..."));
+    showLoading(message("loadingDashboard"));
   }
   try {
     const data = await rpc.listTasks();
@@ -369,7 +382,7 @@ async function refreshBrief(silent: boolean, approvalId?: string | null, afterDe
   // A decision needs a fresh brief even if a pre-decision refresh is still in flight.
   const request = refreshRequest = Symbol();
   if (!silent && !cur.payload) {
-    root.replaceChildren(el("div", "loading-shell", "正在刷新任务简报..."));
+    showLoading(message("refreshingBrief"));
   }
   try {
     const data = await rpc.getTaskBrief(cur.taskId, approvalId);
@@ -386,7 +399,7 @@ async function refreshBrief(silent: boolean, approvalId?: string | null, afterDe
     }
   } catch (err) {
     if (refreshRequest !== request || cur.submittingPhase) return;
-    if (cur.payload) cur.feedback = { tone: "danger", text: String(err) };
+    if (cur.payload) cur.feedback = { tone: "danger", text: () => translateTaskError(String(err)) };
     else cur.payload = { error: String(err) };
   } finally {
     if (refreshRequest === request) {
@@ -474,7 +487,7 @@ function wireMcpHost(mcpApp: App) {
         if (dashboardState.payload) {
           render();
         } else {
-          root.replaceChildren(el("div", "loading-shell", "正在加载 Ajia Harness 控制塔..."));
+          showLoading(message("loadingAppDashboard"));
         }
         scheduleDashboardFallback();
       }
@@ -527,7 +540,7 @@ function wireMcpHost(mcpApp: App) {
           daemon_conflict: payload?.daemon_conflict,
           daemon_unreachable: payload?.daemon_unreachable,
           daemon_url: payload?.daemon_url,
-          error: payload?.error || textBlock?.text || "未收到任务状态。",
+          error: payload?.error || textBlock?.text || t("noTaskStatus"),
         });
         toolResultForCall = { taskId: resolvedTaskId };
       } else if (connected && canLoadDashboardFallback()) {
@@ -562,7 +575,7 @@ function openWebRouteFromLocation() {
   if (taskId) {
     switchView("brief");
     briefState = createBriefViewState(taskId, null, false);
-    root.replaceChildren(el("div", "loading-shell", `正在加载任务 ${taskId} 决策简报...`));
+    showLoading(message("loadingBrief", { taskId }));
     void refreshBrief(true, approvalId);
   } else {
     switchView("dashboard");
@@ -592,6 +605,8 @@ document.addEventListener?.("visibilitychange", () => {
 });
 
 async function boot() {
+  initLocale();
+  showLoading(message("connecting"));
   if (!app) {
     connected = true;
     const bootstrap = readWebBootstrap();
@@ -610,7 +625,8 @@ async function boot() {
     scheduleDashboardFallback();
   } catch (err) {
     if (mode !== "cancelled") {
-      root.replaceChildren(el("div", "alert danger", `连接宿主失败：${String(err)}`));
+      loadingLabel = null;
+      root.replaceChildren(el("div", "alert danger", t("hostConnectionFailed", { error: String(err) })));
     }
   }
 }

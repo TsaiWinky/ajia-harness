@@ -1,4 +1,5 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
+import { t } from "./i18n";
 import type {
   ApprovalDecision,
   BriefPayload,
@@ -207,7 +208,7 @@ export class HttpDaemonRpc implements HarnessRpc {
         data: {
           daemon_unreachable: true,
           daemon_url: this.baseUrl || window.location?.origin || "http://127.0.0.1:18923",
-          error: `无法连接到本地守护进程：${String(err)}`,
+          error: t("daemonConnectionFailed", { error: String(err) }),
         },
       };
     }
@@ -333,7 +334,7 @@ export class HttpDaemonRpc implements HarnessRpc {
     return {
       ok,
       pruned_count: prunedCount,
-      ...(ok ? {} : { error: typeof data.error === "string" ? data.error : "清理失败" }),
+      ...(ok ? {} : { error: typeof data.error === "string" ? data.error : t("pruneFailed") }),
     };
   }
 
