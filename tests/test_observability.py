@@ -714,4 +714,10 @@ def test_mcp_app_bundle_contains_observability_without_external_assets():
     ):
         assert marker in script or json.dumps(marker)[1:-1].lower() in script.lower()
     assert not re.search(r"<(?:script|link)[^>]*\s(?:src|href)\s*=|@import", html)
-    assert "localStorage" not in html
+    # Only the guarded locale preference helper in i18n.ts may touch localStorage.
+    storage_files = [
+        p.relative_to(ROOT).as_posix()
+        for p in sorted((ROOT / "mcp_app" / "src").rglob("*.ts"))
+        if "localStorage" in p.read_text(encoding="utf-8")
+    ]
+    assert storage_files == ["mcp_app/src/i18n.ts"]
