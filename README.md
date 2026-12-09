@@ -78,10 +78,22 @@ Ajia Harness 是**按需介入的轻量治理插件**，不是要替代你主界
 
 ## 快速开始
 
-> **前提**：本机已安装 **Python 3.11+**（可选 `uv`）、**Git**，以及已登录的官方 **`codex`** 或 **`claude`** CLI。
-> 只读调研（`researcher`）、只读审查（`reviewer`）与自动 AI 审查需要 Codex；Claude 支持在隔离工作树中执行写入任务。
+> 插件需要本机有 **Bash**、**Python 3.11+**（可选 `uv`）和 **Git**。派单还需要已登录的官方 **`codex`** 或 **`claude`** CLI。
+> 只读调研（`researcher`）、只读审查（`reviewer`）与自动 AI 审查需要 Codex。Claude 支持在隔离工作树中执行写入任务。
 
 ### 安装插件
+
+#### 只装了 Antigravity 桌面客户端
+
+在 Antigravity 的**本地会话**里粘贴这句话。
+
+```text
+请按仓库说明为本机 Antigravity 安装 https://github.com/TsaiWinky/ajia-harness（免 agy）。
+```
+
+安装步骤和验证方法见[桌面端安装指南](docs/install-antigravity.md)。
+
+#### 已安装 Antigravity CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness

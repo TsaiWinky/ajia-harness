@@ -78,10 +78,22 @@ Ajia Harness is a **lightweight, on-demand governance plugin**, not a heavy stan
 
 ## Quick Start
 
-> **Prerequisites**: **Python 3.11+** (`uv` optional), **Git**, and an authenticated official **`codex`** or **`claude`** CLI.
-> Read-only `researcher` / `reviewer` tasks and automatic AI review require Codex; Claude supports write tasks inside isolated worktrees.
+> The plugin requires **Bash**, **Python 3.11+** (`uv` optional), and **Git**. Dispatching tasks also requires an authenticated official **`codex`** or **`claude`** CLI.
+> Read-only `researcher` / `reviewer` tasks and automatic AI review require Codex. Claude supports write tasks inside isolated worktrees.
 
 ### Install Plugin
+
+#### With the Antigravity desktop app
+
+Paste this prompt into a **local conversation** in Antigravity.
+
+```text
+Follow the repo instructions to install https://github.com/TsaiWinky/ajia-harness in my local Antigravity app without agy.
+```
+
+See the [desktop installation guide](docs/install-antigravity.md) for the steps and verification.
+
+#### With the Antigravity CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
