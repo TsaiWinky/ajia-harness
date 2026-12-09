@@ -16,6 +16,8 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 
 from ajia_harness.platform_support import lock_exclusive, open_without_following
 
+INSTALL_TIMEOUT_SEC = 300
+
 
 def log(message: str) -> None:
     print(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {message}", flush=True)
@@ -29,7 +31,7 @@ def bootstrap(data_dir: Path) -> None:
     stamp = venv_dir / ".deps_installed"
     fd = open_without_following(data_dir / ".bootstrap.lock", create=True)
     try:
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + INSTALL_TIMEOUT_SEC + 30
         while True:
             try:
                 lock_exclusive(fd)
@@ -52,7 +54,7 @@ def bootstrap(data_dir: Path) -> None:
             env = {**os.environ, "UV_HTTP_TIMEOUT": os.environ.get("UV_HTTP_TIMEOUT", "15"),
                    "UV_HTTP_RETRIES": os.environ.get("UV_HTTP_RETRIES", "1")}
             subprocess.run([uv, "pip", "install", "--python", str(executable), *requirements],
-                           env=env, check=True, timeout=120)
+                           env=env, check=True, timeout=INSTALL_TIMEOUT_SEC)
         else:
             log("Installing dependencies with pip")
             probe = subprocess.run([str(executable), "-m", "pip", "--version"],
@@ -60,7 +62,7 @@ def bootstrap(data_dir: Path) -> None:
             if probe.returncode:
                 subprocess.run([str(executable), "-m", "ensurepip"], check=True, timeout=30)
             subprocess.run([str(executable), "-m", "pip", "--disable-pip-version-check", "--timeout", "15",
-                            "--retries", "1", "install", *requirements], check=True, timeout=120)
+                            "--retries", "1", "install", *requirements], check=True, timeout=INSTALL_TIMEOUT_SEC)
         stamp.touch()
         log("Bootstrap complete")
     finally:
@@ -68,4 +70,7 @@ def bootstrap(data_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    bootstrap(Path(sys.argv[1]).resolve())
+    try:
+        bootstrap(Path(sys.argv[1]).resolve())
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"Dependency setup timed out after {exc.timeout:g} seconds") from None
