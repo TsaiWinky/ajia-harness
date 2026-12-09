@@ -27,6 +27,7 @@ export interface HostVerificationResult {
 
 export interface HostVerification {
   all_passed?: boolean | null;
+  snapshot_matches?: boolean;
   passed_count?: number;
   total?: number;
   results?: HostVerificationResult[];
@@ -71,6 +72,7 @@ export interface AiReview {
   decision?: string;
   verdict?: string;
   risk_level?: string;
+  test_audit_passed?: boolean | null;
   tests_passed?: boolean | null;
   summary?: string;
   escalation_reason?: string;
@@ -132,6 +134,14 @@ export interface TaskUsage {
   total: UsageBucket;
 }
 
+export interface CompletionEvidence {
+  process_exit_ok?: boolean | null;
+  host_verified?: boolean | null;
+  reviewer_verdict?: string | null;
+  test_audit_passed?: boolean | null;
+  zero_diff?: boolean | null;
+}
+
 export interface TaskRound {
   round: number;
   rework_count?: number;
@@ -148,6 +158,7 @@ export interface TaskRound {
   prechecks?: PrecheckSummary | null;
   commit_preflight?: CommitPreflight | null;
   ai_review?: AiReview | null;
+  completion_evidence?: CompletionEvidence;
   outcome?: string;
   usage?: TaskUsage;
   duration_sec?: number;
@@ -164,6 +175,7 @@ export interface ApprovalRecord {
   remaining_sec?: number;
   is_pending?: boolean;
   changed_files?: string[];
+  snapshot?: [string, string] | null;
   diff_stat?: string;
   has_diff?: boolean;
   diff_preview_chars?: number;
@@ -211,11 +223,14 @@ export interface TaskRecord {
   approval_history?: ApprovalHistoryEntry[];
   ai_review?: AiReview | null;
   host_verification?: HostVerification | null;
+  completion_evidence?: CompletionEvidence;
   rounds?: TaskRound[];
   live_activity?: LiveActivity;
   usage?: TaskUsage;
   active_round_usage?: TaskUsage;
   active_round_prechecks?: PrecheckSummary;
+  active_round_host_verification?: HostVerification;
+  active_round_completion_evidence?: CompletionEvidence;
   active_round_commit_preflight?: CommitPreflight;
   active_round_stage_finished_at?: Record<string, number>;
   steering_messages?: SteeringMessage[];

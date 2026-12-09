@@ -101,6 +101,7 @@ print("hook output")
     config.write_text(json.dumps({
         "roles": {"reviewer": {"agent": "codex"}},
         "hooks": {event: [{"command": command, "name": event}] for event in HOOK_EVENTS},
+        "review_policy": {"repo_verify_commands": {str(repo): [[sys.executable, "-c", "assert True"]]}},
     }))
 
     def execute(task_id, cmd, cwd, timeout_sec, *, reviewer=False):
@@ -262,6 +263,7 @@ def test_nonblocking_review_hook_failure_still_reviews_its_changes(harness, monk
     repo, config, engine, _, dispatcher = harness
     config.write_text(json.dumps({
         "roles": {"reviewer": {"agent": "codex"}},
+        "review_policy": {"repo_verify_commands": {str(repo): [[sys.executable, "-c", "assert True"]]}},
         "hooks": {"on_before_review": [{
             "command": [sys.executable, "-c",
                         "from pathlib import Path; Path('new.txt').write_text('hook'); print('x' * 5000); raise SystemExit(8)"],
@@ -320,6 +322,7 @@ def test_notifications_are_best_effort_and_outside_lifecycle_lock(harness, monke
     repo, config, engine, runner, dispatcher = harness
     config.write_text(json.dumps({
         "roles": {"reviewer": {"agent": "codex"}},
+        "review_policy": {"repo_verify_commands": {str(repo): [[sys.executable, "-c", "assert True"]]}},
         "hooks": {"on_after_merge": [{"name": "shell failure", "command": "exit 23", "blocking": True}]},
     }))
 
@@ -459,7 +462,7 @@ def test_trusted_global_and_normalized_repo_hooks(harness, tmp_path, monkeypatch
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", Mock())
     task_id = start(engine, repo)
     dispatcher._run_task(task_id)
-    assert engine.get_task(task_id)["status"] == "completed"
+    assert engine.get_task(task_id)["status"] == "waiting_for_approval"
     assert trace.read_text().splitlines() == ["global", "repo", "callback"]
     assert [event["data"]["name"] for event in hook_events(engine, task_id)] == ["global", "repo", "callback"]
 

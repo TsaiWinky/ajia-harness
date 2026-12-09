@@ -18,6 +18,7 @@ from .cli_spec import (
 from .lifecycle_hooks import HookRunner
 from .platform_support import terminate_process_group
 from .review_policy import (
+    STALE_HOST_VERIFICATION_REASON,
     blocking_precheck_scopes, build_reviewer_prompt, check_build_contract, check_protected_paths,
     configured_verify_commands, evaluate_review_policy,
     load_review_policy, load_trusted_prechecks, parse_reviewer_verdict, protected_execution_paths, resolve_verify_commands,
@@ -27,6 +28,7 @@ from .task_engine import StateCommitError, TaskEngine, TaskStatus
 from .worktree_manager import WorktreeManager
 
 _LOG = logging.getLogger(__name__)
+_ZERO_DIFF_REASON = "未产生文件变更，缺少与当前工作区快照匹配且通过的宿主机独立验证证据"
 
 
 def rollback_request_error(
@@ -219,7 +221,7 @@ class CliTaskDispatcher:
                                     pending["worktree_branch"], task_id=task_id)
         except Exception as exc:
             if self.engine.record_cleanup_failure(task_id, str(exc)):
-                _LOG.warning("Could not clean up merged task %s: %s", task_id, exc)
+                _LOG.warning("Could not clean up completed task %s: %s", task_id, exc)
             return False
         return self.engine.clear_pending_cleanup(task_id)
 
@@ -334,16 +336,33 @@ class CliTaskDispatcher:
             repo_root = Path(str(spec.get("repo_root", BASE_DIR)))
             policy = _task_review_policy(spec)
             paths = {"allowed_paths": policy.get("allowed_paths"), "forbidden_paths": policy.get("forbidden_paths")}
-            checked, snapshot = WorktreeManager.approval_snapshot(res, **paths)
-            if not checked:
-                return False, snapshot
+            zero_diff = False
+            if res["approval"].get("changed_files") == [] and res.get("worktree_path") and res.get("worktree_branch"):
+                checked, snapshot = WorktreeManager.approval_snapshot(res, allowed_paths=None, forbidden_paths=None)
+                if not checked:
+                    return False, snapshot
+                try:
+                    live = WorktreeManager.inspect_changes(Path(res["worktree_path"]), base_commit=res.get("base_commit"))
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    return False, str(exc)
+                if live["snapshot"] != snapshot:
+                    return False, "工作区与已审查快照不一致，请重新验证和审查"
+                zero_diff = not live["has_changes"]
+            if not zero_diff:
+                checked, snapshot = WorktreeManager.approval_snapshot(res, **paths)
+                if not checked:
+                    return False, snapshot
             if res["approval"].get("review_bypassed") and confirm_skip_review is not True:
+                if zero_diff:
+                    return False, "当前任务尚未完成独立验证，请打开审批简报放行验证或确认跳过后完成"
                 return False, "当前改动尚未经过完整审查，请打开审批简报放行审查或确认跳过后合入"
             if commit_subject is not None and snapshot is None:
                 return False, "审批单没有可合入的工作区快照"
             merge_info = {}
             pending_cleanup = None
-            if snapshot is not None:
+            if zero_diff:
+                pending_cleanup = self._pending_cleanup(res, repo_root)
+            elif snapshot is not None:
                 merged, merge_res = WorktreeManager.merge_task(
                     res, repo_root, snapshot, (res.get("approval") or {}).get("changed_files"), **paths,
                     commit_subject=commit_subject, trusted=trusted, cleanup=False,
@@ -357,6 +376,7 @@ class CliTaskDispatcher:
                 ok, saved = self.engine.finalize_cli_approval(
                     task_id=task_id, approval_id=approval_id, source=source, trusted=trusted,
                     merge_info=merge_info, commit_subject=commit_subject, pending_cleanup=pending_cleanup,
+                    zero_diff=zero_diff,
                 )
             except StateCommitError:
                 if merge_info.get("merge_commit"):
@@ -366,7 +386,8 @@ class CliTaskDispatcher:
                 if pending_cleanup:
                     self._try_cleanup(pending_cleanup)
                     saved = self.engine.get_task(task_id) or saved
-                self._notify_hook("on_after_merge", res, saved, merge_info)
+                if not zero_diff:
+                    self._notify_hook("on_after_merge", res, saved, merge_info)
             return ok, saved
 
         return False, f"Invalid decision: {decision}"
@@ -574,9 +595,7 @@ class CliTaskDispatcher:
         spec = task["cli_spec"]
         policy = _task_review_policy(spec)
         run_reviewer = bool(spec.get("auto_review") and policy["enabled"])
-        verify_configured = bool(policy.get("verify_commands") or (
-            run_reviewer and configured_verify_commands(policy, spec["repo_root"])
-        ))
+        verify_configured = bool(configured_verify_commands(policy, spec["repo_root"]))
         verdict = error = host_verification = host_snapshot = reviewed_snapshot = reviewer_spec = None
         prechecks = commit_preflight = None
         precheck_snapshot = None
@@ -590,11 +609,10 @@ class CliTaskDispatcher:
                 break
             if event["event_type"] == "review_gate_authorized" and event["data"].get("trusted") is True:
                 authorized.update(event["data"]["gates"])
-        if changes["has_changes"] or policy.get("verify_commands"):
-            self._update_execution(
-                task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
-                final_message=final_message,
-            )
+        self._update_execution(
+            task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
+            final_message=final_message, zero_diff=not changes["has_changes"],
+        )
 
         def path_blocks() -> list[str]:
             return [f"path:{path}" for path in protected_execution_paths(changes, policy)
@@ -611,7 +629,12 @@ class CliTaskDispatcher:
             wt = Path(task["worktree_path"])
             changes = WorktreeManager.inspect_changes(wt, base_commit=task.get("base_commit"))
             reviewed_snapshot = changes["snapshot"]
-            operation = f"将隔离工作区 `{task['worktree_branch']}`（{len(changes['changed_files'])} 个文件）合并至 {spec['repo_root']}"
+            if host_verification is not None and host_snapshot != reviewed_snapshot:
+                host_verification["snapshot_matches"] = False
+            if changes["has_changes"]:
+                operation = f"将隔离工作区 `{task['worktree_branch']}`（{len(changes['changed_files'])} 个文件）合并至 {spec['repo_root']}"
+            else:
+                operation = "确认未产生文件变更的任务可以完成"
 
         def precheck_started() -> None:
             self._update_execution(
@@ -644,7 +667,7 @@ class CliTaskDispatcher:
             if prechecks is not None or previous is not None:
                 self._update_execution(
                     task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
-                    prechecks=prechecks, clear_prechecks=prechecks is None,
+                    prechecks=prechecks, clear_prechecks=prechecks is None, zero_diff=not changes["has_changes"],
                 )
             if prechecks is not None:
                 self._update_execution(
@@ -729,7 +752,7 @@ class CliTaskDispatcher:
                 if self._verification_cancelled(task_id):
                     return False
             if (not blocked and not hook_block and authorized.issuperset(precheck_blocks) and not commit_blocked
-                    and ((run_reviewer and changes["has_changes"]) or policy.get("verify_commands"))):
+                    and ((run_reviewer and changes["has_changes"]) or verify_configured)):
                 verify_cmds = resolve_verify_commands(policy, spec["repo_root"])
                 if verify_cmds:
                     reviewed_snapshot = None
@@ -744,16 +767,21 @@ class CliTaskDispatcher:
                         cancelled=lambda: self._verification_cancelled(task_id),
                         on_start=lambda proc: self._register_verification(task_id, proc),
                         on_finish=lambda proc: self._unregister_verification(task_id, proc))
-                    self._update_execution(
-                        task_id, "record_cli_event", "host_verify_completed", "宿主机验证完成",
-                        data={k: v for k, v in host_verification.items() if k != "results"},
-                        activity={"kind": "message", "summary": "宿主机验证完成"}, role="system",
-                    )
                 if self._verification_cancelled(task_id):
                     return False
                 if reviewed_snapshot is None:
                     capture_verified_changes()
                     blocked = blocked_paths()
+                if host_verification is not None:
+                    self._update_execution(
+                        task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
+                        host_verification=host_verification, zero_diff=not changes["has_changes"],
+                    )
+                    self._update_execution(
+                        task_id, "record_cli_event", "host_verify_completed", "宿主机验证完成",
+                        data={k: v for k, v in host_verification.items() if k != "results"},
+                        activity={"kind": "message", "summary": "宿主机验证完成"}, role="system",
+                    )
                 if reviewed_snapshot != preflight_snapshot and commit_preflight is not None:
                     commit_preflight = commit_block = None
                     self._update_execution(task_id, "record_cli_commit_preflight", None)
@@ -768,10 +796,11 @@ class CliTaskDispatcher:
                     return False
                 if (run_reviewer and changes["has_changes"] and not blocked
                         and prechecks_passed_or_authorized and not commit_blocked):
-                    self._update_execution(
-                        task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
-                        host_verification=host_verification,
-                    )
+                    if host_verification is None:
+                        self._update_execution(
+                            task_id, "record_cli_round_progress", changes["changed_files"], changes["diff_stat"],
+                            zero_diff=False,
+                        )
                     ok, resolved = resolve_cli_spec(
                         prompt=build_reviewer_prompt(
                             task, changes, policy, host_verification=host_verification, prechecks=prechecks,
@@ -794,13 +823,16 @@ class CliTaskDispatcher:
             raise
         except Exception as exc:
             error = error or str(exc)
-        if reviewed_snapshot is None and task.get("worktree_path") and (changes["has_changes"] or error):
+        if reviewed_snapshot is None and task.get("worktree_path"):
             try:
                 capture_verified_changes()
                 blocked = blocked_paths()
             except Exception as exc:
                 error = error or str(exc)
         review = {}
+        host_stale = host_verification is not None and host_verification.get("snapshot_matches") is False
+        host_passed = (not host_stale and host_verification is not None and reviewed_snapshot is not None
+                       and host_verification.get("all_passed") is True and host_snapshot == reviewed_snapshot)
         path_gate_blocks = path_blocks()
         violations = contract_violations()
         precheck_gate_blocks = [gate for gate in precheck_blocks if gate not in authorized]
@@ -852,8 +884,18 @@ class CliTaskDispatcher:
                 review["commit_preflight"] = commit_preflight
             if host_verification is not None:
                 review["host_verification"] = host_verification
-            if host_verification is not None and not host_verification["all_passed"]:
+            if host_stale:
+                review.update(decision="escalated", escalation_reason=STALE_HOST_VERIFICATION_REASON)
+            elif host_verification is not None and host_verification.get("all_passed") is False:
                 review.update(decision="escalated", escalation_reason="宿主机验证未通过")
+        zero_diff = not changes["has_changes"]
+        complete_zero_diff = (zero_diff and host_passed and not gate_blocks and not violations
+                              and review.get("decision") not in {"escalated", "auto_rework"})
+        if zero_diff and not complete_zero_diff:
+            reason = "未产生文件变更" if host_passed else _ZERO_DIFF_REASON
+            review.update(decision="escalated", escalation_reason="\n".join(filter(None, (
+                reason, review.get("escalation_reason") or review.get("rework_instruction"),
+            ))))
         with self._lifecycle_lock:
             # Policy evaluation may race shutdown/cancel. Recheck inside the same
             # critical section used by stop requests and retain it through finalization.
@@ -868,14 +910,17 @@ class CliTaskDispatcher:
                 "ai_review": review or None,
                 "changed_files": changes.get("changed_files", []),
                 "diff_stat": changes.get("diff_stat", ""),
+                "zero_diff": zero_diff,
                 **self._checkpoint_round(current, reviewed_snapshot),
             }
             if review.get("decision") == "auto_rework":
                 ok, _ = self._update_execution(task_id, "auto_rework_cli_task", review["rework_instruction"], **round_details)
                 return ok
-            if not changes["has_changes"] and review.get("decision") != "escalated":
-                WorktreeManager.cleanup(Path(spec["repo_root"]), Path(task["worktree_path"]), task["worktree_branch"])
-                self._update_execution(task_id, "complete_cli_task", **round_details)
+            if complete_zero_diff:
+                pending_cleanup = self._pending_cleanup(task, Path(spec["repo_root"]))
+                ok, _ = self._update_execution(task_id, "complete_cli_task", pending_cleanup=pending_cleanup, **round_details)
+                if ok:
+                    self._try_cleanup(pending_cleanup)
                 return False
             merge_error = None
             if review.get("decision") == "auto_approved":
@@ -903,7 +948,7 @@ class CliTaskDispatcher:
             if (gate_blocks or violations) and (spec.get("auto_review") or verify_configured):
                 if not prechecks_reached and changes["changed_files"]:
                     missing_gates.append("prechecks")
-                if verify_configured and (host_verification is None or host_snapshot != reviewed_snapshot):
+                if verify_configured and (host_verification is None or host_stale):
                     missing_gates.append("host_verification")
                 if run_reviewer and changes["has_changes"] and not reviewer_started:
                     missing_gates.append("ai_review")
@@ -1000,6 +1045,7 @@ class CliTaskDispatcher:
             current = self.engine.get_task(task_id)
             if not current or current["status"] != TaskStatus.RUNNING.value:
                 return
+            self._update_execution(task_id, "record_cli_process_exit")
 
             if sandbox == "read-only" or not worktree["worktree_path"]:
                 self._update_execution(task_id, "complete_cli_task", final_message=final_message)

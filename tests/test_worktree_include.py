@@ -253,7 +253,7 @@ def test_dispatcher_reports_empty_or_skipped_rules_only_when_configured(repo, di
     dispatcher._run_task(task_id)
 
     task = engine.get_task(task_id)
-    assert task["status"] == "completed"
+    assert task["status"] == "waiting_for_approval"
     events = [event for event in task["events"] if event["event_type"] == "worktree_bootstrap"]
     if rules is None:
         assert not events

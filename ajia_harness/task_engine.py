@@ -23,7 +23,7 @@ from .cli_spec import _task_review_policy, resolve_commit_subject
 from .platform_support import is_pid_alive
 from .review_policy import (
     blocking_precheck_scopes, check_build_contract, configured_verify_commands, load_review_policy,
-    protected_review_paths, review_gate_scope,
+    protected_review_paths, review_gate_scope, reviewer_test_audit,
 )
 
 
@@ -69,6 +69,18 @@ class DeliveryConflict(ValueError):
 
 class StateCommitError(RuntimeError):
     """The task transition could not be durably committed."""
+
+
+def _completion_evidence(round_data: dict[str, Any]) -> dict[str, Any]:
+    host = round_data.get("host_verification") or {}
+    review = round_data.get("ai_review") or {}
+    return {
+        "process_exit_ok": round_data.get("process_exit_ok"),
+        "host_verified": None if host.get("snapshot_matches") is False else host.get("all_passed"),
+        "reviewer_verdict": review.get("verdict"),
+        "test_audit_passed": reviewer_test_audit(review),
+        "zero_diff": round_data.get("zero_diff"),
+    }
 
 
 def _binding_digest(arguments: dict[str, Any]) -> str:
@@ -289,6 +301,8 @@ class TaskRecord:
             result["active_round_commit_preflight"] = copy.deepcopy(self.active_cli_round["commit_preflight"])
         if self.active_cli_round and self.active_cli_round.get("stage_finished_at"):
             result["active_round_stage_finished_at"] = copy.deepcopy(self.active_cli_round["stage_finished_at"])
+        if self.active_cli_round is not None:
+            result["active_round_completion_evidence"] = _completion_evidence(self.active_cli_round)
         if self.approval and self.kind == "cli_exec" and (self.cli_spec or {}).get("sandbox") == "workspace-write":
             approval = result["approval"]
             if approval["commit_subject"] is None:
@@ -464,9 +478,7 @@ class TaskEngine:
             return
         policy = _task_review_policy(spec, load_review_policy)
         run_reviewer = bool(spec.get("auto_review") and policy["enabled"])
-        verify = bool(policy.get("verify_commands") or (
-            run_reviewer and configured_verify_commands(policy, spec["repo_root"])
-        ))
+        verify = bool(configured_verify_commands(policy, spec["repo_root"]))
         if not (spec.get("auto_review") or verify):
             return
         changes = {"changed_files": approval.changed_files, "diff_preview": approval.diff_preview}
@@ -488,7 +500,8 @@ class TaskEngine:
             return
         if (paths or hook_error or violations) and not prechecks and approval.changed_files:
             approval.missing_gates.append("prechecks")
-        if verify and not review.get("host_verification"):
+        host = review.get("host_verification") or {}
+        if verify and (not host or host.get("snapshot_matches") is False):
             approval.missing_gates.append("host_verification")
         if run_reviewer and approval.changed_files:
             approval.missing_gates.append("ai_review")
@@ -970,6 +983,7 @@ class TaskEngine:
         prechecks: dict[str, Any] | None = None,
         checkpoint_ref: str | None = None,
         snapshot: tuple[str, str] | list[str] | None = None,
+        zero_diff: bool | None = None,
     ) -> None:
         number = rec.rework_count + 1
         if rec.kind != "cli_exec" or any(
@@ -1014,8 +1028,11 @@ class TaskEngine:
             "host_verification": host_verification,
             "ai_review": ai_review,
             "outcome": outcome,
+            "process_exit_ok": active.get("process_exit_ok"),
+            "zero_diff": zero_diff if zero_diff is not None else active.get("zero_diff"),
             "usage": active.get("usage") or _task_usage(),
         }
+        data["completion_evidence"] = _completion_evidence(data)
         if prechecks is not None:
             data["prechecks"] = prechecks
         commit_preflight = active.get("commit_preflight", (ai_review or {}).get("commit_preflight"))
@@ -1228,7 +1245,7 @@ class TaskEngine:
     def record_cli_round_progress(
         self, task_id: str, changed_files: list[str], diff_stat: str, *,
         final_message: str | None = None, host_verification: dict[str, Any] | None = None,
-        prechecks: dict[str, Any] | None = None, clear_prechecks: bool = False,
+        prechecks: dict[str, Any] | None = None, clear_prechecks: bool = False, zero_diff: bool | None = None,
     ) -> None:
         """Save review inputs already available if the round is interrupted."""
         with self._lock:
@@ -1236,12 +1253,22 @@ class TaskEngine:
             if not rec or rec.status != TaskStatus.RUNNING or rec.active_cli_round is None:
                 return
             rec.active_cli_round.update(changed_files=list(changed_files), diff_stat=diff_stat)
+            if zero_diff is not None:
+                rec.active_cli_round["zero_diff"] = zero_diff
             if final_message is not None:
                 rec.active_cli_round["coder_summary"] = final_message
             if host_verification is not None:
                 rec.active_cli_round["host_verification"] = copy.deepcopy(host_verification)
             if prechecks is not None or clear_prechecks:
                 rec.active_cli_round["prechecks"] = copy.deepcopy(prechecks)
+            self._save_state()
+
+    def record_cli_process_exit(self, task_id: str) -> None:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or rec.status != TaskStatus.RUNNING or rec.active_cli_round is None:
+                return
+            rec.active_cli_round["process_exit_ok"] = True
             self._save_state()
 
     def record_cli_commit_preflight(self, task_id: str, result: dict[str, Any] | None) -> None:
@@ -1270,6 +1297,7 @@ class TaskEngine:
         merge_error: str | None = None,
         missing_gates: list[str] | None = None,
         review_gate_blocks: list[str] | None = None,
+        zero_diff: bool | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -1320,7 +1348,7 @@ class TaskEngine:
                 self._finish_cli_round(
                     rec, "waiting_for_approval", finished_at=now, final_message=final_message,
                     changed_files=changed_files, diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
-                    prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=norm_snapshot,
+                    prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=norm_snapshot, zero_diff=zero_diff,
                 )
                 rec.set_status(TaskStatus.WAITING_FOR_APPROVAL)
                 rec.progress = 0.9
@@ -1344,6 +1372,7 @@ class TaskEngine:
         prechecks: dict[str, Any] | None = None,
         checkpoint_ref: str | None = None,
         snapshot: tuple[str, str] | list[str] | None = None,
+        zero_diff: bool | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -1353,7 +1382,7 @@ class TaskEngine:
             self._finish_cli_round(
                 rec, "auto_rework", finished_at=now, final_message=final_message,
                 changed_files=changed_files, diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
-                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot,
+                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot, zero_diff=zero_diff,
             )
             rec.steering_messages.append(SteeringMessage(rec.next_steer_seq, now, instruction))
             rec.next_steer_seq += 1
@@ -1378,6 +1407,7 @@ class TaskEngine:
         prechecks: dict[str, Any] | None = None,
         checkpoint_ref: str | None = None,
         snapshot: tuple[str, str] | list[str] | None = None,
+        zero_diff: bool | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -1395,7 +1425,7 @@ class TaskEngine:
             self._finish_cli_round(
                 rec, "auto_approved", finished_at=now, final_message=final_message,
                 changed_files=changed_files, diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
-                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot,
+                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot, zero_diff=zero_diff,
             )
             rec.set_status(TaskStatus.COMPLETED)
             rec.progress = 1.0
@@ -1421,6 +1451,8 @@ class TaskEngine:
         prechecks: dict[str, Any] | None = None,
         checkpoint_ref: str | None = None,
         snapshot: tuple[str, str] | list[str] | None = None,
+        zero_diff: bool | None = None,
+        pending_cleanup: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -1430,13 +1462,14 @@ class TaskEngine:
                 return False, f"Task {task_id} already terminal ({rec.status.value})"
             rec.pid = None
             rec.worktree_path = None
+            rec.pending_cleanup = dict(pending_cleanup) if pending_cleanup else None
             if final_message:
                 rec.final_message = final_message
             rec.ai_review = ai_review
             self._finish_cli_round(
                 rec, "completed", final_message=final_message, changed_files=changed_files,
                 diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
-                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot,
+                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot, zero_diff=zero_diff,
             )
             rec.set_status(TaskStatus.COMPLETED)
             rec.current_step = rec.total_steps
@@ -1452,6 +1485,7 @@ class TaskEngine:
         prechecks: dict[str, Any] | None = None,
         checkpoint_ref: str | None = None,
         snapshot: tuple[str, str] | list[str] | None = None,
+        zero_diff: bool | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -1460,10 +1494,12 @@ class TaskEngine:
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Task {task_id} already terminal ({rec.status.value})"
             rec.pid = None
+            if error.startswith("cli_exit_") and rec.active_cli_round is not None:
+                rec.active_cli_round["process_exit_ok"] = False
             self._finish_cli_round(
                 rec, "failed", final_message=final_message, changed_files=changed_files,
                 diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
-                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot,
+                prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot, zero_diff=zero_diff,
             )
             return self._fail_task(rec, error)
 
@@ -1753,7 +1789,7 @@ class TaskEngine:
             previous = next((e for e in reversed(rec.events) if e.event_type == "cleanup_failed"), None)
             if previous and previous.data.get("error") == error:
                 return False
-            self._emit(rec, "cleanup_failed", f"合入已完成，资源清理待重试：{error}", {"error": error})
+            self._emit(rec, "cleanup_failed", f"任务已完成，资源清理待重试：{error}", {"error": error})
             self._save_state()
             return True
 
@@ -1946,7 +1982,7 @@ class TaskEngine:
                 rec.active_cli_round = {
                     key: previous[key] for key in (
                         "started_at", "coder_summary", "steering_instruction", "changed_files", "diff_stat", "usage",
-                        "checkpoint_ref", "snapshot",
+                        "checkpoint_ref", "snapshot", "process_exit_ok", "zero_diff",
                     ) if key in previous
                 }
                 rec.active_cli_round["stage_finished_at"] = {
@@ -1971,7 +2007,7 @@ class TaskEngine:
         trusted: bool,
         merge_info: dict[str, Any] | None = None,
         commit_subject: str | None = None,
-        *, pending_cleanup: dict[str, Any] | None = None,
+        *, pending_cleanup: dict[str, Any] | None = None, zero_diff: bool = False,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             ok, res = self._check_pending_approval(task_id, approval_id, trusted=trusted, require_trusted=True)
@@ -1984,7 +2020,7 @@ class TaskEngine:
             res.approval.resolution_source = source
             res.approval.trusted = trusted
             self._record_approval_resolution(res, now)
-            res.approval.commit_subject = commit_subject
+            res.approval.commit_subject = None if zero_diff else commit_subject
             res.approval.merge_info = dict(merge_info) if merge_info else None
             res.pending_cleanup = dict(pending_cleanup) if pending_cleanup else None
             res.set_status(TaskStatus.COMPLETED)
@@ -1994,11 +2030,11 @@ class TaskEngine:
             self._emit(
                 res,
                 "approval_granted",
-                f"Approval {approval_id} granted by {source}; worktree merged",
+                f"Approval {approval_id} granted by {source}" + ("" if zero_diff else "; worktree merged"),
                 {"approval_id": approval_id, "source": source, "trusted": trusted, **(merge_info or {})},
                 notice=True,
             )
-            self._emit(res, "completed", f"CLI task {task_id} completed after merge")
+            self._emit(res, "completed", f"CLI task {task_id} completed" + ("" if zero_diff else " after merge"))
             self._save_state()
             return True, res.to_dict()
 

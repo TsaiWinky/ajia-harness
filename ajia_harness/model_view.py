@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .cli_spec import available_cli_roles
+from .review_policy import reviewer_test_audit
 
 _CHECK_FIELDS = ("host_verification", "prechecks", "commit_preflight")
 
@@ -30,7 +31,7 @@ def _list_entry(task: dict) -> dict:
 
 
 def _check_summary(check: dict) -> dict:
-    summary = _fields(check, "all_passed", "passed_count", "failed_count", "total", "action", "reason")
+    summary = _fields(check, "all_passed", "snapshot_matches", "passed_count", "failed_count", "total", "action", "reason")
     failures = []
     for failure in check.get("results", ()):
         if failure.get("passed") is False:
@@ -73,14 +74,24 @@ def _outcome(task: dict, approval: dict) -> dict:
             review = task.get("ai_review")
         result.update(_fields({"final_message": message}, "final_message", limit=message_limit))
     review = review or {}
-    decision = _fields(review, "decision", "verdict", "risk_level", "tests_passed", "summary",
+    decision = _fields(review, "decision", "verdict", "risk_level", "summary",
                        "escalation_reason", "rework_instruction")
+    if "test_audit_passed" in review or "tests_passed" in review:
+        decision["test_audit_passed"] = reviewer_test_audit(review)
     if decision:
         result["ai_review"] = decision
     for key in _CHECK_FIELDS:
         check = task.get("active_round_" + key) or review.get(key) or current.get(key)
         if check:
             result[key] = _check_summary(check)
+    evidence = task.get("active_round_completion_evidence") or current.get("completion_evidence")
+    if evidence is not None:
+        evidence = dict(evidence)
+        if host := result.get("host_verification"):
+            evidence["host_verified"] = None if host.get("snapshot_matches") is False else host.get("all_passed")
+        if review:
+            evidence.update(reviewer_verdict=review.get("verdict"), test_audit_passed=reviewer_test_audit(review))
+        result["completion_evidence"] = evidence
     return result
 
 
@@ -141,8 +152,9 @@ def _validate_checks(record: dict, prefix: str = "") -> None:
             continue
         if not isinstance(check, dict):
             raise ValueError(f"expected a {field} object")
-        if "all_passed" in check and not isinstance(check["all_passed"], bool):
-            raise ValueError(f"expected a boolean {field}.all_passed")
+        for flag in ("all_passed", "snapshot_matches"):
+            if flag in check and not isinstance(check[flag], bool):
+                raise ValueError(f"expected a boolean {field}.{flag}")
 
 
 def validate_tool_payload(name: str, payload: dict) -> None:

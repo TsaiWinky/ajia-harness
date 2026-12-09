@@ -1,7 +1,7 @@
 import type { HostBridge } from "../host";
 import {
   getLocale, message, reviewRiskLabel, reviewVerdictLabel, t, translateActivitySummary,
-  translateReviewSummary, translateTaskError, type MessageKey,
+  testAuditLabel, testAuditValue, translateReviewSummary, translateTaskError, type MessageKey,
 } from "../i18n";
 import * as icons from "../icons";
 import {
@@ -107,6 +107,7 @@ function approvalDecisionLabel(status: string): string {
 
 const APPROVAL_STAMP_VERDICTS = new Map([
   ["approved", { zh: ["APPROVED", "已批准"], en: ["MERGED", "APPROVED"], tone: "ok" }],
+  ["approved_completion", { zh: ["APPROVED", "已批准"], en: ["COMPLETED", "APPROVED"], tone: "ok" }],
   ["auto_approved", { zh: ["AUTO PASS", "自动批准"], en: ["AI REVIEW", "AUTO PASS"], tone: "ok" }],
   ["continued", { zh: ["CONTINUED", "已放行"], en: ["RELEASED", "CONTINUED"], tone: "ok" }],
   ["rework", { zh: ["REWORK", "已转返工"], en: ["ROUND", "REWORK"], tone: "warn" }],
@@ -120,6 +121,14 @@ const APPROVAL_STEPS = {
   reject: { button: "discarding", active: "discardInProgress", outcome: "discardDone" },
   continue_review: { button: "continuing", active: "continueInProgress", outcome: "continueDone" },
 } as const satisfies Record<ApprovalDecision, Record<"button" | "active" | "outcome", MessageKey>>;
+const APPROVE_COMPLETION_STEPS = {
+  button: "approvingCompletion", active: "approvingCompletion", outcome: "approvalCompletionDone",
+} as const;
+
+function isZeroDiffApproval(round: TaskRound, approval: ApprovalRecord): boolean {
+  return round.completion_evidence?.zero_diff ??
+    Boolean(approval.snapshot && approval.changed_files?.length === 0 && !approval.diff_stat);
+}
 
 function visibleApprovalStatus(approval: ApprovalRecord): string {
   return approval.is_pending === false && approval.status === "pending" ? "expired" : approval.status;
@@ -269,10 +278,11 @@ function resolveRound(task: TaskRecord, approval: ApprovalRecord | null, selecte
       steering_instruction: task.steering_messages?.at(-1)?.instruction,
       changed_files: approval?.changed_files,
       diff_stat: approval?.diff_stat,
-      host_verification: !latest ? task.host_verification || task.ai_review?.host_verification : null,
+      host_verification: task.active_round_host_verification ?? (!latest ? task.host_verification || task.ai_review?.host_verification : null),
       prechecks: task.active_round_prechecks ?? (!latest ? task.ai_review?.prechecks : null),
       commit_preflight: task.active_round_commit_preflight ?? (!latest ? task.ai_review?.commit_preflight : null),
       ai_review: !latest ? task.ai_review : null,
+      completion_evidence: task.active_round_completion_evidence ?? (!latest ? task.completion_evidence : undefined),
       outcome: task.status,
       usage: task.active_round_usage,
       stage_finished_at: task.active_round_stage_finished_at,
@@ -476,12 +486,17 @@ function renderPipeline(
   const verifyStarted = roundEvents.some((event) => event.event_type === "host_verify_started");
   const verifyFinished = roundEvents.findLast((event) => event.event_type === "host_verify_completed");
   const verification = active.host_verification ?? active.ai_review?.host_verification;
-  const passed = verification?.all_passed ?? verifyFinished?.data?.all_passed;
+  const evidence = active.completion_evidence;
+  const stale = (verification?.snapshot_matches ?? verifyFinished?.data?.snapshot_matches) === false;
+  const passed = evidence?.host_verified === undefined
+    ? verification?.all_passed ?? verifyFinished?.data?.all_passed : evidence.host_verified;
   const review = active.ai_review;
+  const verdict = review?.verdict ?? evidence?.reviewer_verdict ?? undefined;
+  const audit = evidence?.test_audit_passed === undefined ? testAuditValue(review) : evidence.test_audit_passed;
   const readOnly = (task.cli_spec?.role === "reviewer" || task.cli_spec?.sandbox === "read-only")
     && !task.worktree_path && !task.worktree_branch && !approval?.changed_files?.length
     && !rounds.some((round) => round.changed_files?.length);
-  const reviewReported = Boolean(review?.verdict || review?.summary || review?.risk_level || review?.tests_passed != null);
+  const reviewReported = Boolean(verdict || review?.summary || review?.risk_level || audit != null);
   const reviewerStarted = (isCurrent && task.live_activity?.phase === "reviewing")
     || roundEvents.some((event) => event.event_type === "reviewer_event");
   const policyOnly = !reviewReported && review?.decision === "escalated";
@@ -523,9 +538,12 @@ function renderPipeline(
 
   const dispatchDetail = isCurrent ? taskPhaseLabel(task) : t("queued");
   step(t("dispatch"), queued ? "current" : "done", queued ? dispatchDetail : t("dispatched"), dispatchAt);
-  if (!readOnly) {
-    const label = task.kind === "cli_exec" ? "Coder" : t("executeTask");
-    if (executionDone) step(label, "done", t("ended"), coderAt);
+  if (!readOnly || evidence?.process_exit_ok != null) {
+    const label = !readOnly && task.kind === "cli_exec" ? "Coder" : t("executeTask");
+    const detail = evidence?.process_exit_ok === true ? t("processExitOk") : t("ended");
+    if (evidence?.process_exit_ok === false) step(label, "warn", t("processExitFailed"), coderAt);
+    else if (executionDone || evidence?.process_exit_ok === true) step(label, "done",
+      evidence?.zero_diff === true ? `${detail} · ${t("zeroDiff")}` : detail, coderAt);
     else if (running) step(label, "current", t("running"));
     else if (stopped) step(label, "stopped", t("interrupted"), coderAt);
     else step(label, "idle", t("awaitingExecution"));
@@ -542,18 +560,22 @@ function renderPipeline(
   } else if (commitPreflightStarted && (running || stopped)) {
     step(t("commitPreflight"), stopped ? "stopped" : "current", stopped ? t("interrupted") : t("precheckRunning"));
   }
-  if ((!readOnly && task.kind === "cli_exec") || verification || verifyStarted || verifyFinished) {
+  if ((!readOnly && task.kind === "cli_exec") || verification || verifyStarted || verifyFinished || passed != null) {
     const policyVerifyCommands = task.cli_spec?.review_policy?.verify_commands;
-    const hasExplicitVerify = Boolean(
+    const repoVerifyCommands = task.cli_spec?.review_policy?.repo_verify_commands as Record<string, unknown> | undefined;
+    const repoCommands = repoVerifyCommands?.[task.cli_spec?.repo_root ?? ""];
+    const verifyConfigured = Boolean(
       task.cli_spec?.verify_commands?.length ||
-      (Array.isArray(policyVerifyCommands) && policyVerifyCommands.length)
+      (Array.isArray(policyVerifyCommands) && policyVerifyCommands.length) ||
+      (Array.isArray(repoCommands) && repoCommands.length)
     );
     const verifyBypassed = Boolean(
       (isCurrent && approval?.review_bypassed && approval.missing_gates?.includes("host_verification")) || policyOnly
     );
-    const verifyNotConfigured = task.cli_spec?.auto_review !== true && !hasExplicitVerify;
+    const verifyNotConfigured = task.cli_spec?.auto_review !== true && !verifyConfigured;
     const verifyPassedThrough = !queued && !running && !stopped && !verifyBypassed;
-    if (passed === true) step(t("verification"), "done", t("passedState"), verifyAt);
+    if (stale) step(t("verification"), "warn", t("staleHostVerification"), verifyAt);
+    else if (passed === true) step(t("verification"), "done", t("passedState"), verifyAt);
     else if (passed === false) step(t("verification"), "warn", t("didNotPass"), verifyAt);
     else if (verifyStarted && !reviewerStarted && !verifyFinished && running) step(t("verification"), "current", t("verificationRunning"));
     else if (verifyStarted && !reviewerStarted && !verifyFinished && stopped) step(t("verification"), "stopped", t("interrupted"));
@@ -568,9 +590,8 @@ function renderPipeline(
     const research = readOnly && task.cli_spec?.role === "researcher";
     const stage = research ? t("research") : "Reviewer";
     if (reviewReported || (readOnly && completed)) {
-      const verdict = review?.verdict;
-      step(stage, verdict && verdict !== "approve" ? "warn" : "done",
-        reviewVerdictLabel(verdict) || t("ended"), reviewerAt);
+      step(stage, (verdict && verdict !== "approve") || audit === false ? "warn" : "done",
+        [reviewVerdictLabel(verdict) || t("ended"), testAuditLabel(audit)].filter(Boolean).join(" · "), reviewerAt);
     } else if (running && (reviewerStarted || readOnly)) {
       step(stage, "current", research ? t("researchRunning") : t("reviewRunning"));
     } else if (stopped && (reviewerStarted || readOnly)) {
@@ -638,6 +659,8 @@ function formatReviewContext(taskId: string, review: AiReview): string {
     `[Ajia Harness AI Review] task_id=${taskId}`,
     `verdict=${review.verdict || "unknown"} decision=${review.decision || "unknown"} risk=${review.risk_level || "unknown"}`,
   ];
+  const audit = testAuditValue(review);
+  if (audit !== undefined) parts.push(`test_audit_passed=${audit}`);
   if (review.summary) parts.push(`summary:\n${review.summary}`);
   if (review.escalation_reason) parts.push(`escalation_reason:\n${review.escalation_reason}`);
   if (review.rework_instruction) parts.push(`rework_instruction:\n${review.rework_instruction}`);
@@ -652,7 +675,7 @@ function renderApprovalReason(container: HTMLElement, reason: ApprovalReason, is
   alert.appendChild(el("span", "escalation-icon")).appendChild(manual ? icons.infoCircle() : icons.alertTriangle());
   const message = alert.appendChild(el("div"));
   message.appendChild(el("strong", "", reason.label));
-  message.appendChild(document.createTextNode(reason.text));
+  message.appendChild(document.createTextNode(reason.text.split("\n").map((line) => translateTaskError(line)).join("\n")));
 }
 
 type CheckTone = "ok" | "warn" | "danger" | "muted";
@@ -712,11 +735,17 @@ function renderChecksCard(
   const prechecks = active.prechecks ?? active.ai_review?.prechecks;
   const preflight = active.commit_preflight ?? active.ai_review?.commit_preflight;
   const verification = active.host_verification ?? active.ai_review?.host_verification;
-  const review = active.ai_review;
+  const evidence = active.completion_evidence;
+  const hostPassed = evidence?.host_verified === undefined ? verification?.all_passed : evidence.host_verified;
+  const hasAudit = Boolean(evidence?.reviewer_verdict || evidence?.test_audit_passed != null);
+  const review = active.ai_review ?? (hasAudit ? {
+    verdict: evidence?.reviewer_verdict ?? undefined, test_audit_passed: evidence?.test_audit_passed,
+  } : undefined);
+  const audit = evidence?.test_audit_passed === undefined ? testAuditValue(review) : evidence.test_audit_passed;
   // A review envelope can carry check results without a review or policy decision.
   const hasReview = Boolean(review && (review.verdict || review.summary || review.decision ||
-    review.risk_level || review.tests_passed != null || review.escalation_reason || review.rework_instruction));
-  if (!prechecks && !preflight && !verification && !hasReview) return;
+    review.risk_level || audit != null || review.escalation_reason || review.rework_instruction));
+  if (!prechecks && !preflight && !verification && hostPassed == null && !hasReview) return;
 
   const card = container.appendChild(el("section", "brief-section checks-card"));
   card.appendChild(el("h3", "brief-section-title", t("automatedChecks")));
@@ -808,19 +837,21 @@ function renderChecksCard(
     for (const hook of preflight.results) renderCheckResult(body, hook.name, hook);
   }
 
-  if (verification) {
-    const results = verification.results ?? [];
-    const status = verification.all_passed === true ? t("passed") : verification.all_passed === false ? t("didNotPass") : t("notRun");
-    const counts = verification.passed_count != null && verification.total != null
+  if (verification || hostPassed != null) {
+    const results = verification?.results ?? [];
+    const stale = verification?.snapshot_matches === false;
+    const status = stale ? t("staleHostVerification")
+      : hostPassed === true ? t("passed") : hostPassed === false ? t("didNotPass") : t("notRun");
+    const counts = verification?.passed_count != null && verification.total != null
       ? `${verification.passed_count}/${verification.total} ` : "";
     const body = addRow("hostVerification", t("hostVerification"), {
       label: counts + status,
-      tone: verification.all_passed === true ? "ok" : verification.all_passed === false ? "danger" : "muted",
-      defaultOpen: verification.all_passed === false,
+      tone: stale ? "warn" : hostPassed === true ? "ok" : hostPassed === false ? "danger" : "muted",
+      defaultOpen: stale || hostPassed === false,
       duration: sumCheckDurations(results),
       getText: () => {
         const failed = results.filter((result) => !result.passed || result.cancelled || result.timed_out);
-        const selected = verification.all_passed === true || !failed.length ? results : failed;
+        const selected = !failed.length ? results : failed;
         return [
           `${t("checkContextTitle", { label: t("hostVerification"), taskId })} · ${counts}${status}`,
           formatVerifyContext(taskId, selected),
@@ -838,7 +869,8 @@ function renderChecksCard(
 
   if (review && hasReview) {
     const escalated = review.decision === "escalated";
-    const defaultOpen = review.verdict !== "approve" || escalated || Boolean(review.escalation_reason) || Boolean(review.rework_instruction);
+    const defaultOpen = review.verdict !== "approve" || audit === false || escalated
+      || Boolean(review.escalation_reason) || Boolean(review.rework_instruction);
     const decision = escalated ? t("policyEscalation") : review.decision && approvalDecisionLabel(review.decision);
     const verdict = review.verdict && (reviewVerdictLabel(review.verdict) || review.verdict);
     const risk = review.risk_level && (reviewRiskLabel(review.risk_level) || t("riskOther", { risk: review.risk_level }));
@@ -847,7 +879,7 @@ function renderChecksCard(
       : [verdict && `Reviewer ${verdict}`, decision].filter(Boolean).join(" · ") || t("awaitingReview");
     const usage = active.usage?.reviewer;
     const body = addRow("aiReview", t("aiReview"), {
-      label: [risk, outcome].filter(Boolean).join(" · "),
+      label: [risk, outcome, testAuditLabel(audit)].filter(Boolean).join(" · "),
       tone: review.verdict === "reject" ? "danger" : defaultOpen ? "warn" : "ok",
       defaultOpen,
       duration: usage?.duration_sec,
@@ -1016,9 +1048,10 @@ function renderFeedback(root: HTMLElement, state: BriefViewState, refresh: HTMLB
 
 function renderPendingApproval(
   root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, review: AiReview | null | undefined,
-  state: BriefViewState, cb: BriefCallbacks
+  state: BriefViewState, cb: BriefCallbacks, zeroDiff: boolean
 ): void {
   const reviewBypassed = approval.review_bypassed === true;
+  const steps = zeroDiff ? { ...APPROVAL_STEPS, approve: APPROVE_COMPLETION_STEPS } : APPROVAL_STEPS;
   const mergeError = task.merge_error?.trim();
   const skipArmed = state.skipReviewApprovalId === approval.approval_id;
   if (state.submittingPhase === "settled" && state.settledFeedback) {
@@ -1044,7 +1077,7 @@ function renderPendingApproval(
     titleGroup.appendChild(countdown);
   }
   if (activeAction) {
-    const step = spot.appendChild(el("div", "approval-step muted", t(APPROVAL_STEPS[activeAction].active)));
+    const step = spot.appendChild(el("div", "approval-step muted", t(steps[activeAction].active)));
     step.setAttribute("role", "status");
   }
   if (reviewBypassed) {
@@ -1064,7 +1097,7 @@ function renderPendingApproval(
     const spinner = isActive ? icons.loader() : icon();
     if (isActive) spinner.classList.add("is-spinning");
     const button = iconButton(className, isActive
-      ? (fromDrawer ? t("sendingRework") : t(APPROVAL_STEPS[decision].button)) : label, spinner);
+      ? (fromDrawer ? t("sendingRework") : t(steps[decision].button)) : label, spinner);
     button.disabled = state.submitting;
     if (isActive) button.classList.add("approval-action-active");
     return button;
@@ -1083,7 +1116,7 @@ function renderPendingApproval(
     if (decision === "approve" && reviewBypassed && !skipArmed) {
       state.skipReviewApprovalId = approval.approval_id;
       state.rejectArmed = false;
-      state.feedback = { tone: "warn", text: message("skipReviewWarning") };
+      state.feedback = { tone: "warn", text: message(zeroDiff ? "skipReviewCompleteWarning" : "skipReviewWarning") };
       cb.onRerender();
       return;
     }
@@ -1122,7 +1155,7 @@ function renderPendingApproval(
         state.feedback = { tone: "danger", text: () => t("approvalFailed", { error: res.error ? translateTaskError(res.error) : t("unknownError") }) };
         if (decision !== "approve") return;
       } else {
-        const outcome = message(APPROVAL_STEPS[decision].outcome);
+        const outcome = message(steps[decision].outcome);
         state.reworkOpen = false;
         state.steerDraft = "";
         state.submittingPhase = "settled";
@@ -1158,8 +1191,10 @@ function renderPendingApproval(
     const continueBtn = actions.appendChild(decisionButton("continue_review", "btn btn-success", t("continueReview"), icons.shieldCheck));
     continueBtn.addEventListener("click", () => void submitDecision("continue_review"));
   }
-  const approveBtn = decisionButton("approve", reviewBypassed ? "btn btn-warn" : "btn btn-success", reviewBypassed
-    ? (skipArmed ? t("confirmSkipReview") : t("skipReview")) : t("approveMerge"), icons.check);
+  const approveLabel = zeroDiff
+    ? reviewBypassed ? (skipArmed ? t("confirmSkipReviewComplete") : t("skipReviewComplete")) : t("approveCompletion")
+    : reviewBypassed ? (skipArmed ? t("confirmSkipReview") : t("skipReview")) : t("approveMerge");
+  const approveBtn = decisionButton("approve", reviewBypassed ? "btn btn-warn" : "btn btn-success", approveLabel, icons.check);
   approveBtn.addEventListener("keydown", (event) => {
     if (reviewBypassed && event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   });
@@ -1226,7 +1261,9 @@ function renderApprovalStamp(
   const autoApproved = status === "approved" &&
     (active.ai_review?.decision === "auto_approved" || task.ai_review?.decision === "auto_approved");
   const locale = getLocale();
-  const stampVerdict = APPROVAL_STAMP_VERDICTS.get(autoApproved ? "auto_approved" : status);
+  const stampKey = autoApproved ? "auto_approved"
+    : status === "approved" && isZeroDiffApproval(active, approval) ? "approved_completion" : status;
+  const stampVerdict = APPROVAL_STAMP_VERDICTS.get(stampKey);
   const [subtitle, label] = stampVerdict?.[locale] ?? [status.toUpperCase().slice(0, 10), approvalDecisionLabel(status)];
   const tone = stampVerdict?.tone ?? "muted";
   const verdict = t("stampVerdict", { label });
@@ -1700,7 +1737,7 @@ export function renderBriefView(
 
   let recoveryMessage: string | undefined;
   if (approval && isPending) {
-    renderPendingApproval(panel, task, approval, active.ai_review, state, cb);
+    renderPendingApproval(panel, task, approval, active.ai_review, state, cb, isZeroDiffApproval(current, approval));
   } else if (approval && resolvedStatus !== null) {
     const reason = resolveExplicitEscalationReason(task, approval, active.ai_review);
     const error = task.error?.trim();

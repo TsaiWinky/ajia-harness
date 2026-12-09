@@ -309,6 +309,8 @@ def test_verification_writes_broken_json_and_blocks_merge(harness, monkeypatch, 
     assert task["status"] == "waiting_for_approval" and task["ai_review"]["decision"] == "escalated"
     round_, = task["rounds"]
     assert round_["host_verification"]["all_passed"] is True
+    assert round_["host_verification"]["snapshot_matches"] is False
+    assert round_["completion_evidence"]["host_verified"] is None
     checks = round_["prechecks"]
     assert not checks["all_passed"] and checks["results"][0]["matched_files"] == ["data.json"]
     assert checks["snapshot_tree"] == task["approval"]["snapshot"][1] == round_["snapshot"][1]
@@ -341,11 +343,13 @@ def test_verification_changes_replace_previous_precheck_evidence(harness, monkey
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", execute)
     dispatcher._run_task(tid)
     task = engine.get_task(tid)
-    assert task["status"] == "completed" and task["ai_review"]["decision"] == "auto_approved"
+    assert task["status"] == "waiting_for_approval" and task["ai_review"]["decision"] == "escalated"
+    assert "宿主机验证快照已过期" in task["approval"]["escalation_reason"]
     before, after = [call.args[1]["snapshot"][1] for call in preflight.call_args_list]
-    final_tree = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD^{tree}"], text=True).strip()
-    assert before != after and after == final_tree
+    assert before != after and after == task["approval"]["snapshot"][1]
     round_, = task["rounds"]
+    assert not round_["host_verification"]["snapshot_matches"]
+    assert round_["completion_evidence"]["host_verified"] is None
     events = [e["data"]["snapshot_tree"] for e in task["events"] if e["event_type"] == "precheck_completed"]
     if still_matches:
         assert events == [before, after]

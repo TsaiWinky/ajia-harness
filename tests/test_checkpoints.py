@@ -78,6 +78,119 @@ def run_round(h, tid, coder):
     return h.engine.get_task(tid)
 
 
+@pytest.mark.parametrize("decision", ["approve", "rework", "reject"])
+def test_zero_diff_requires_human_completion(harness, monkeypatch, decision):
+    h = harness
+    tid = start_task(h, review_policy={"require_tests_passed": False})
+    child = h.engine.start_cli_task("downstream", str(h.repo), depends_on=[tid])["task_id"]
+    base = git(h.repo, "rev-parse", "HEAD")
+    merge = Mock(side_effect=AssertionError("zero-diff approval must not merge"))
+    monkeypatch.setattr(WorktreeManager, "merge_task", merge)
+    cleanup = Mock(wraps=WorktreeManager.cleanup)
+    monkeypatch.setattr(WorktreeManager, "cleanup", cleanup)
+    notify = Mock()
+    monkeypatch.setattr(h.dispatcher, "_notify_hook", notify)
+
+    waiting = run_round(h, tid, Mock(return_value="No edits"))
+    approval = waiting["approval"]
+    worktree = Path(waiting["worktree_path"])
+    assert waiting["status"] == "waiting_for_approval" and worktree.exists()
+    assert approval["changed_files"] == [] and "未产生文件变更" in approval["escalation_reason"]
+    assert "缺少" in approval["escalation_reason"] and "宿主机独立验证证据" in approval["escalation_reason"]
+    assert approval["snapshot"] == list(WorktreeManager.review_snapshot(worktree))
+    assert waiting["rounds"][0]["completion_evidence"] == {
+        "process_exit_ok": True, "zero_diff": True, "host_verified": None,
+        "reviewer_verdict": None, "test_audit_passed": None,
+    }
+    assert not h.engine.list_ready_cli_tasks()
+    cleanup.assert_not_called()
+
+    aid = approval["approval_id"]
+    if decision == "approve":
+        drift = worktree / "drift.txt"
+        drift.write_text("changed after review")
+        assert h.dispatcher.resolve_approval(tid, aid, decision, "ui", True) == (
+            False, "工作区与已审查快照不一致，请重新验证和审查",
+        )
+        assert h.engine.get_task(tid)["status"] == "waiting_for_approval" and not h.engine.list_ready_cli_tasks()
+        cleanup.assert_not_called()
+        drift.unlink()
+    ok, resolved = h.dispatcher.resolve_approval(tid, aid, decision, "ui", True, steer_note="Try another approach")
+    assert ok
+    assert resolved["status"] == {"approve": "completed", "rework": "queued", "reject": "cancelled"}[decision]
+    assert worktree.exists() == (decision == "rework")
+    assert [item["task_id"] for item in h.engine.list_ready_cli_tasks()] == {
+        "approve": [child], "rework": [tid], "reject": [],
+    }[decision]
+    if decision == "approve":
+        assert resolved["approval"]["merge_info"] is None and resolved["pending_cleanup"] is None
+        assert "merge" not in resolved["events"][-1]["message"]
+    merge.assert_not_called()
+    assert [call.args[0] for call in notify.call_args_list] == ["on_waiting_approval"]
+    assert git(h.repo, "rev-parse", "HEAD") == base
+
+
+@pytest.mark.parametrize("source", ["explicit", "repo"])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_zero_diff_runs_configured_host_verification(harness, monkeypatch, source, returncode):
+    h = harness
+    marker = h.tmp / "verification-cwd"
+    verify = [sys.executable, "-c", (
+        f"from pathlib import Path; Path({str(marker)!r}).write_text(str(Path.cwd())); "
+        f"raise SystemExit({returncode})"
+    )]
+    repo_key = "*" if source == "explicit" else str(h.repo)
+    (h.tmp / "roles.json").write_text(json.dumps({"review_policy": {"repo_verify_commands": {repo_key: [verify]}}}))
+    options = {"verify_commands": [verify]} if source == "explicit" else {}
+    tid = h.engine.start_cli_task("check current state", str(h.repo), sandbox="workspace-write",
+                                  auto_review=False, **options)["task_id"]
+    cleanups = []
+    original_cleanup = WorktreeManager.cleanup
+
+    def cleanup(*args, **kwargs):
+        cleanups.append(TaskEngine("test", state_file=h.engine.state_file).get_task(tid))
+        return original_cleanup(*args, **kwargs)
+
+    monkeypatch.setattr(WorktreeManager, "cleanup", cleanup)
+    task = run_round(h, tid, Mock(return_value="No edits"))
+    worktree = Path(marker.read_text())
+    assert worktree == h.dispatcher.worktree_root / tid
+    round_, = task["rounds"]
+    assert round_["host_verification"]["results"][0]["returncode"] == returncode
+    assert round_["completion_evidence"] == {
+        "process_exit_ok": True, "zero_diff": True, "host_verified": returncode == 0,
+        "reviewer_verdict": None, "test_audit_passed": None,
+    }
+    if returncode == 0:
+        assert task["status"] == "completed" and task["pending_cleanup"] is None
+        assert task["approval"] is None and not worktree.exists()
+        saved, = cleanups
+        assert saved["status"] == "completed" and saved["pending_cleanup"]["worktree_path"] == str(worktree)
+    else:
+        assert task["status"] == "waiting_for_approval" and worktree.exists()
+        assert "宿主机验证未通过" in task["approval"]["escalation_reason"]
+        assert not cleanups
+
+
+def test_zero_diff_when_host_verification_removes_coder_changes(harness):
+    h = harness
+    verify = [sys.executable, "-c", "from pathlib import Path; Path('result.txt').unlink()"]
+    (h.tmp / "roles.json").write_text(json.dumps({"review_policy": {"repo_verify_commands": {str(h.repo): [verify]}}}))
+    tid = h.engine.start_cli_task("edit", str(h.repo), sandbox="workspace-write",
+                                  auto_review=True, review_policy={"require_tests_passed": False})["task_id"]
+
+    def edit(_tid, _cmd, cwd, _timeout, *, reviewer=False):
+        assert not reviewer
+        (Path(cwd) / "result.txt").write_text("temporary change")
+
+    task = run_round(h, tid, edit)
+    round_, = task["rounds"]
+    assert task["status"] == "waiting_for_approval" and task["approval"]["changed_files"] == []
+    assert "宿主机验证快照已过期" in task["approval"]["escalation_reason"]
+    assert round_["host_verification"]["all_passed"] is True and round_["host_verification"]["snapshot_matches"] is False
+    assert round_["completion_evidence"]["host_verified"] is None and round_["zero_diff"] is True
+
+
 def two_rounds(h):
     tid = start_task(h)
 
@@ -219,9 +332,12 @@ def test_rollback_preserves_unrelated_head_index_and_files(harness, mode, detach
 @pytest.mark.parametrize("auto_review", [False, True], ids=["manual", "ai"])
 def test_merge_persists_before_cleanup_and_retries_after_restart(harness, monkeypatch, auto_review):
     h = harness
-    (h.tmp / "roles.json").write_text(json.dumps({"roles": {"reviewer": {"agent": "codex"}}}))
+    (h.tmp / "roles.json").write_text(json.dumps({
+        "roles": {"reviewer": {"agent": "codex"}},
+        "review_policy": {"repo_verify_commands": {str(h.repo): [[sys.executable, "-c", "assert True"]]}},
+    }))
     tid = h.engine.start_cli_task("edit", str(h.repo), label="Save result", sandbox="workspace-write",
-                                 auto_review=auto_review, verify_commands=[])["task_id"]
+                                 auto_review=auto_review)["task_id"]
     base = git(h.repo, "rev-parse", "HEAD")
     lock = h.repo / ".git" / f"{NAMESPACE}/{tid}/r1.lock"
     original_cleanup = WorktreeManager.cleanup_checkpoints

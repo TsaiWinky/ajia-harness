@@ -56,11 +56,15 @@ const messages = {
   riskLow: ["低风险", "Low risk"],
   riskMedium: ["中风险", "Medium risk"],
   riskHigh: ["高风险", "High risk"],
-  testsPassed: ["测试通过", "Tests passed"],
-  testsFailed: ["测试未通过", "Tests failed"],
+  testAuditPassed: ["测试真实性审查通过", "Test audit passed"],
+  testAuditFailed: ["测试真实性审查未通过", "Test audit failed"],
+  testAuditUnconfirmed: ["未确认测试真实性审查通过", "Test audit unconfirmed"],
   prechecks: ["增量静态预检", "Static Prechecks"],
   commitPreflight: ["提交预检", "Commit Preflight"],
   hostVerification: ["宿主机验证", "Host Verification"],
+  staleHostVerification: ["宿主机验证快照已过期", "Host verification snapshot is stale"],
+  missingHostVerification: ["缺少宿主机独立验证证据", "Independent host verification evidence is missing"],
+  hostVerificationFailed: ["宿主机验证未通过", "Host verification failed"],
   aiReview: ["AI 审查", "AI Review"],
   reviewGateAi: ["AI Reviewer 审查", "AI Review"],
   reviewGatesMissing: ["前置策略拦截，尚未经过：{gates}", "Policy blocked this change. Required checks are pending: {gates}"],
@@ -224,6 +228,11 @@ const messages = {
   dispatched: ["已派单", "Dispatched"],
   executeTask: ["任务执行", "Execution"],
   ended: ["已结束", "Finished"],
+  processExitOk: ["进程正常退出", "Process exited successfully"],
+  processExitFailed: ["进程退出失败", "Process exited with an error"],
+  zeroDiff: ["未产生文件变更", "No file changes"],
+  zeroDiffUnverified: ["未产生文件变更，缺少与当前工作区快照匹配且通过的宿主机独立验证证据", "No file changes. Passing independent host verification for the current worktree snapshot is missing."],
+  reviewedSnapshotDrift: ["工作区与已审查快照不一致，请重新验证和审查", "The worktree has changed since review. Verify and review it again."],
   interrupted: ["已中断", "Interrupted"],
   awaitingExecution: ["待执行", "Awaiting execution"],
   checkCounts: ["{passed} 通过 · {failed} 失败", "{passed} passed · {failed} failed"],
@@ -297,6 +306,8 @@ const messages = {
   merging: ["正在合并…", "Merging…"],
   mergeInProgress: ["正在批准并合并变更到目标分支…", "Approving and merging changes into the target branch…"],
   mergeDone: ["已批准并合并变更到目标分支。", "Approved and merged changes into the target branch."],
+  approvingCompletion: ["正在批准完成…", "Approving completion…"],
+  approvalCompletionDone: ["已批准完成任务。", "Task completion approved."],
   requestingRework: ["正在打回返工…", "Requesting Rework…"],
   sendingRework: ["正在发送返工…", "Requesting Rework…"],
   reworkInProgress: ["正在提交返工指引…", "Submitting rework instructions…"],
@@ -325,6 +336,10 @@ const messages = {
   confirmSkipReview: ["确认跳过审查直接合并", "Confirm Merge"],
   skipReview: ["跳过审查直接合并", "Merge Without Review"],
   approveMerge: ["批准并合并", "Approve & Merge"],
+  approveCompletion: ["批准完成", "Approve Completion"],
+  skipReviewComplete: ["跳过审查并批准完成", "Approve Completion Without Review"],
+  confirmSkipReviewComplete: ["确认跳过审查并批准完成", "Confirm Completion"],
+  skipReviewCompleteWarning: ["将跳过剩余验证与审查并批准完成，再次点击确认。", "This will approve completion and skip the remaining verification and review. Click again to confirm."],
   hideRework: ["收起返工指引", "Hide Rework"],
   requestRework: ["打回返工", "Rework"],
   confirmDiscard: ["确认否定并丢弃", "Confirm Discard"],
@@ -437,6 +452,10 @@ export function translateTaskError(text: string, context: "brief" | "history" = 
     case "approval_expired": return t("approvalExpired");
     case "cancelled_by_user": return t(context === "history" ? "historyCancelled" : "taskCancelledByUser");
   }
+  for (const key of ["reviewedSnapshotDrift", "staleHostVerification", "missingHostVerification",
+    "hostVerificationFailed", "testAuditUnconfirmed", "zeroDiff", "zeroDiffUnverified"] as const) {
+    if (text === messages[key][0]) return t(key);
+  }
   if (messages.noTaskStatus.some((label) => label === text)) return t("noTaskStatus");
   for (const template of messages.daemonConnectionFailed) {
     const [prefix] = template.split("{error}");
@@ -465,18 +484,27 @@ export function reviewRiskLabel(value?: string): string {
   return key ? t(key) : "";
 }
 
-export function reviewSummaryLabels({ verdict, risk_level, tests_passed }: AiReview): string {
-  const tests = tests_passed === true ? t("testsPassed") : tests_passed === false ? t("testsFailed") : "";
-  return [reviewVerdictLabel(verdict), reviewRiskLabel(risk_level), tests].filter(Boolean).join(" · ");
+export function testAuditValue(review?: AiReview | null): boolean | null | undefined {
+  return review?.test_audit_passed === undefined ? review?.tests_passed : review.test_audit_passed;
+}
+
+export function testAuditLabel(audit?: boolean | null): string {
+  return audit === true ? t("testAuditPassed") : audit === false ? t("testAuditFailed")
+    : audit === null ? t("testAuditUnconfirmed") : "";
+}
+
+export function reviewSummaryLabels(review: AiReview): string {
+  return [reviewVerdictLabel(review.verdict), reviewRiskLabel(review.risk_level), testAuditLabel(testAuditValue(review))]
+    .filter(Boolean).join(" · ");
 }
 
 export function translateReviewSummary(text: string): string {
   return text.replace(
-    /\bverdict\s*=\s*["']?(approve|rework|escalate|reject)["']?\s*[,，·]\s*risk_level\s*=\s*["']?(low|medium|high)["']?\s*[,，·]\s*tests_passed\s*=\s*(true|false|null)\b/g,
+    /\bverdict\s*=\s*["']?(approve|rework|escalate|reject)["']?\s*[,，·]\s*risk_level\s*=\s*["']?(low|medium|high)["']?\s*[,，·]\s*(?:test_audit_passed|tests_passed)\s*=\s*(true|false|null)\b/g,
     (_, verdict: string, risk: string, tests: string) => reviewSummaryLabels({
       verdict,
       risk_level: risk,
-      tests_passed: tests === "null" ? null : tests === "true",
+      test_audit_passed: tests === "null" ? null : tests === "true",
     }),
   );
 }

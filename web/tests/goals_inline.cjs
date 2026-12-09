@@ -3317,12 +3317,12 @@ test('Dashboard translates review report fields while keeping the report and exi
   await app.flush();
   const summaries = () => byClass(app.root, 'task-excerpt').map(node => node.textContent);
   assert.deepEqual(summaries(), [
-    '结论。 建议返工 · 中风险 · 测试未通过。发现缺陷。',
-    '建议批准 · 低风险 · 测试通过 · 检查完成。',
+    '结论。 建议返工 · 中风险 · 测试真实性审查未通过。发现缺陷。',
+    '建议批准 · 低风险 · 测试真实性审查通过 · 检查完成。',
     legacy.replaceAll('`', ''),
   ]);
   const [search] = byClass(app.root, 'search-input');
-  search.value = '测试未通过';
+  search.value = '测试真实性审查未通过';
   search.fire('input');
   assert.equal(summaries().length, 1);
   search.value = 'risk_level';
@@ -4769,6 +4769,76 @@ function localeStorage(initialValue) {
 }
 
 const localeToggle = app => byClass(byClass(app.root, 'top-bar-right')[0], 'locale-toggle')[0];
+
+test('Brief distinguishes successful process exit, stale host evidence, and the reviewer audit', async () => {
+  const task = {
+    task_id: 'evidence-task', label: 'Evidence', kind: 'cli_exec', status: 'waiting_for_approval',
+    rounds: [{
+      round: 1, outcome: 'waiting_for_approval',
+      host_verification: { all_passed: true, snapshot_matches: false, passed_count: 1, total: 1 },
+      ai_review: { verdict: 'approve', decision: 'escalated', test_audit_passed: false, tests_passed: true },
+      completion_evidence: {
+        process_exit_ok: true, host_verified: null, zero_diff: false, reviewer_verdict: 'approve', test_audit_passed: false,
+      },
+    }],
+  };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  const steps = pipelineSteps(app.root);
+  assert.equal(steps.Coder.detail, '进程正常退出');
+  assert.equal(steps['验证'].detail, '宿主机验证快照已过期');
+  assert.match(steps.Reviewer.detail, /测试真实性审查未通过/);
+  const [host, review] = byClass(app.root, 'check-row');
+  assert.ok(host.classList.contains('tone-warn') && host.open);
+  assert.match(host.firstChild.textContent, /宿主机验证快照已过期/);
+  assert.match(review.firstChild.textContent, /测试真实性审查未通过/);
+
+  localeToggle(app).fire('click');
+  assert.equal(pipelineSteps(app.root).Coder.detail, 'Process exited successfully');
+  assert.equal(pipelineSteps(app.root).Verification.detail, 'Host verification snapshot is stale');
+  assert.match(pipelineSteps(app.root).Reviewer.detail, /Test audit failed/);
+});
+
+test('Brief approves zero-diff completion without merge language', async () => {
+  const approval = {
+    approval_id: 'zero-diff', status: 'pending', is_pending: true, changed_files: [], snapshot: ['head', 'tree'],
+    escalation_reason: '未产生文件变更，缺少与当前工作区快照匹配且通过的宿主机独立验证证据',
+  };
+  const task = {
+    task_id: 'zero-diff-task', label: 'Confirm completion', kind: 'cli_exec', status: 'waiting_for_approval', approval,
+    cli_spec: { sandbox: 'workspace-write' },
+    rounds: [{ round: 1, outcome: 'waiting_for_approval', completion_evidence: { process_exit_ok: true, zero_diff: true } }],
+  };
+  const completed = { ...task, status: 'completed', approval: { ...approval, status: 'approved', is_pending: false } };
+  const submitted = [];
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const app = mcpHarness(bundle, task, {
+    hostCapabilities: { message: {} },
+    resolveApproval(args) { submitted.push({ ...args }); return pending; },
+    getBrief: () => ({ view: 'brief', task: completed }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.ok(app.button('批准完成'));
+  assert.equal(pipelineSteps(app.root).Coder.detail, '进程正常退出 · 未产生文件变更');
+  localeToggle(app).fire('click');
+  assert.match(app.root.textContent, /Passing independent host verification for the current worktree snapshot is missing/);
+  app.button('Approve Completion').fire('click');
+  assert.ok(app.button('Approving completion…').disabled);
+  await app.flush();
+  assert.deepEqual(submitted, [{
+    task_id: task.task_id, approval_id: approval.approval_id, decision: 'approve', protocol_version: 2, steer_note: null,
+  }]);
+  finish({ ok: true });
+  await app.flush();
+  assert.match(app.root.textContent, /Task completion approved/);
+  const [stamp] = byClass(app.root, 'approval-stamp');
+  assert.equal(descendants(stamp).find(node => node.tag === 'text').textContent, 'COMPLETED');
+});
 const documentLang = app => app.document.documentElement.getAttribute('lang');
 
 test('Locale initialization prefers saved settings, then host, then browser, with a Chinese default', async () => {
@@ -4812,8 +4882,8 @@ test('Host locale updates the app and a manual choice survives blocked storage a
 test('Review summaries use the values quoted for each round in Chinese and English', async () => {
   const r1 = 'R1 reported verdict="rework", risk_level="high", tests_passed=false.';
   const r2 = 'R2 reported verdict="approve", risk_level="low", tests_passed=true.';
-  const r1English = 'R1 reported Recommend rework · High risk · Tests failed.';
-  const r2English = 'R2 reported Recommend approval · Low risk · Tests passed.';
+  const r1English = 'R1 reported Recommend rework · High risk · Test audit failed.';
+  const r2English = 'R2 reported Recommend approval · Low risk · Test audit passed.';
   const task = {
     task_id: 'cross-round-review', label: 'review: Compare rounds', status: 'completed', rework_count: 1,
     rounds: [
@@ -4842,7 +4912,7 @@ test('Review summaries use the values quoted for each round in Chinese and Engli
   const historySummary = () => byClass(app.root, 'task-excerpt')[0].textContent;
   assert.equal(historySummary(), `${r1English} ${r2English}`);
   localeToggle(app).fire('click');
-  assert.equal(historySummary(), 'R1 reported 建议返工 · 高风险 · 测试未通过. R2 reported 建议批准 · 低风险 · 测试通过.');
+  assert.equal(historySummary(), 'R1 reported 建议返工 · 高风险 · 测试真实性审查未通过. R2 reported 建议批准 · 低风险 · 测试真实性审查通过.');
 });
 
 test('English inline status translates the current backend activity and its tooltip', async () => {
@@ -4913,7 +4983,7 @@ test('Dashboard and Brief switch languages in place, including Diff and folded a
   assert.equal(storage.getItem('ajia-harness-locale'), 'en');
   assert.match(app.root.textContent, /Online.*Prune.*Live Sync.*Needs Review.*History/);
   assert.match(app.root.textContent, /Merge rejected.*Approval expired.*Cancelled by user/);
-  assert.match(app.root.textContent, /Recommend rework · Medium risk · Tests failed/);
+  assert.match(app.root.textContent, /Recommend rework · Medium risk · Test audit failed/);
   byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id).fire('click', { button: 0 });
   await app.flush();
 
@@ -4949,7 +5019,7 @@ test('Dashboard and Brief switch languages in place, including Diff and folded a
   assert.equal(byClass(app.root, 'live-event-repeat')[0].textContent, '×2');
   assert.equal(byClass(app.root, 'live-event-icon')[0].getAttribute('aria-label'), 'Command');
   assert.equal(byClass(app.root, 'live-event-source').at(-1).textContent, 'System');
-  assert.match(app.root.textContent, /Recommend approval · Low risk · Tests passed/);
+  assert.match(app.root.textContent, /Recommend approval · Low risk · Test audit passed/);
   localeToggle(app).focus();
   localeToggle(app).fire('click');
   assert.equal(documentLang(app), 'zh-CN');

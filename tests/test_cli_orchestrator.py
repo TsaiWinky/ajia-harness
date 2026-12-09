@@ -1160,7 +1160,10 @@ def test_cli_timeout_auto_resumes_in_same_session(tmp_path, monkeypatch, sandbox
         worktree.mkdir()
         create = Mock(return_value=(worktree, "task/test", "main", "base-sha"))
         monkeypatch.setattr(WorktreeManager, "create", create)
-        monkeypatch.setattr(WorktreeManager, "inspect_changes", Mock(return_value={"has_changes": False}))
+        monkeypatch.setattr(WorktreeManager, "inspect_changes", Mock(return_value={
+            "has_changes": False, "changed_files": [], "diff_stat": "", "diff_preview": "",
+            "snapshot": ("base-sha", "base-tree"),
+        }))
         monkeypatch.setattr(WorktreeManager, "cleanup", Mock())
 
     task_id = engine.start_cli_task("执行任务", str(repo), sandbox=sandbox, timeout_sec=5)["task_id"]
@@ -1182,12 +1185,16 @@ def test_cli_timeout_auto_resumes_in_same_session(tmp_path, monkeypatch, sandbox
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", execute)
     try:
         assert dispatcher.poll_and_dispatch() == 1
-        done = _wait_for_status(engine, task_id, {"completed", "failed"})
-        assert done["status"] == "completed"
+        expected = "waiting_for_approval" if worktree else "completed"
+        done = _wait_for_status(engine, task_id, {expected, "failed"})
+        assert done["status"] == expected
         assert done["final_message"] == "已续跑完成"
         assert done["auto_resume_count"] == 1
         assert done["rework_count"] == (2 if historical_thread else 1)
-        assert [entry["outcome"] for entry in done["rounds"]] == ["failed"] * (1 + historical_thread) + ["completed"]
+        assert [entry["outcome"] for entry in done["rounds"]] == ["failed"] * (1 + historical_thread) + [expected]
+        assert [entry["process_exit_ok"] for entry in done["rounds"]] == (
+            ([False] if historical_thread else []) + [None, True]
+        )
         assert done["rounds"][-1]["coder_summary"] == "已续跑完成"
         assert len(rounds) == 2
         first_cmd, first_cwd, first_task = rounds[0]

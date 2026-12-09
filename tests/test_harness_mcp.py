@@ -121,18 +121,25 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
 def test_model_status_reports_current_checks_without_replaying_output():
     failure = {"passed": False, "command": ["node", "web/tests/goals_inline.cjs"], "returncode": 1,
                "output_tail": "verbose diagnostic" * 1000}
-    check = {"all_passed": False, "total": 1, "failed_count": 1, "results": [failure]}
+    check = {"all_passed": False, "snapshot_matches": False, "total": 1, "failed_count": 1, "results": [failure]}
+    evidence = {"process_exit_ok": True, "host_verified": None, "reviewer_verdict": "escalate",
+                "test_audit_passed": False, "zero_diff": False}
     task = {"task_id": "t", "status": "failed", "error": "verification failed", "rework_count": 0,
             "events": [{"seq": 1, "event_type": "cli_event", "message": "raw event"},
                        {"seq": 2, "event_type": "failed", "message": "verification failed"}],
             "last_event_seq": 2,
             "rounds": [{"round": 1, "coder_summary": "first attempt", "host_verification": check,
-                        "ai_review": {"decision": "escalated", "summary": "test failed"}}]}
+                        "completion_evidence": evidence, "ai_review": {
+                            "decision": "escalated", "verdict": "escalate", "summary": "test failed", "tests_passed": False,
+                        }}]}
     summary = summarize_tool_result("get_cli_task", {"task": task})["task"]
     assert summary["error"] == "verification failed"
     assert summary["host_verification"]["failures"] == [
         {"command": "node web/tests/goals_inline.cjs", "returncode": 1}]
+    assert summary["host_verification"]["snapshot_matches"] is False
     assert summary["ai_review"]["decision"] == "escalated"
+    assert summary["ai_review"]["test_audit_passed"] is False and "tests_passed" not in summary["ai_review"]
+    assert summary["completion_evidence"] == evidence
     assert summary["final_message"] == "first attempt"
     assert [e["seq"] for e in summary["events"]] == [2]
     assert "verbose diagnostic" not in json.dumps(summary)
@@ -140,12 +147,12 @@ def test_model_status_reports_current_checks_without_replaying_output():
     task.update(status="queued", rework_count=1, error=None, final_message="old", ai_review={"summary": "old"})
     resumed = summarize_tool_result("resume_cli_task", {"task": task})["task"]
     assert resumed["next_action"] == "wait_cli_task"
-    assert not {"host_verification", "ai_review", "final_message"} & resumed.keys()
+    assert not {"host_verification", "ai_review", "final_message", "completion_evidence"} & resumed.keys()
 
     task.update(status="waiting_for_approval", rework_count=0, approval={"checkpoint_round": 1, "status": "pending"})
     restored = summarize_tool_result("wait_cli_task", {"task": task})["task"]
     assert restored["approval"]["checkpoint_round"] == 1 and restored["next_action"] == "open_harness_ui"
-    assert not {"host_verification", "ai_review", "final_message"} & restored.keys()
+    assert not {"host_verification", "ai_review", "final_message", "completion_evidence"} & restored.keys()
 
     long_report = "x" * 2000
     research_task = {"task_id": "r", "status": "completed", "cli_spec": {"role": "researcher"}, "final_message": long_report}
@@ -166,12 +173,17 @@ def test_rework_summary_exposes_current_verification_and_clears_previous_verdict
     engine = TaskEngine(mode="test")
     tid = engine.start_cli_task("edit", str(tmp_path), sandbox="workspace-write")["task_id"]
     assert engine.mark_cli_running(tid)[0]
+    engine.record_cli_process_exit(tid)
     verification = {"all_passed": False, "total": 1, "failed_count": 1, "results": []}
-    engine.record_cli_round_progress(tid, ["a.py"], "1 file", host_verification=verification)
+    engine.record_cli_round_progress(tid, ["a.py"], "1 file", host_verification=verification, zero_diff=False)
     ok, waiting = engine.wait_for_task(tid, timeout_sec=0)
     assert ok and waiting["timed_out"] is True
     brief = summarize_tool_result("wait_cli_task", waiting)["task"]
     assert brief["host_verification"] == {"all_passed": False, "total": 1, "failed_count": 1}
+    assert brief["completion_evidence"] == {
+        "process_exit_ok": True, "host_verified": False, "reviewer_verdict": None,
+        "test_audit_passed": None, "zero_diff": False,
+    }
     review = {"decision": "auto_rework", "tests_passed": False, "host_verification": verification}
     assert engine.auto_rework_cli_task(tid, "revert change", ai_review=review)[0]
     assert engine.mark_cli_running(tid)[0]

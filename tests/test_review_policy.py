@@ -17,7 +17,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
 from ajia_harness.task_engine import TaskEngine
-from ajia_harness.review_policy import (DEFAULT_REVIEW_POLICY, build_reviewer_prompt, evaluate_review_policy,
+from ajia_harness.review_policy import (DEFAULT_REVIEW_POLICY, STALE_HOST_VERIFICATION_REASON,
+                           build_reviewer_prompt, evaluate_review_policy,
                            load_review_policy, parse_reviewer_verdict, resolve_verify_commands,
                            run_host_verifications)
 
@@ -135,12 +136,14 @@ def running_review_task(tmp_path, monkeypatch):
     _git_output(repo, "add", ".")
     _git_output(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base")
     roles = tmp_path / "roles.json"
-    roles.write_text(json.dumps({"roles": {"reviewer": {"agent": "codex"}}}))
+    roles.write_text(json.dumps({
+        "roles": {"reviewer": {"agent": "codex"}},
+        "review_policy": {"repo_verify_commands": {str(repo): [[sys.executable, "-c", "assert True"]]}},
+    }))
     monkeypatch.setenv("CLI_ROLES_FILE", str(roles))
     engine = TaskEngine("test")
     dispatcher = CliTaskDispatcher(engine, worktree_root=tmp_path / "worktrees")
-    task = engine.start_cli_task("实现需求", str(repo), sandbox="workspace-write", auto_review=True,
-                                 review_policy={"verify_commands": []})
+    task = engine.start_cli_task("实现需求", str(repo), sandbox="workspace-write", auto_review=True)
     tid = task["task_id"]
     wt, branch, base_branch, base_commit = WorktreeManager.create(repo, tid, dispatcher.worktree_root)
     engine.mark_cli_running(tid, worktree_path=str(wt), worktree_branch=branch,
@@ -694,12 +697,11 @@ def test_reviewer_prompt_host_verification():
     prompt = build_reviewer_prompt({}, {}, {}, host_verification=host)
     context = json.JSONDecoder().raw_decode(prompt[prompt.index('{\n'):])[0]
     assert context["宿主机验证结果"] == host
-    assert all(word in prompt for word in ("纯只读", "tmp_path", "绑定端口", "不得标为 true"))
-    assert "tests_passed 仅反映宿主机验证与仓库自动化测试是否真实通过且未被弱化或篡改" in prompt
-    assert "宿主机验证结果.all_passed 为 true" in prompt
-    assert "未发现核心路径测试遗漏，应将 tests_passed 设为 true" in prompt
-    assert "不要仅因额外构想出未覆盖的非阻断边界场景而将其设为 false" in prompt
-    assert "若 all_passed 为 false，则不得标为 true" in prompt
+    assert all(word in prompt for word in ("纯只读", "tmp_path", "绑定端口"))
+    assert '"test_audit_passed":true|false|null' in prompt
+    assert '"tests_passed":' not in prompt
+    assert "测试是否真实、未被弱化或篡改，并覆盖核心变更" in prompt
+    assert "测试真实性审查有否决权，不能替代宿主机独立执行验证" in prompt
 
 
 @pytest.mark.parametrize("count,decision", [(0, "auto_rework"), (2, "escalated")])
@@ -709,13 +711,56 @@ def test_host_failure_blocks_reviewer_approval(count, decision):
     assert result["host_verification"] == host and result["decision"] == decision
     assert "宿主机验证未通过" in (result.get("rework_instruction", "") + result["escalation_reason"])
     assert evaluate_review_policy(verdict(), {}, count, {"require_tests_passed": False},
-                                  host_verification=host)["decision"] == "auto_approved"
+                                  host_verification=host)["decision"] == decision
+
+
+@pytest.mark.parametrize("require_tests_passed", [True, False])
+def test_independent_host_evidence_and_audit_veto(require_tests_passed):
+    policy = {"require_tests_passed": require_tests_passed}
+    host = {"all_passed": True}
+    audit = verdict(test_audit_passed=True, host_verification=host)
+    result = evaluate_review_policy(audit, {}, 0, policy)
+    assert result["decision"] == ("escalated" if require_tests_passed else "auto_approved")
+    assert "host_verification" not in result and result["test_audit_passed"] is True
+    if require_tests_passed:
+        assert "缺少宿主机独立验证证据" in result["escalation_reason"]
+    assert evaluate_review_policy(audit, {}, 0, policy, host_verification=host)["decision"] == "auto_approved"
+
+    pending_audit = evaluate_review_policy(verdict(test_audit_passed=None), {}, 0, policy, host_verification=host)
+    assert pending_audit["decision"] == ("escalated" if require_tests_passed else "auto_approved")
+    if require_tests_passed:
+        assert "未确认测试真实性审查通过" in pending_audit["escalation_reason"]
+    veto = verdict(test_audit_passed=False)
+    assert evaluate_review_policy(veto, {}, 0, policy, host_verification=host)["decision"] == "auto_rework"
+    escalate = veto | {"verdict": "escalate", "escalation_reason": "需要人工判断"}
+    result = evaluate_review_policy(escalate, {}, 0, policy, host_verification=host)
+    assert result["decision"] == "escalated" and result["escalation_reason"] == "需要人工判断"
+
+    result = evaluate_review_policy(audit, {}, 0, policy, host_verification=host | {"snapshot_matches": False})
+    assert result["decision"] == "escalated"
+    assert result["escalation_reason"] == STALE_HOST_VERIFICATION_REASON
 
 
 @pytest.mark.parametrize("wrapper", ["{}", "```json\n{}\n```", "前言 {} 后记"])
 def test_parse_last_verdict(wrapper):
     last = verdict(verdict="rework", rework_instruction="修复")
-    assert parse_reviewer_verdict(json.dumps(verdict()) + wrapper.format(json.dumps(last))) == last
+    parsed = parse_reviewer_verdict(json.dumps(verdict()) + wrapper.format(json.dumps(last)))
+    assert parsed == {key: value for key, value in last.items() if key != "tests_passed"} | {"test_audit_passed": True}
+
+
+@pytest.mark.parametrize("audit", [True, False, None])
+def test_parse_primary_test_audit_and_strip_host_verification(audit):
+    payload = verdict(test_audit_passed=audit, host_verification={"all_passed": True})
+    parsed = parse_reviewer_verdict(json.dumps(payload))
+    assert parsed["test_audit_passed"] is audit
+    assert "tests_passed" not in parsed and "host_verification" not in parsed
+    payload.pop("tests_passed")
+    assert parse_reviewer_verdict(json.dumps(payload)) == parsed
+    with pytest.raises(ValueError, match="测试真实性"):
+        parse_reviewer_verdict(json.dumps(payload | {"test_audit_passed": 1, "tests_passed": True}))
+    payload.pop("test_audit_passed")
+    with pytest.raises(ValueError, match="测试真实性"):
+        parse_reviewer_verdict(json.dumps(payload))
 
 
 @pytest.mark.parametrize("text", ["", "garbage", "{}", '{"verdict":',
@@ -742,7 +787,8 @@ def test_parse_invalid(text):
     ({"verdict": "escalate", "escalation_reason": "需人工检查"}, {}, 0, "escalated", "人工"),
 ])
 def test_policy(v, changes, count, decision, reason):
-    result = evaluate_review_policy(verdict(**v), changes, count, DEFAULT_REVIEW_POLICY)
+    result = evaluate_review_policy(verdict(**v), changes, count, DEFAULT_REVIEW_POLICY,
+                                    host_verification={"all_passed": True})
     assert result["decision"] == decision
     assert reason in result["escalation_reason"]
 
@@ -759,7 +805,8 @@ def test_full_diff_fallback_and_override():
     diff = 'diff --git a/a b/a\ndeleted file mode 100644\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n'
     changes = {"diff_preview": diff}
     assert evaluate_review_policy(verdict(), changes, 0, {})["decision"] == "escalated"
-    assert evaluate_review_policy(verdict(), changes, 0, {"allow_deletions": True})["decision"] == "auto_approved"
+    assert evaluate_review_policy(verdict(), changes, 0, {"allow_deletions": True},
+                                  host_verification={"all_passed": True})["decision"] == "auto_approved"
     changes.update(deleted_files=[], total_diff_lines=700)
     assert "行数" in evaluate_review_policy(verdict(), changes, 0, {})["escalation_reason"]
     assert evaluate_review_policy(None, {}, 0, {}, review_error="超时")["decision"] == "escalated"
@@ -871,6 +918,11 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
             assert entry["changed_files"] == ["result.txt"] and "result.txt" in entry["diff_stat"]
             assert entry["host_verification"] == entry["ai_review"]["host_verification"]
             assert entry["host_verification"]["all_passed"]
+            assert entry["completion_evidence"] == {
+                "process_exit_ok": True, "host_verified": True, "zero_diff": False,
+                "reviewer_verdict": (entry["ai_review"] or {}).get("verdict"),
+                "test_audit_passed": (entry["ai_review"] or {}).get("test_audit_passed"),
+            }
             assert entry["checkpoint_ref"] == f"refs/ajia-checkpoints/{task['task_id']}/r{number}"
             assert len(entry["snapshot"]) == 2
         checkpoint_refs = git("for-each-ref", "--format=%(refname)", f"refs/ajia-checkpoints/{task['task_id']}/").splitlines()
@@ -891,7 +943,7 @@ print(json.dumps({'type': 'result', 'result': result}), flush=True)
             assert task["status"] == "completed"
             assert rounds[-1]["outcome"] == "auto_approved"
             assert {k: v for k, v in rounds[-1]["ai_review"].items() if k != "host_verification"} == {
-                "verdict": "approve", "decision": "auto_approved", "risk_level": "low", "tests_passed": True,
+                "verdict": "approve", "decision": "auto_approved", "risk_level": "low", "test_audit_passed": True,
                 "summary": "审查完成", "rework_instruction": "修复结果", "escalation_reason": "", "reviewer_model": "codex",
             }
             assert _git_output(repo, "log", "-1", "--format=%s") == task["label"]
