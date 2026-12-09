@@ -113,8 +113,9 @@ def test_sidecar_registration_and_paths(tmp_path):
     config = json.loads((SIDECAR_DIR / "sidecar.json").read_text())
     plugin = json.loads((ROOT / "plugin.json").read_text())
     assert f"{plugin['name']}/{SIDECAR_DIR.name}" == "ajia-harness/conversation-delivery"
-    assert config == {"command": "python3", "args": ["deliver.py"], "restart_policy": "on-failure"}
-    assert (SIDECAR_DIR / config["args"][0]).is_file()
+    assert config == {"command": "bash", "args": ["../../scripts/run-python.sh", "deliver.py"],
+                      "restart_policy": "on-failure"}
+    assert all((SIDECAR_DIR / path).is_file() for path in config["args"])
     assert deliver.state_path({}) == ROOT / "runtime" / "daemon_state.json"
     assert deliver.state_path({"AJIA_HARNESS_DATA_DIR": str(tmp_path)}) == tmp_path / "runtime" / "daemon_state.json"
     assert deliver.state_path({"PLUGIN_DATA": str(tmp_path), "AJIA_HARNESS_DATA_DIR": "/other"}) == (

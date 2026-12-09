@@ -37,8 +37,9 @@ def test_root_hook_registration():
     assert tool_group["matcher"] != "*"
     for event, handlers in (("PreToolUse", tool_group["hooks"]), ("PreInvocation", registered["PreInvocation"])):
         handler, = handlers
-        python, script, argument = shlex.split(handler["command"])
-        assert python == "python3" and (ROOT / script).resolve() == SCRIPT
+        bash, launcher, script, argument = shlex.split(handler["command"])
+        assert bash == "bash" and (ROOT / launcher) == ROOT / "scripts" / "run-python.sh"
+        assert (ROOT / script).resolve() == SCRIPT
         assert argument == event and handler["type"] == "command" and 0 < handler["timeout"] <= 2
 
 

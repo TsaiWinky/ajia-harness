@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from .paths import BASE_DIR, get_log_dir, get_runtime_dir
+from .platform_support import is_pid_alive
 
-_LOCAL_VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python"
+_LOCAL_VENV_PYTHON = BASE_DIR / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 VENV_PYTHON = _LOCAL_VENV_PYTHON if _LOCAL_VENV_PYTHON.is_file() else Path(sys.executable)
 DAEMON_SCRIPT = BASE_DIR / "daemon.py"
 RUNTIME_DIR = get_runtime_dir()
@@ -59,14 +60,6 @@ def http_req(
         return 503, {"error": str(err.reason)}
     except (http.client.HTTPException, OSError) as err:
         return 503, {"error": str(err)}
-
-
-def is_pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def cmd_daemon_start(url: str) -> int:

@@ -91,7 +91,7 @@ Ajia Harness 是**按需介入的轻量治理插件**，不是要替代你主界
 请按仓库说明为本机 Antigravity 安装 https://github.com/TsaiWinky/ajia-harness（免 agy）。
 ```
 
-安装步骤和验证方法见[桌面端安装指南](docs/install-antigravity.md)。
+安装步骤和验证方法见[桌面端安装指南](docs/install-antigravity.md)。Windows 用户需让桌面端的 `PATH` 能找到 Git for Windows 自带的 Git Bash 和 Python 3.11+。
 
 #### 已安装 Antigravity CLI
 

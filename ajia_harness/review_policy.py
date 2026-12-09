@@ -5,13 +5,13 @@ import copy
 import fnmatch
 import json
 import os
-import signal
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from .diff_parser import parse_unified_diff
+from .platform_support import start_isolated_process, terminate_process_group
 
 SENSITIVE_REVIEW_PATHS = (
     "agents.json", ".github/", "*.pem", "*.key", "*.token", ".env*", "runtime/", ".githooks/",
@@ -22,7 +22,7 @@ DEFAULT_REVIEW_POLICY = {
     "max_changed_files": 12, "max_diff_lines": 600,
     "protected_paths": [
         "review_policy.py", "cli_orchestrator.py", "task_engine.py", "daemon.py", "server.py",
-        "worktree_manager.py", "cli_spec.py", "lifecycle_hooks.py", *SENSITIVE_REVIEW_PATHS,
+        "worktree_manager.py", "cli_spec.py", "lifecycle_hooks.py", "platform_support.py", *SENSITIVE_REVIEW_PATHS,
     ],
     "allowed_paths": None, "forbidden_paths": [],
     "allow_deletions": False, "require_tests_passed": True,
@@ -361,14 +361,6 @@ def resolve_verify_commands(
     return commands
 
 
-def terminate_process_group(proc: subprocess.Popen) -> None:
-    """Kill descendants too, even when the session leader has already exited."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
 def run_host_verifications(
     commands: list, cwd: str | Path, timeout_sec: int = 120, *,
     cancelled: Callable[[], bool] = lambda: False,
@@ -388,10 +380,10 @@ def run_host_verifications(
         returncode, output = None, ""
         try:
             if not was_cancelled:
-                proc = subprocess.Popen(
+                proc = start_isolated_process(
                     command, cwd=cwd, shell=isinstance(command, str), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                    encoding="utf-8", errors="replace", start_new_session=True)
+                    encoding="utf-8", errors="replace")
                 if on_start:
                     on_start(proc)
                 while True:

@@ -625,7 +625,7 @@ def test_dispatcher_live_phases_and_streamed_tokens(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_orchestrator, "run_host_verifications", verify)
     ticks = iter((20.0, 22.25, 30.0, 31.75))
     monkeypatch.setattr(cli_orchestrator, "time", SimpleNamespace(monotonic=lambda: next(ticks), time=time.time))
-    monkeypatch.setattr(cli_spec, "subprocess", SimpleNamespace(Popen=MockProcess, DEVNULL=-3, PIPE=-1))
+    monkeypatch.setattr(cli_spec, "start_isolated_process", MockProcess)
 
     dispatcher = CliTaskDispatcher(engine)
     try:

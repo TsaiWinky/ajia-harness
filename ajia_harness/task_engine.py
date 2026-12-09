@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .cli_spec import _task_review_policy, resolve_commit_subject
+from .platform_support import is_pid_alive
 from .review_policy import (
     blocking_precheck_scopes, check_build_contract, configured_verify_commands, load_review_policy,
     protected_review_paths, review_gate_scope,
@@ -516,7 +517,9 @@ class TaskEngine:
         path = self.state_file
         assert path is not None
         path.parent.mkdir(parents=True, exist_ok=True)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        # Windows supports flushing the temporary file and replacing it atomically,
+        # but a directory is not a valid fsync target there.
+        directory = None if os.name == "nt" else os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temp:
@@ -526,7 +529,8 @@ class TaskEngine:
                 os.fsync(temp.fileno())
             try:
                 os.replace(temp_path, path)
-                os.fsync(directory)
+                if directory is not None:
+                    os.fsync(directory)
             except OSError:
                 # A replacement or directory sync can report failure after making the
                 # new file visible. Only publish it after checking and syncing it again.
@@ -537,7 +541,8 @@ class TaskEngine:
                     except FileNotFoundError:
                         visible = None
                     if visible == snapshot:
-                        os.fsync(directory)
+                        if directory is not None:
+                            os.fsync(directory)
                         self._state_uncertain = False
                         return
                     if visible == self._committed_state:
@@ -546,8 +551,9 @@ class TaskEngine:
                     pass
                 raise
         finally:
-            with suppress(OSError):
-                os.close(directory)
+            if directory is not None:
+                with suppress(OSError):
+                    os.close(directory)
             if temp_path is not None:
                 with suppress(OSError):
                     temp_path.unlink()
@@ -1074,17 +1080,7 @@ class TaskEngine:
 
     @staticmethod
     def _pid_alive(pid: int | None) -> bool:
-        if pid is None:
-            return False
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
+        return is_pid_alive(pid)
 
     def recover_orphaned_cli_tasks(self) -> list[str]:
         """Requeue continued reviews and fail other running tasks whose process is gone."""

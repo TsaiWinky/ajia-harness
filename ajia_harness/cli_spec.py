@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
+from .platform_support import start_isolated_process
 from .review_policy import authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict
 
 DEFAULT_ROLES_FILE = resolve_roles_file()
@@ -583,7 +584,7 @@ def run_cli_subprocess(
     timed_out = threading.Event()
     timer = None
     try:
-        proc = subprocess.Popen(
+        proc = start_isolated_process(
             cmd,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
@@ -592,7 +593,6 @@ def run_cli_subprocess(
             text=True,
             encoding="utf-8",
             errors="replace",
-            start_new_session=True,
         )
         on_start(proc)
 

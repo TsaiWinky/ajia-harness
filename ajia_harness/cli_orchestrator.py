@@ -16,11 +16,12 @@ from .cli_spec import (
     build_cli_command, extract_cli_text, load_roles, resolve_cli_spec, validate_commit_subject,
 )
 from .lifecycle_hooks import HookRunner
+from .platform_support import terminate_process_group
 from .review_policy import (
     blocking_precheck_scopes, build_reviewer_prompt, check_build_contract, check_protected_paths,
     configured_verify_commands, evaluate_review_policy,
     load_review_policy, load_trusted_prechecks, parse_reviewer_verdict, protected_execution_paths, resolve_verify_commands,
-    review_gate_scope, run_host_verifications, run_incremental_prechecks, terminate_process_group,
+    review_gate_scope, run_host_verifications, run_incremental_prechecks,
 )
 from .task_engine import StateCommitError, TaskEngine, TaskStatus
 from .worktree_manager import WorktreeManager

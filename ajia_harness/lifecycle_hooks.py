@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .paths import resolve_roles_file
-from .review_policy import _canonical_repo_keys, terminate_process_group
+from .platform_support import start_isolated_process, terminate_process_group
+from .review_policy import _canonical_repo_keys
 from .task_engine import TERMINAL_STATUSES, TaskEngine
 
 HOOK_EVENTS = ("on_worktree_create", "on_before_review", "on_waiting_approval", "on_after_merge")
@@ -220,9 +221,9 @@ class HookRunner:
             with self._lock:
                 if stopped():
                     return None, "", "hook cancelled"
-                proc = subprocess.Popen(
+                proc = start_isolated_process(
                     command, cwd=cwd, env=env, shell=isinstance(command, str), stdin=subprocess.PIPE,
-                    stdout=output, stderr=subprocess.STDOUT, text=True, encoding="utf-8", start_new_session=True,
+                    stdout=output, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 )
                 self._processes[task_id].add(proc)
             try:

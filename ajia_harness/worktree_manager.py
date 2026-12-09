@@ -16,7 +16,8 @@ from typing import Any, Callable
 from .cli_spec import resolve_commit_subject
 from .paths import resolve_roles_file
 from .diff_parser import parse_unified_diff
-from .review_policy import _canonical_repo_keys, check_build_contract, terminate_process_group
+from .platform_support import open_without_following, start_isolated_process, terminate_process_group
+from .review_policy import _canonical_repo_keys, check_build_contract
 
 
 _INCLUDE_LIMITS = {"max_file_bytes": 20 * 1024**2, "max_total_bytes": 100 * 1024**2, "max_files": 5000}
@@ -308,6 +309,9 @@ class WorktreeManager:
                 raise ValueError("Worktree include directory contains Git metadata")
             dest = worktree / rel
             info = src.lstat()
+            if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and not stat.S_ISLNK(info.st_mode)):
+                raise ValueError(f"Unsupported worktree include reparse point: {rel.as_posix()!r}")
             if stat.S_ISDIR(info.st_mode):
                 dest.mkdir()
                 for child in src.iterdir():
@@ -330,7 +334,7 @@ class WorktreeManager:
             check("max_file_bytes", info.st_size)
             check("max_total_bytes", total_bytes + info.st_size)
             copied = 0
-            with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as input_file:
+            with os.fdopen(open_without_following(src), "rb") as input_file:
                 if not stat.S_ISREG(os.fstat(input_file.fileno()).st_mode):
                     raise ValueError("Worktree include source changed during copy")
                 with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output_file:
@@ -502,9 +506,9 @@ class WorktreeManager:
         returncode = None
         with tempfile.TemporaryFile() as output:
             if not cancelled() and started < deadline:
-                proc = subprocess.Popen(
+                proc = start_isolated_process(
                     ["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                    stdout=output, stderr=subprocess.STDOUT,
                 )
                 try:
                     while not cancelled() and (remaining := deadline - time.monotonic()) > 0:
@@ -567,7 +571,6 @@ class WorktreeManager:
         env = {**_commit_environment(), "GIT_EDITOR": ":"}
         # Override worktree-specific configuration so hook lookup always uses the trusted target.
         # Disable implicit hook execution while populating and inspecting the temporary index.
-        no_hooks = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
         hook_config = ("-c", f"core.hooksPath={hooks}")
 
         def checked(args: tuple[str, ...]) -> str:
@@ -580,6 +583,9 @@ class WorktreeManager:
 
         effective_base = task.get("base_commit") or cls._git_output(top, "merge-base", "HEAD", live_head).strip()
         with tempfile.TemporaryDirectory(prefix="ajia-commit-preflight-") as directory:
+            disabled_hooks = Path(directory) / "disabled-hooks"
+            disabled_hooks.mkdir()
+            no_hooks = ("-c", f"core.hooksPath={disabled_hooks.as_posix()}", "-c", "core.fsmonitor=false")
             staging = Path(directory) / "worktree"
             try:
                 with cls._repo_lock(top):

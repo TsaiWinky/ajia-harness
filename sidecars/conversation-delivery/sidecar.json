@@ -1,5 +1,5 @@
 {
-  "command": "python3",
-  "args": ["deliver.py"],
+  "command": "bash",
+  "args": ["../../scripts/run-python.sh", "deliver.py"],
   "restart_policy": "on-failure"
 }

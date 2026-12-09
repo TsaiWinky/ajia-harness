@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./scripts/conversation-delivery-hook.py PreToolUse",
+            "command": "bash ./scripts/run-python.sh ./scripts/conversation-delivery-hook.py PreToolUse",
             "timeout": 2
           }
         ]
@@ -15,7 +15,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./scripts/conversation-delivery-hook.py PreInvocation",
+        "command": "bash ./scripts/run-python.sh ./scripts/conversation-delivery-hook.py PreInvocation",
         "timeout": 2
       }
     ]

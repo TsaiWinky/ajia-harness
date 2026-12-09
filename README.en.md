@@ -91,7 +91,7 @@ Paste this prompt into a **local conversation** in Antigravity.
 Follow the repo instructions to install https://github.com/TsaiWinky/ajia-harness in my local Antigravity app without agy.
 ```
 
-See the [desktop installation guide](docs/install-antigravity.md) for the steps and verification.
+On Windows, the desktop app needs Git Bash from Git for Windows and Python 3.11+ on its `PATH`. See the [desktop installation guide](docs/install-antigravity.md).
 
 #### With the Antigravity CLI
 

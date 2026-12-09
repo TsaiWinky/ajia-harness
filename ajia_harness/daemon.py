@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import html
 import hmac
@@ -34,6 +33,7 @@ from .cli_orchestrator import (
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
+from .platform_support import lock_exclusive, open_without_following
 
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
@@ -1349,13 +1349,13 @@ def main() -> int:
     lock_path = state_path.with_name(f"{state_path.name}.lock")
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        lock_fd = open_without_following(lock_path, create=True)
     except OSError as exc:
         print(f"Cannot open daemon state lock {lock_path}: {exc}", file=sys.stderr)
         return 2
     try:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_exclusive(lock_fd)
         except BlockingIOError:
             print(f"Another daemon is already using state file {state_path}", file=sys.stderr)
             return 2
@@ -1372,7 +1372,7 @@ def _atomic_write_file(target: Path, content: str, mode: int | None = None) -> N
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            if mode is not None:
+            if mode is not None and os.name != "nt":
                 os.fchmod(stream.fileno(), mode)
             stream.write(content)
         os.replace(tmp_name, target)
@@ -1436,7 +1436,7 @@ def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
             dlog.log("delivery_credentials_write_failed", errno=exc.errno)
         _atomic_write_file(pid_path, str(os.getpid()))
         pid_written = True
-        dlog.log("daemon_started", host=args.host, port=args.port, state_file=str(state_path))
+        dlog.log("daemon_started", host=args.host, port=state.port, state_file=str(state_path))
 
         def ticker() -> None:
             while not state.stop_event.is_set():
