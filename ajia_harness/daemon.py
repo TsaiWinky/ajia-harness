@@ -28,12 +28,14 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from . import __version__ as APP_VERSION
 from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
 from .cli_orchestrator import (
+    _COMBINED_MERGE_ATTEMPTS, _task_review_policy,
     CliTaskDispatcher, WorktreeManager, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
 )
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 from .platform_support import lock_exclusive, open_without_following
+from .review_policy import configured_verify_commands, load_trusted_prechecks, precheck_path_matches
 
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
@@ -72,6 +74,27 @@ def _required_delivery_text(body: dict[str, Any], key: str, limit: int = 512) ->
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError(f"{key} must be a nonempty string of at most {limit} characters")
     return value
+
+
+def _approval_timeout_budget(task: dict[str, Any]) -> int | None:
+    if task.get("kind") != "cli_exec":
+        return None
+    spec = task.get("cli_spec") or {}
+    try:
+        repo_root = spec["repo_root"]
+        policy = _task_review_policy(spec)
+        host_budget = len(configured_verify_commands(policy, repo_root)) * max(
+            0, int(policy.get("verify_timeout_sec") or 120),
+        )
+        changed_files = task["approval"].get("changed_files") or []
+        precheck_budget = sum(
+            rule["timeout_sec"] for rule in load_trusted_prechecks(repo_root)
+            if any(precheck_path_matches(rule["match"], path) for path in changed_files)
+        )
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return None  # Let the approval POST report any configuration error.
+    # Each CAS attempt may repeat all checks and needs time for Git, hooks and cleanup.
+    return min(sys.maxsize, _COMBINED_MERGE_ATTEMPTS * (host_budget + precheck_budget + 60))
 
 
 def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
@@ -611,6 +634,9 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                 approval_id = qs.get("approval_id", [None])[0]
                 if not apr or (approval_id is not None and apr.get("approval_id") != approval_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Approval ID mismatch or missing"})
+                    return
+                if qs.get("timeout_only") == ["1"]:
+                    self._send_json(HTTPStatus.OK, {"approval_timeout_sec": _approval_timeout_budget(rec)})
                     return
                 include_diff = qs.get("include_diff", ["1"])[0] not in {"0", "false", "False"}
                 self._send_json(HTTPStatus.OK, self._approval_payload(rec, include_diff=include_diff))

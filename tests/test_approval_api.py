@@ -1,5 +1,6 @@
 """Socket-free coverage for the dashboard and localhost approval API."""
 
+import asyncio
 import html
 import io
 import json
@@ -7,15 +8,19 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.error
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import Mock
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
+import anyio
 import pytest
+from mcp import ClientSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ajia_harness import daemon
+from ajia_harness import cli_orchestrator, daemon, server
 from ajia_harness.diff_parser import parse_unified_diff
 from ajia_harness.task_engine import TaskEngine
 
@@ -78,6 +83,160 @@ def approval_task(state):
     tid = task["task_id"]
     state.engine.set_cli_waiting_approval(tid, "edit", ["example.txt", "missing.txt"], "stat", DIFF)
     return state.engine.get_task(tid)
+
+
+@pytest.mark.parametrize(("decision", "passes"), [("approve", True), ("approved", False)])
+def test_mode_b_app_returns_long_combined_verification_outcome(api, tmp_path, monkeypatch, decision, passes):
+    state, _, request = api
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-m", "base")
+    commands = [[sys.executable, "-c", "from pathlib import Path; "
+                 "assert Path('result.txt').is_file() and Path('target.txt').read_text() == 'compatible'"],
+                [sys.executable, "-c", "pass"]]
+    rules = [
+        {"name": name, "match": [pattern], "command": commands[-1], "timeout_sec": timeout}
+        for name, pattern, timeout in [("result", "*.txt", 30), ("specific", "result.txt", 40), ("python", "*.py", 90)]
+    ]
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"prechecks": rules, "review_policy": {"repo_verify_commands": {str(repo): commands}}}))
+    monkeypatch.setenv("CLI_ROLES_FILE", str(roles))
+    monkeypatch.setenv("AJIA_HARNESS_APPROVAL_TOKEN", state.approval_token)
+    engine = state.engine
+    state.dispatcher = daemon.CliTaskDispatcher(engine, worktree_root=tmp_path / "worktrees")
+
+    elapsed = 0
+    verification_delay = 75 if passes else 150
+    calls = []
+    verify = cli_orchestrator.run_host_verifications
+
+    def slow_verification(commands, cwd, **kwargs):
+        nonlocal elapsed
+        assert kwargs["timeout_sec"] == 180
+        result = verify(commands, cwd, **kwargs)
+        # Advance the HTTP client's clock while running the real verification commands.
+        elapsed += verification_delay
+        if passes and elapsed == verification_delay:
+            git("commit", "--allow-empty", "-m", "target moved during verification")
+        return result
+
+    def urlopen(req, *, timeout):
+        method = req.get_method()
+        calls.append((method, timeout))
+        url = urlsplit(req.full_url)
+        started = elapsed
+        path = url.path + (f"?{url.query}" if url.query else "")
+        headers = {key.title(): value for key, value in req.header_items()}
+        code, headers, raw = request(method, path, req.data or b"", headers=headers)
+        if elapsed - started > timeout:
+            raise TimeoutError("simulated approval response timeout")
+        response = io.BytesIO(raw)
+        if code >= 400:
+            raise urllib.error.HTTPError(req.full_url, code, "approval failed", headers, response)
+        response.status = code
+        return response
+
+    monkeypatch.setattr(cli_orchestrator, "run_host_verifications", slow_verification)
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(server.signal, "signal", lambda *_: None)
+
+    async def call_approval(task_id, approval_id):
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        clock_offset = 0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + clock_offset)
+        client_write, server_read = anyio.create_memory_object_stream(10)
+        server_write, client_read = anyio.create_memory_object_stream(10)
+        http_pending = anyio.Event()
+        http_ready = anyio.Event()
+        progress_updates = []
+
+        @asynccontextmanager
+        async def stdio_streams():
+            yield server_read, server_write
+
+        async def run_sync(function, *args):
+            # Keep the HTTP worker await pending while the virtual clock advances.
+            http_pending.set()
+            await http_ready.wait()
+            return function(*args)
+
+        async def advance_clock():
+            nonlocal clock_offset
+            await http_pending.wait()
+            for _ in range(6):
+                clock_offset += 25
+                # Let asyncio dispatch timers that just became due before advancing again.
+                await anyio.lowlevel.checkpoint()
+                await anyio.wait_all_tasks_blocked()
+            http_ready.set()
+
+        monkeypatch.setattr(server, "stdio_server", stdio_streams)
+        monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
+        with anyio.fail_after(200):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(server.run_server, "b", state.base_url, tmp_path / "logs")
+                async with client_write, client_read, ClientSession(client_read, client_write) as session:
+                    await session.initialize()
+                    tasks.start_soon(advance_clock)
+                    started = anyio.current_time()
+                    with anyio.fail_after(60) as deadline:
+                        async def renew_deadline(progress, total, message):
+                            progress_updates.append(progress)
+                            deadline.deadline = anyio.current_time() + 60
+
+                        result = await session.call_tool("app_resolve_approval", {
+                            "task_id": task_id, "approval_id": approval_id, "decision": decision, "protocol_version": 2,
+                        }, progress_callback=renew_deadline)
+                    assert anyio.current_time() - started >= 150
+                    assert len(progress_updates) >= 2
+                    assert all(next_step > step for step, next_step in zip(progress_updates, progress_updates[1:]))
+                    return result
+
+    try:
+        task = engine.start_cli_task("edit", str(repo), sandbox="workspace-write",
+                                     review_policy={"verify_timeout_sec": 180})
+        tid = task["task_id"]
+        worktree, branch, base_branch, base_commit = daemon.WorktreeManager.create(repo, tid, state.dispatcher.worktree_root)
+        assert engine.mark_cli_running(tid, worktree_path=str(worktree), worktree_branch=branch,
+                                       base_branch=base_branch, base_commit=base_commit)[0]
+        (worktree / "result.txt").write_text("task change", encoding="utf-8")
+        changes = daemon.WorktreeManager.inspect_changes(worktree, base_commit=base_commit)
+        ok, waiting = engine.set_cli_waiting_approval(
+            tid, "edit", changes["changed_files"], changes["diff_stat"], changes["diff_preview"], snapshot=changes["snapshot"],
+        )
+        assert ok
+        (repo / "target.txt").write_text("compatible" if passes else "incompatible", encoding="utf-8")
+        git("add", "target.txt")
+        git("commit", "-m", "advance target")
+        target_head = git("rev-parse", "HEAD")
+
+        result = anyio.run(call_approval, tid, waiting["approval"]["approval_id"])
+        body = result.structured_content
+        assert elapsed == 150
+        assert calls == [("GET", 3), ("POST", 2 * (2 * 180 + 30 + 40 + 60))]
+        assert body["mode"] == "b_adapter" and body["ok"] is passes
+        assert result.is_error is not passes
+        if passes:
+            assert body["task"]["status"] == "completed"
+            merge = body["task"]["approval"]["merge_info"]
+            assert git("rev-parse", merge["merge_commit"]) == git("rev-parse", "HEAD")
+            assert merge["verified_target_head"] == git("rev-parse", "HEAD^") != target_head
+            assert merge["combined_tree_verified"] is True
+            assert (repo / "result.txt").read_text(encoding="utf-8") == "task change"
+        else:
+            assert body["error"] == "候选组合树宿主机验证未通过"
+            assert engine.get_task(tid)["approval"]["status"] == "pending"
+            assert git("rev-parse", "HEAD") == target_head
+    finally:
+        state.dispatcher.shutdown()
 
 
 def test_rollback_api_rejects_stale_version_and_invalid_request_fields(api):

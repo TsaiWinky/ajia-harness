@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
@@ -116,6 +118,37 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
     for description in (wait_tool["description"], timeout["description"]):
         assert "25 seconds" in description
         assert "150 seconds" in description
+
+
+@pytest.mark.parametrize(("decision", "hint", "post_timeout"), [
+    ("approve", 1, 60),
+    ("approved", 100_000, 3600),
+    ("approve", None, 600),
+    ("reject", None, 15),
+    ("rework", None, 15),
+])
+def test_mode_b_approval_transport_timeout_is_bounded_and_reported(monkeypatch, decision, hint, post_timeout):
+    calls = []
+
+    def urlopen(request, *, timeout):
+        method = request.get_method()
+        calls.append((method, timeout))
+        if method == "GET":
+            response = io.BytesIO(json.dumps({"approval_timeout_sec": hint}).encode())
+            response.status = 200
+            return response
+        if decision == "approved":
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    status, body = server._http_json("POST", "http://memory/api/approve", {
+        "task_id": "task", "approval_id": "approval", "decision": decision, "source": "mcp_app_ui",
+    })
+    assert status == 504 and body["ok"] is False
+    assert "等待审批结果超时" in body["error"] and "unreachable" not in body["error"]
+    expected = [("GET", 3)] if decision in {"approve", "approved"} else []
+    assert calls == [*expected, ("POST", post_timeout)]
 
 
 def test_model_status_reports_current_checks_without_replaying_output():

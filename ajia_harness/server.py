@@ -17,7 +17,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import quote, urlencode, urlparse
 
 import anyio
@@ -43,6 +43,10 @@ WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
 INITIAL_WAIT_SEC = 25
 LONG_WAIT_SEC = 150
 PANE_PROTOCOL_VERSION = 2
+APPROVAL_TIMEOUT_FLOOR_SEC = 60
+APPROVAL_TIMEOUT_FALLBACK_SEC = 600
+APPROVAL_TIMEOUT_MAX_SEC = 3600
+APPROVAL_PROGRESS_INTERVAL_SEC = 20
 
 
 _DELIVERY_SECRET_FIELDS = {
@@ -273,6 +277,10 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
             ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
             if not ok and conflict:
                 return 503, {"error": conflict, "daemon_conflict": True}
+    approval_post = method == "POST" and urlparse(url).path == "/api/approve"
+    if (approval_post and payload and payload.get("source") == "mcp_app_ui"
+            and payload.get("decision") in ("approve", "approved")):
+        timeout = _app_approval_timeout(url, payload)
     if method == "POST" and (route := _CLI_EXECUTION_ROUTE.search(url)):
         # A manually managed daemon must support the current sandbox rules before starting another run.
         code, health = _http_json("GET", url[:route.start()] + "/health",
@@ -300,24 +308,28 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
         # Use a direct local connection even with a configured proxy or redirect.
         urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        try:
+            response = urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as err:
+            response = err
+        with response as resp:
             raw = resp.read().decode("utf-8")
+            if isinstance(resp, urllib.error.HTTPError):
+                try:
+                    error = json.loads(raw) if raw else {"error": str(resp)}
+                except json.JSONDecodeError:
+                    error = {"error": raw}
+                return resp.code, error if isinstance(error, dict) else {"error": str(resp)}
             body = json.loads(raw) if raw else {}
             if not isinstance(body, dict):
                 return 502, {"error": "Invalid daemon response: expected a JSON object"}
             return resp.status, body
     except (UnicodeError, json.JSONDecodeError):
         return 502, {"error": "Invalid daemon response: expected a JSON object"}
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8")
-        try:
-            parsed = json.loads(raw) if raw else {"error": str(err)}
-            if not isinstance(parsed, dict):
-                parsed = {"error": str(err)}
-        except Exception:
-            parsed = {"error": raw or str(err)}
-        return err.code, parsed
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
+        reason = getattr(err, "reason", err)
+        if approval_post and isinstance(reason, TimeoutError):
+            return 504, {"ok": False, "error": "等待审批结果超时，审批可能仍在处理中。请刷新任务状态后再决定是否重试。"}
         if _allow_auto_start and _AUTO_START_CONFIG is not None and _is_connection_refused(err):
             auto_url, auto_log_dir = _AUTO_START_CONFIG
             if url.startswith(auto_url.rstrip("/")):
@@ -328,8 +340,45 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                     )
                 if conflict:
                     return 503, {"error": conflict, "daemon_conflict": True}
-        reason = getattr(err, "reason", err)
         return 503, {"error": f"Mode B daemon unreachable at {url}: {reason}"}
+
+
+def _app_approval_timeout(url: str, payload: dict[str, Any]) -> int:
+    query = urlencode({
+        "task_id": payload.get("task_id", ""),
+        "approval_id": payload.get("approval_id", ""),
+        "timeout_only": 1,
+        "include_diff": 0,
+    })
+    code, body = _http_json("GET", f"{url}?{query}", timeout=3.0, _allow_auto_start=False)
+    budget = body.get("approval_timeout_sec") if code == 200 else None
+    # Older daemons and failed budget lookups can still handle the approval POST.
+    if type(budget) is not int or budget <= 0:
+        budget = APPROVAL_TIMEOUT_FALLBACK_SEC
+    return min(APPROVAL_TIMEOUT_MAX_SEC, max(APPROVAL_TIMEOUT_FLOOR_SEC, budget))
+
+
+async def _approval_with_progress(
+    ctx: ServerRequestContext[Any], progress_token: str | int,
+    request: Callable[[], tuple[int, dict[str, Any]]],
+) -> tuple[int, dict[str, Any]]:
+    async def report_progress() -> None:
+        started = anyio.current_time()
+        while True:
+            await anyio.sleep(APPROVAL_PROGRESS_INTERVAL_SEC)
+            await ctx.session.send_progress_notification(
+                progress_token=progress_token,
+                progress=anyio.current_time() - started,
+                message="正在等待守护进程完成审批验证与合入",
+                related_request_id=ctx.request_id,
+            )
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(report_progress)
+        try:
+            return await anyio.to_thread.run_sync(request)
+        finally:
+            tasks.cancel_scope.cancel()
 
 
 def _text_result(
@@ -821,7 +870,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                     "protocol_version": {"type": "integer", "description": "Required from current MCP Apps. Use 2."},
                     "task_id": {"type": "string"},
                     "approval_id": {"type": "string"},
-                    "decision": {"type": "string", "enum": ["approve", "reject", "rework", "continue_review"]},
+                    "decision": {"type": "string", "enum": ["approve", "approved", "reject", "rework", "continue_review"]},
                     "steer_note": {"type": ["string", "null"]},
                     "commit_subject": {"type": ["string", "null"], "description": "人工批准合入时可选的单行 Squash 提交主题"},
                     "confirm_skip_review": {"type": "boolean", "description": "人工二次确认跳过剩余验证与审查"},
@@ -1015,12 +1064,10 @@ async def run_server(
             return _text_result(result, compact=detail != "full")
 
         req_id = ctx.request_id
-        progress_token = None
-        if ctx.meta:
-            if isinstance(ctx.meta, dict):
-                progress_token = ctx.meta.get("progress_token") or ctx.meta.get("progressToken")
-            else:
-                progress_token = getattr(ctx.meta, "progress_token", None) or getattr(ctx.meta, "progressToken", None)
+        if isinstance(ctx.meta, dict):
+            progress_token = ctx.meta.get("progressToken", ctx.meta.get("progress_token"))
+        else:
+            progress_token = getattr(ctx.meta, "progress_token", None)
         logger.log_lifecycle(
             "tool_call_dispatch",
             tool=name,
@@ -1272,13 +1319,14 @@ async def run_server(
                 aid = str(args["approval_id"])
                 decision = str(args["decision"])
                 steer_note = args.get("steer_note")
-                if decision not in {"approve", "reject", "rework", "continue_review"}:
+                approve = decision in {"approve", "approved"}
+                if not approve and decision not in {"reject", "rework", "continue_review"}:
                     err = {"mode": mode_tag, "ok": False, "error": f"Invalid decision: {decision}"}
                     return _text_result(err, is_error=True, structured=err)
                 subject_args = {}
                 if args.get("commit_subject") is not None:
                     try:
-                        if decision != "approve":
+                        if not approve:
                             raise ValueError("只有批准合入时可以覆写 Squash 提交主题")
                         subject_args["commit_subject"] = validate_commit_subject(args["commit_subject"])
                     except ValueError as exc:
@@ -1286,7 +1334,7 @@ async def run_server(
                         return _text_result(err, is_error=True, structured=err)
                 if "confirm_skip_review" in args:
                     confirmed = args["confirm_skip_review"]
-                    if decision != "approve" or type(confirmed) is not bool:
+                    if not approve or type(confirmed) is not bool:
                         err = {"mode": mode_tag, "ok": False, "error": "confirm_skip_review must be a boolean for approval"}
                         return _text_result(err, is_error=True, structured=err)
                     subject_args["confirm_skip_review"] = confirmed
@@ -1307,23 +1355,25 @@ async def run_server(
                         return _text_result(payload_r, structured=payload_r)
                     err = {"mode": mode_tag, "ok": False, "error": str(res_r)}
                     return _text_result(err, is_error=True, structured=err)
-                code_r, body_r = await anyio.to_thread.run_sync(
-                    partial(
-                        _http_json,
-                        "POST",
-                        f"{daemon_url}/api/approve",
-                        {
-                            "task_id": tid,
-                            "approval_id": aid,
-                            "decision": decision,
-                            "steer_note": steer_note,
-                            "source": "mcp_app_ui",
-                            "protocol_version": PANE_PROTOCOL_VERSION,
-                            **subject_args,
-                        },
-                        headers=_approval_headers(),
-                    )
+                request = partial(
+                    _http_json,
+                    "POST",
+                    f"{daemon_url.rstrip('/')}/api/approve",
+                    {
+                        "task_id": tid,
+                        "approval_id": aid,
+                        "decision": decision,
+                        "steer_note": steer_note,
+                        "source": "mcp_app_ui",
+                        "protocol_version": PANE_PROTOCOL_VERSION,
+                        **subject_args,
+                    },
+                    headers=_approval_headers(),
                 )
+                if approve and type(progress_token) in (str, int):
+                    code_r, body_r = await _approval_with_progress(ctx, progress_token, request)
+                else:
+                    code_r, body_r = await anyio.to_thread.run_sync(request)
                 if code_r < 400 and isinstance(body_r.get("task"), dict):
                     body_r = {**body_r, "task": _compact_task(body_r["task"])}
                 payload_r = {"mode": mode_tag, **body_r}
