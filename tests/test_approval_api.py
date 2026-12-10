@@ -590,9 +590,123 @@ def test_cancel_waiting_cli_task_without_credentials(api):
     tid = approval_task(state)["task_id"]
     state.dispatcher.cancel_and_cleanup.side_effect = state.engine.cancel_task
 
-    code, _, raw = request("POST", f"/tasks/{tid}/cancel", b'{"reason":"stop"}')
+    code, _, raw = request("POST", f"/tasks/{tid}/cancel", b'{"reason":"stop"}', headers={})
     assert code == 200 and json.loads(raw)["task"]["status"] == "cancelled"
     assert state.engine.get_task(tid)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("body", [b'{"reason":12}', b'{"reason":""}', b'{"reason":"  "}', b"[]", b"{"])
+def test_cancel_endpoint_rejects_invalid_body(api, body):
+    state, _, request = api
+    tid = state.engine.start_cli_task(prompt="queued", repo_root=".")["task_id"]
+    code, _, raw = request("POST", f"/tasks/{tid}/cancel", body)
+    assert code == 400 and json.loads(raw)["error"]
+    assert state.engine.get_task(tid)["status"] == "queued"
+    state.dispatcher.cancel_and_cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["a", "b"])
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_app_cancel_task_in_memory(api, tmp_path, monkeypatch, mode, status):
+    state, _, request = api
+    engine = state.engine
+    dispatcher = state.dispatcher = cli_orchestrator.CliTaskDispatcher(engine, tmp_path / "worktrees")
+    arguments = {"prompt": "stop this task", "repo_root": str(tmp_path)}
+    if status == "running":
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        for args in (["init"], ["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                 "commit", "--allow-empty", "-m", "base"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        arguments.update(repo_root=str(repo), sandbox="workspace-write")
+    else:
+        arguments["depends_on"] = [engine.start_task(duration_sec=300)["task_id"]]
+
+    ticket = engine.issue_binding_ticket("host", "conversation", "start_cli_task", arguments)
+    task, _ = engine.start_bound_cli_task(ticket, "host", "conversation", arguments, lambda args: args)
+    tid = task["task_id"]
+    cmd = [sys.executable, "-c", "import threading; from pathlib import Path; "
+           "Path('progress.txt').write_text('preserve me'); "
+           "print('{\"thread_id\":\"worker-ready\"}', flush=True); threading.Event().wait()"]
+    build = Mock(return_value=cmd)
+    monkeypatch.setattr(cli_orchestrator, "build_cli_command", build)
+    monkeypatch.setattr(server, "TaskEngine", lambda **kwargs: engine)
+    monkeypatch.setattr(server, "CliTaskDispatcher", lambda **kwargs: dispatcher)
+    monkeypatch.setattr(server.signal, "signal", lambda *_: None)
+
+    def forward(method, url, payload):
+        path = urlsplit(url).path
+        assert method == "POST" and path.startswith("/tasks/") and path.endswith("/cancel")
+        code, _, raw = request(method, path, json.dumps(payload).encode(), headers={})
+        return code, json.loads(raw)
+
+    monkeypatch.setattr(server, "_http_json", forward)
+
+    async def run_sync(function, *args):
+        # Keep the in-memory transport on the event loop, as in the other MCP adapter tests.
+        return function(*args)
+
+    monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
+
+    async def run():
+        client_write, server_read = anyio.create_memory_object_stream(10)
+        server_write, client_read = anyio.create_memory_object_stream(10)
+
+        @asynccontextmanager
+        async def streams():
+            yield server_read, server_write
+
+        monkeypatch.setattr(server, "stdio_server", streams)
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(server.run_server, mode, state.base_url, tmp_path / "logs", True)
+                async with client_write, client_read, ClientSession(client_read, client_write) as session:
+                    await session.initialize()
+                    if status == "running":
+                        dispatcher.poll_and_dispatch()
+                        while engine.get_task(tid)["thread_id"] != "worker-ready":
+                            await anyio.sleep(0.01)
+                        proc = dispatcher._procs[tid]
+                        assert proc.poll() is None
+                    assert engine.get_task(tid)["status"] == status
+
+                    legacy = await session.call_tool("cancel_cli_task", {"task_id": tid})
+                    assert legacy.is_error and engine.get_task(tid)["status"] == status
+                    args = {"task_id": tid, "reason": " finished manually " if status == "running" else None}
+                    result = await session.call_tool("app_cancel_task", args)
+                    assert not result.is_error
+                    payload = result.structured_content
+                    assert payload["ok"] is True and payload["mode"] == {"a": "a_inproc", "b": "b_adapter"}[mode]
+                    cancelled = payload["task"]
+                    assert cancelled["status"] == "cancelled" and "events_total" in cancelled
+                    [event] = [ev for ev in cancelled["events"] if ev["event_type"] == "cancelled"]
+                    assert event["data"]["reason"] == ("finished manually" if status == "running" else "user_requested")
+                    assert dispatcher._cancel_events[tid].is_set()
+
+                    repeated = await session.call_tool("app_cancel_task", {"task_id": tid})
+                    assert repeated.is_error and repeated.structured_content["ok"] is False
+                    assert "terminal status cancelled" in repeated.structured_content["error"]
+
+                    if status == "running":
+                        while tid in dispatcher._active:
+                            await anyio.sleep(0.01)
+                        assert tid not in dispatcher._procs and proc.returncode is not None
+                        assert [entry["outcome"] for entry in cancelled["rounds"]] == ["cancelled"]
+                        assert cancelled["worktree_exists"] is True
+                        assert (Path(cancelled["worktree_path"]) / "progress.txt").read_text() == "preserve me"
+                    else:
+                        assert dispatcher.poll_and_dispatch() == 0
+                        build.assert_not_called()
+
+                    outbox = json.loads(engine.state_file.read_bytes())["outbox"]
+                    [notice] = [entry for entry in outbox.values() if entry["task_id"] == tid]
+                    assert notice["event_kind"] == notice["payload"]["status"] == "cancelled"
+                    assert notice["origin_conversation_id"] == "conversation"
+
+    try:
+        anyio.run(run)
+    finally:
+        dispatcher.shutdown(wait=True)
 
 
 @pytest.mark.parametrize("decision,status", [

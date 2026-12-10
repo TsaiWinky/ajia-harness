@@ -33,6 +33,7 @@ import type {
   TaskRecord,
   TaskRound,
 } from "../types";
+import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
   createLazyDiffState, parseDiffStat, renderDiffStatBody, renderDiffStatSummary, renderDiffStatValues,
   renderLazyDiffPanel, type LazyDiffState,
@@ -148,6 +149,7 @@ export interface BriefViewState {
   reworkOpen: boolean;
   steerDraft: string;
   rejectArmed: boolean;
+  cancel: CancelTaskState;
   skipReviewApprovalId: string | null;
   rollbackAction: "rework" | "prepare_approval" | null;
   rollbackDraft: string;
@@ -181,6 +183,7 @@ export function createBriefViewState(
     reworkOpen: false,
     steerDraft: "",
     rejectArmed: false,
+    cancel: { armed: null, pending: new Set() },
     skipReviewApprovalId: null,
     rollbackAction: null,
     rollbackDraft: "",
@@ -1560,6 +1563,7 @@ export function renderBriefView(
   const animateResolved = state.animateResolved;
   const tone = statusTone(task.status);
   const isLive = task.status === "running" || task.status === "queued";
+  if (!isLive || state.cancel.armed !== cancelTaskScope(task)) state.cancel.armed = null;
   const spec = task.cli_spec || {};
   const round = resolveRound(task, approval, state.selectedRound);
   const { rounds, active, current, isCurrent, hasOtherRounds } = round;
@@ -1659,6 +1663,17 @@ export function renderBriefView(
     statusPill.title = stamp.title;
   }
   state.animateResolved = false;
+
+  if (isLive) {
+    const action = titleWrap.appendChild(el("div", "cancel-task-action"));
+    const stop = action.appendChild(renderCancelTask(task, state.cancel, {
+      ...cb,
+      onFeedback: (tone, text) => { state.feedback = { tone, text }; },
+    }));
+    stop.id = "brief-cancel-task";
+    if (state.cancel.armed) appendCancelWarning(action, stop, "brief-cancel-warning");
+    if (focused?.id === stop.id && !stop.disabled) stop.focus({ preventScroll: true });
+  }
 
   if (state.inlineMode) {
     const expandBtn = el("button", "btn btn-sm", t("expandFullBrief"));

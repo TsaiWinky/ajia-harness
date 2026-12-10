@@ -945,6 +945,18 @@ button, input, textarea, select {
   line-height: 1.35;
 }
 
+.cancel-task-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.cancel-task-warning {
+  color: var(--warn-text);
+  font-size: 12px;
+}
+
 .toast-banner {
   position: fixed;
   z-index: 10;

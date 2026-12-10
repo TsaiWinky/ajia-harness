@@ -41,6 +41,7 @@ export interface HarnessRpc {
   resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload>;
   rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload>;
   pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }>;
+  cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload>;
   retryTask(taskId: string): Promise<ResolveApprovalPayload>;
   resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload>;
 }
@@ -150,6 +151,13 @@ export class McpAppRpc implements HarnessRpc {
 
   pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }> {
     return this.call("app_prune_tasks", {});
+  }
+
+  cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload> {
+    return this.call<ResolveApprovalPayload>("app_cancel_task", {
+      task_id: taskId,
+      ...(reason === undefined ? {} : { reason }),
+    });
   }
 
   retryTask(taskId: string): Promise<ResolveApprovalPayload> {
@@ -348,6 +356,14 @@ export class HttpDaemonRpc implements HarnessRpc {
       ...(data as unknown as ResolveApprovalPayload),
       ok,
     };
+  }
+
+  async cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload> {
+    const { ok, data } = await this.requestJson(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+    return { mode: "b_daemon", ...(data as unknown as ResolveApprovalPayload), ok: ok && data.ok !== false };
   }
 
   async resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload> {

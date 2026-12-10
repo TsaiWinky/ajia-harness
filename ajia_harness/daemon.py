@@ -28,8 +28,9 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from . import __version__ as APP_VERSION
 from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
 from .cli_orchestrator import (
-    _COMBINED_MERGE_ATTEMPTS, _task_review_policy,
-    CliTaskDispatcher, WorktreeManager, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
+    _COMBINED_MERGE_ATTEMPTS, _process_group_alive, _task_review_policy,
+    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks, resolve_cli_spec,
+    rollback_request_error,
 )
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff, read_approval_diff_preview
@@ -59,6 +60,13 @@ _SENSITIVE_QS_RE = re.compile(
     r'|token|ticket|secret|key)=)[^&\s"\']+',
     re.IGNORECASE,
 )
+
+
+class DaemonTaskEngine(TaskEngine):
+    @staticmethod
+    def _pid_alive(pid: int | None) -> bool:
+        # A restored leader can be gone while children still own the worktree.
+        return TaskEngine._pid_alive(pid) or (type(pid) is int and pid > 1 and _process_group_alive(pid))
 
 
 def redact_sensitive_text(text: str, *secrets_to_hide: str | None) -> str:
@@ -1140,7 +1148,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
 
             if path == "/resume-form":
                 form = self._read_form()
-                ok, res = state.engine.resume_cli_task(
+                ok, res = state.dispatcher.resume_cli_task(
                     form.get("task_id", ""),
                     instruction=form.get("instruction") or None,
                     source="localhost_web_ui",
@@ -1276,11 +1284,25 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
 
             if len(parts) == 3 and parts[0] == "tasks":
                 task_id, action = parts[1], parts[2]
-                body = self._read_json()
+                try:
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON body must be an object")
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
                 if action == "cancel":
-                    ok, res = state.dispatcher.cancel_and_cleanup(
-                        task_id, reason=body.get("reason", "user_requested")
-                    )
+                    try:
+                        reason = normalize_cancel_reason(body.get("reason"))
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    try:
+                        ok, res = state.dispatcher.cancel_and_cleanup(unquote(task_id), reason=reason)
+                    except StateCommitError as exc:
+                        state.dlog.log("cli_task_persistence_failed", errno=getattr(exc.__cause__ or exc, "errno", None))
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Task state could not be committed"})
+                        return
                 elif action == "steer":
                     ok, res = state.engine.steer_task(task_id, instruction=body.get("instruction", ""))
                 elif action == "advance":
@@ -1292,7 +1314,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     if ok:
                         state.dispatcher.poll_and_dispatch()
                 elif action == "resume":
-                    ok, res = state.engine.resume_cli_task(
+                    ok, res = state.dispatcher.resume_cli_task(
                         task_id,
                         instruction=body.get("instruction"),
                         timeout_sec=body.get("timeout_sec"),
@@ -1413,7 +1435,7 @@ def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
     dlog = DaemonLogger(Path(args.log_dir))
     token_path = Path(args.approval_token_file) if args.approval_token_file else (state_path.parent / "approval.token")
     pid_path = Path(args.pid_file)
-    engine = TaskEngine(mode="mode_b_daemon", state_file=state_path, on_event=dlog.log_event)
+    engine = DaemonTaskEngine(mode="mode_b_daemon", state_file=state_path, on_event=dlog.log_event)
     pid_written = False
 
     def remove_pid_file() -> None:

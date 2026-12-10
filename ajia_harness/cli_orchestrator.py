@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,7 +21,7 @@ from .cli_spec import (
     build_cli_command, extract_cli_text, load_roles, resolve_cli_spec, validate_commit_subject,
 )
 from .lifecycle_hooks import HookRunner
-from .platform_support import terminate_process_group
+from .platform_support import is_pid_alive, start_isolated_process, terminate_process_group
 from .review_policy import (
     STALE_HOST_VERIFICATION_REASON,
     blocking_precheck_scopes, build_reviewer_prompt, check_build_contract, check_protected_paths,
@@ -24,12 +29,135 @@ from .review_policy import (
     load_review_policy, load_trusted_prechecks, match_precheck_files, parse_reviewer_verdict, precheck_path_matches,
     protected_execution_paths, resolve_verify_commands, review_gate_scope, run_host_verifications, run_incremental_prechecks,
 )
-from .task_engine import StateCommitError, TaskEngine, TaskStatus
+from .task_engine import TERMINAL_STATUSES, StateCommitError, TaskEngine, TaskStatus
 from .worktree_manager import WorktreeManager
 
 _LOG = logging.getLogger(__name__)
 _COMBINED_MERGE_ATTEMPTS = 2
 _ZERO_DIFF_REASON = "未产生文件变更，缺少与当前工作区快照匹配且通过的宿主机独立验证证据"
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2  # Linux uapi/linux/pidfd.h
+_PROCESS_IDENTITY = "process_identity"
+_UNCONFIRMED_PROCESS = "Cannot confirm ownership of the task's previous process group"
+_STOP_TIMEOUT_SEC = 2.0
+_WORKTREE_FIELDS = ("worktree_path", "worktree_branch", "base_branch", "base_commit")
+_DURABLE_HOOK_LAUNCHER = """
+import os
+import subprocess
+import sys
+
+# A daemon that exits before saving the process identity closes stdin without sending this byte.
+if os.read(0, 1) != b"\\x01":
+    sys.exit(0)
+shell = sys.argv[1] == "shell"
+command = sys.argv[2:]
+if os.name == "nt":
+    sys.exit(subprocess.call(command[0] if shell else command, shell=shell))
+if shell:
+    command = ["/bin/sh", "-c", command[0]]
+os.execvp(command[0], command)
+"""
+
+
+def _proc_stat(raw: bytes) -> tuple[bytes, int, int, int]:
+    # The comm field may contain spaces and parentheses. The remaining fields cannot.
+    fields = raw.rsplit(b")", 1)[1].split()
+    return fields[0], int(fields[2]), int(fields[3]), int(fields[19])
+
+
+def _linux_boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+
+
+def _process_identity(pid: int) -> dict[str, Any] | None:
+    if sys.platform == "linux":
+        with suppress(OSError):
+            _, group, session, started = _proc_stat(Path(f"/proc/{pid}/stat").read_bytes())
+            if group == session == pid:
+                return {"pid": pid, "boot_id": _linux_boot_id(), "start_ticks": started}
+    return None
+
+
+def _group_exists(pid: int) -> bool:
+    if os.name == "nt":
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _process_group_alive(pid: int) -> bool:
+    if not _group_exists(pid):
+        return False
+    if sys.platform != "linux":
+        return True
+    saw_exited_member = False
+    incomplete = False
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdecimal():
+                    continue
+                try:
+                    state, group, _, _ = _proc_stat(Path(entry.path, "stat").read_bytes())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    incomplete = True
+                    continue
+                if group == pid:
+                    if state not in {b"Z", b"X"}:
+                        return True
+                    saw_exited_member = True
+    except OSError:
+        incomplete = True
+    # A group can persist with only zombies, or be invisible to this procfs mount.
+    return (incomplete or not saw_exited_member) and _group_exists(pid)
+
+
+def _wait_for_process_group_exit(pid: int) -> bool:
+    deadline = time.monotonic() + _STOP_TIMEOUT_SEC
+    while _process_group_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _stop_restored_process_group(pid: int, identity: dict[str, Any]) -> str | None:
+    if sys.platform != "linux" or not hasattr(signal, "pidfd_send_signal") or identity.get("pid") != pid:
+        return _UNCONFIRMED_PROCESS
+    try:
+        # The proc directory descriptor identifies this process even if its numeric PID is reused.
+        fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with open("stat", "rb", opener=lambda name, flags: os.open(name, flags, dir_fd=fd)) as stat:
+                _, group, session, started = _proc_stat(stat.read())
+            if (group != pid or session != pid or started != identity.get("start_ticks")
+                    or _linux_boot_id() != identity.get("boot_id")):
+                return _UNCONFIRMED_PROCESS
+            signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, ProcessLookupError):
+        if _process_group_alive(pid) or is_pid_alive(pid):
+            return _UNCONFIRMED_PROCESS
+        return None
+    except OSError as exc:
+        return f"Could not safely stop the task's previous process group: {exc.strerror}"
+
+    return None if _wait_for_process_group_exit(pid) else "The task's previous process group has not exited"
+
+
+def normalize_cancel_reason(reason: object) -> str:
+    if reason is None:
+        return "user_requested"
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string or null")
+    return reason.strip()
 
 
 def rollback_request_error(
@@ -77,6 +205,74 @@ def build_effective_prompt(
     return cli_spec.build_effective_prompt(spec, task, policy=policy)
 
 
+class _DurableHooks(HookRunner):
+    """Use the configured hooks and audit events with a durable subprocess launch gate."""
+
+    def __init__(self, runner: HookRunner, dispatcher: CliTaskDispatcher) -> None:
+        super().__init__()
+        self._runner = runner
+        self._dispatcher = dispatcher
+
+    def _hooks_for(self, event: str, repo_root: str):
+        return self._runner._hooks_for(event, repo_root)
+
+    def _run_shell(
+        self, config: dict, context: dict[str, Any], cwd: str, stopped: Callable[[], bool],
+    ) -> tuple[int | None, str, str]:
+        command = config.get("command")
+        shell = isinstance(command, str)
+        if not ((shell and command.strip()) or (
+            isinstance(command, list) and command and all(isinstance(arg, str) and arg.strip() for arg in command)
+        )):
+            raise ValueError("command must be a non-empty string or array of non-empty strings")
+        timeout = config.get("timeout_sec", 30)
+        if type(timeout) is not int or not 1 <= timeout <= 300:
+            raise ValueError("timeout_sec must be an integer between 1 and 300")
+
+        values = {key: context[key] for key in (
+            "task_id", "repo_root", "worktree_path", "worktree_branch", "base_branch", "approval_id",
+        )}
+        values.update(hook_event=context["event"], task_label=context["label"],
+                      merge_commit=context["merge_info"].get("merge_commit"),
+                      changed_files_count=len(context["changed_files"]))
+        env = {**os.environ, **{f"AJIA_{key.upper()}": "" if value is None else str(value)
+                               for key, value in values.items()}}
+        launcher = [sys.executable, "-I", "-c", _DURABLE_HOOK_LAUNCHER, "shell" if shell else "exec",
+                    *([command] if shell else command)]
+        payload = "\x01" + json.dumps(context, ensure_ascii=False)
+        task_id = context["task_id"]
+        dispatcher = self._dispatcher
+        error = ""
+        with tempfile.TemporaryFile() as output:
+            proc = None
+            try:
+                with dispatcher._lifecycle_lock:
+                    if stopped():
+                        return None, "", "hook cancelled"
+                    proc = start_isolated_process(
+                        launcher, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=output,
+                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    )
+                    if not dispatcher._register_verification(task_id, proc):
+                        return None, "", "hook execution no longer active"
+                proc.communicate(payload, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                error = f"hook_timeout_after_{timeout}s"
+            finally:
+                if proc is not None:
+                    with dispatcher._lifecycle_lock:
+                        if proc.stdin is not None:
+                            with suppress(OSError):
+                                proc.stdin.close()
+                        current = dispatcher.engine.get_task(task_id)
+                        if not current or current["status"] != TaskStatus.CANCELLED.value or proc.poll() is None:
+                            dispatcher._stop_tracked_process(proc)
+                        dispatcher._unregister_verification(task_id, proc)
+            end = output.seek(0, os.SEEK_END)
+            output.seek(max(0, end - 4000))
+            return proc.returncode, output.read().decode("utf-8", "replace"), error
+
+
 class CliTaskDispatcher:
     """Background worker dispatcher bridging TaskEngine cli_exec tasks to local CLI + worktrees."""
 
@@ -90,6 +286,7 @@ class CliTaskDispatcher:
         self.engine = engine
         self.worktree_root = worktree_root
         self.hook_runner = hook_runner if hook_runner is not None else HookRunner()
+        self._durable_hooks = _DurableHooks(self.hook_runner, self)
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cli-worker")
         self._lock = threading.Lock()
         # Serialize stop requests with dispatch and the irreversible merge/finalize phase.
@@ -118,12 +315,18 @@ class CliTaskDispatcher:
     def _terminate_proc(proc: subprocess.Popen[str]) -> None:
         terminate_process_group(proc)
 
+    def _stop_tracked_process(self, proc: subprocess.Popen) -> None:
+        self._terminate_proc(proc)
+        proc.wait(timeout=_STOP_TIMEOUT_SEC)
+        if not _wait_for_process_group_exit(proc.pid):
+            raise subprocess.TimeoutExpired(f"process group {proc.pid}", _STOP_TIMEOUT_SEC)
+
     def _verification_cancelled(self, task_id: str) -> bool:
         with self._lock:
             event = self._cancel_events.get(task_id)
             return self._stopping.is_set() or (event is not None and event.is_set())
 
-    def _update_execution(self, task_id: str, method: str, *args, **kwargs):
+    def _update_execution(self, task_id: str, method: str | Callable, *args, **kwargs):
         with self._lifecycle_lock:
             if self._verification_cancelled(task_id):
                 return False, "执行轮次已停止，忽略旧 worker 写入"
@@ -135,19 +338,30 @@ class CliTaskDispatcher:
                 if not task:
                     return False, "任务不存在"
                 count = task["rework_count"]
+            update = getattr(self.engine, method) if isinstance(method, str) else method
             return self.engine.update_cli_execution(
-                task_id, count, lambda: getattr(self.engine, method)(task_id, *args, **kwargs),
+                task_id, count, lambda: update(task_id, *args, **kwargs),
                 require_queued=method == "mark_cli_running")
 
-    def _register_verification(self, task_id: str, proc: subprocess.Popen, *, track_pid: bool = True) -> None:
+    def _save_cli_process(self, task_id: str, pid: int | None) -> bool:
+        # _update_execution holds the engine lock. Persist the identity and PID in one snapshot.
+        activity = self.engine._tasks[task_id].live_activity
+        identity = _process_identity(pid) if pid is not None else None
+        if identity is None:
+            activity.pop(_PROCESS_IDENTITY, None)
+        else:
+            activity[_PROCESS_IDENTITY] = identity
+        self.engine.set_cli_pid(task_id, pid)
+        return True
+
+    def _register_verification(self, task_id: str, proc: subprocess.Popen, *, track_pid: bool = True) -> bool:
         with self._lock:
-            self._procs[task_id] = proc
             event = self._cancel_events.get(task_id)
-            stopped = self._stopping.is_set() or (event is not None and event.is_set())
-        if stopped:
-            self._terminate_proc(proc)
-        if track_pid:
-            self._update_execution(task_id, "set_cli_pid", proc.pid)
+            if self._stopping.is_set() or (event is not None and event.is_set()):
+                self._terminate_proc(proc)
+                return False
+            self._procs[task_id] = proc
+        return not track_pid or self._update_execution(task_id, self._save_cli_process, proc.pid) is True
 
     def _forget_process(self, task_id: str, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -158,7 +372,20 @@ class CliTaskDispatcher:
         self._forget_process(task_id, proc)
         task = self.engine.get_task(task_id)
         if task and task["pid"] == proc.pid:
-            self._update_execution(task_id, "set_cli_pid", None)
+            self._update_execution(task_id, self._save_cli_process, None)
+
+    @staticmethod
+    def _previous_process(task: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+        identity = task["live_activity"].get(_PROCESS_IDENTITY) or {}
+        pid = task["pid"] or identity.get("pid")
+        if type(pid) is int and pid > 1 and (is_pid_alive(pid) or _process_group_alive(pid)):
+            return pid, identity
+        return None, identity
+
+    def _has_unregistered_creation_worktree(self, task: dict[str, Any]) -> bool:
+        # Older snapshots could leave a creation hook running before saving either PID or path.
+        return (task["live_activity"].get("phase") == "creating_worktree" and not task["worktree_path"]
+                and WorktreeManager.has_worktree(self.worktree_root / task["task_id"]))
 
     def poll_and_dispatch(self) -> int:
         """Schedule ready queued cli_exec tasks whose dependencies are satisfied."""
@@ -174,7 +401,9 @@ class CliTaskDispatcher:
                     continue
                 # The ready list may have been read before a concurrent cancellation.
                 current = self.engine.get_task(tid)
-                if not current or current["status"] != TaskStatus.QUEUED.value:
+                if (not current or current["status"] != TaskStatus.QUEUED.value
+                        or self._has_unregistered_creation_worktree(current)
+                        or self._previous_process(current)[0] is not None):
                     continue
                 self._cancel_events[tid] = threading.Event()
                 self._execution_counts[tid] = current["rework_count"]
@@ -184,17 +413,48 @@ class CliTaskDispatcher:
         return launched
 
     def cancel_and_cleanup(self, task_id: str, reason: str = "user_requested") -> tuple[bool, dict[str, Any] | str]:
+        """Stop execution before publishing cancellation and preserve its worktree."""
         with self._lifecycle_lock:
-            ok, res = self.engine.cancel_task(task_id, reason=reason)
-            if not ok:
-                return ok, res
+            task = self.engine.get_task(task_id)
+            if not task or TaskStatus(task["status"]) in TERMINAL_STATUSES:
+                return self.engine.cancel_task(task_id, reason=reason)
             with self._lock:
-                self._cancel_events.setdefault(task_id, threading.Event()).set()
-                proc = self._procs.get(task_id)
-            if proc is not None:
-                self._terminate_proc(proc)
-            self.hook_runner.cancel(task_id)
-            return ok, res
+                managed = task_id in self._active or task_id in self._procs
+            if not managed:
+                if self._has_unregistered_creation_worktree(task):
+                    return False, _UNCONFIRMED_PROCESS
+                pid, identity = self._previous_process(task)
+                if pid is not None and (error := _stop_restored_process_group(pid, identity)):
+                    return False, error
+
+            try:
+                try:
+                    with self._lock:
+                        self._cancel_events.setdefault(task_id, threading.Event()).set()
+                        proc = self._procs.get(task_id)
+                        if proc is not None:
+                            self._stop_tracked_process(proc)
+                finally:
+                    self.hook_runner.cancel(task_id)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, f"Could not stop the task's active process: {exc}"
+
+            with self.engine._lock:
+                rec = self.engine._tasks.get(task_id)
+                if rec is not None and rec.status not in TERMINAL_STATUSES:
+                    rec.pid = None
+                    rec.live_activity.pop(_PROCESS_IDENTITY, None)
+                return self.engine.cancel_task(task_id, reason=reason)
+
+    def resume_cli_task(
+        self, task_id: str, instruction: str | None = None, timeout_sec: int | None = None,
+        source: str = "local_api",
+    ) -> tuple[bool, dict[str, Any] | str]:
+        with self._lifecycle_lock:
+            task = self.engine.get_task(task_id)
+            if task and self._previous_process(task)[0] is not None:
+                return False, "The task's previous process group is still running or its ownership cannot be confirmed"
+            return self.engine.resume_cli_task(task_id, instruction=instruction, timeout_sec=timeout_sec, source=source)
 
     def _hook_cancel_check(self, task_id: str) -> Callable[[], bool]:
         with self._lock:
@@ -725,6 +985,24 @@ class CliTaskDispatcher:
         except Exception:
             _LOG.warning("Could not save cancelled checkpoint for %s round %s", task["task_id"], number, exc_info=True)
 
+    def _fail_worktree_creation_hook(self, task_id: str, error: str) -> None:
+        # Cancelled and interrupted setups keep their recorded worktree. Clean up an ordinary
+        # hook failure only once no process can still be writing in it.
+        with self._lifecycle_lock:
+            task = self.engine.get_task(task_id)
+            if (not task or task["status"] != TaskStatus.RUNNING.value
+                    or self._verification_cancelled(task_id) or self._previous_process(task)[0] is not None):
+                return
+            WorktreeManager.cleanup(Path(task["cli_spec"]["repo_root"]), Path(task["worktree_path"]),
+                                    task["worktree_branch"])
+
+            def fail_unusable_worktree(tid: str):
+                for key in _WORKTREE_FIELDS:
+                    setattr(self.engine._tasks[tid], key, None)
+                return self.engine.fail_cli_task(tid, f"worktree_hook_failed: {error}")
+
+            self._update_execution(task_id, fail_unusable_worktree)
+
     def _execute_cli_subprocess(
         self, task_id: str, cmd: list[str], run_cwd: str, timeout_sec: int, *, reviewer: bool = False,
     ) -> str | None:
@@ -758,7 +1036,7 @@ class CliTaskDispatcher:
                 task_id, "record_cli_activity", role=role, duration_sec=time.monotonic() - started_at,
                 process_finished_at=time.time(),
             )
-            self._update_execution(task_id, "set_cli_pid", None)
+            self._update_execution(task_id, self._save_cli_process, None)
 
         try:
             result = cli_spec.run_cli_subprocess(
@@ -914,7 +1192,7 @@ class CliTaskDispatcher:
         preflight_snapshot = None
         try:
             if not blocked and self.hook_runner.has_hooks("on_before_review", spec["repo_root"]):
-                hook_error = self.hook_runner.run(
+                hook_error = self._durable_hooks.run(
                     "on_before_review", {**task, "changed_files": changes["changed_files"]}, self.engine,
                     cancelled=self._hook_cancel_check(task_id),
                 )
@@ -1171,7 +1449,7 @@ class CliTaskDispatcher:
             sandbox = str(spec.get("sandbox", "read-only"))
             repo_root = Path(str(spec.get("repo_root", BASE_DIR)))
             timeout_sec = int(spec.get("timeout_sec", 120))
-            worktree = {key: task.get(key) for key in ("worktree_path", "worktree_branch", "base_branch", "base_commit")}
+            worktree = {key: task.get(key) for key in _WORKTREE_FIELDS}
             if (task.get("approval") or {}).get("status") == "continued":
                 ok, _ = self._update_execution(task_id, "mark_cli_running", **worktree)
                 if ok:
@@ -1210,22 +1488,23 @@ class CliTaskDispatcher:
                     )
                 worktree.update(worktree_path=str(new_worktree), worktree_branch=branch,
                                 base_branch=base_branch, base_commit=base_commit)
-                if self.hook_runner.has_hooks("on_worktree_create", str(repo_root)):
-                    error = self.hook_runner.run(
-                        "on_worktree_create", task | worktree, self.engine, cancelled=self._hook_cancel_check(task_id),
-                    )
-                    if error:
-                        try:
-                            WorktreeManager.cleanup(repo_root, new_worktree, branch)
-                        finally:
-                            self._update_execution(task_id, "fail_cli_task", f"worktree_hook_failed: {error}")
-                        return
-
             ok, task = self._update_execution(task_id, "mark_cli_running", **worktree)
             if not ok:
                 if new_worktree is not None:
                     WorktreeManager.cleanup(repo_root, new_worktree, worktree["worktree_branch"])
                 return
+
+            if new_worktree is not None and self.hook_runner.has_hooks("on_worktree_create", str(repo_root)):
+                if self._update_execution(task_id, "record_cli_activity", phase="creating_worktree") is not True:
+                    return
+                hook_error = self._durable_hooks.run(
+                    "on_worktree_create", task, self.engine, cancelled=self._hook_cancel_check(task_id),
+                )
+                if hook_error:
+                    self._fail_worktree_creation_hook(task_id, hook_error)
+                    return
+                if self._update_execution(task_id, "record_cli_activity", phase="coding") is not True:
+                    return
 
             run_cwd = worktree["worktree_path"] or str(repo_root)
             cmd = build_cli_command(

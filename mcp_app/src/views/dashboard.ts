@@ -3,6 +3,7 @@ import * as icons from "../icons";
 import { el, formatDateTime, formatFullDateTime, renderLocaleToggle, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
 import type { HarnessRpc } from "../rpc";
 import type { DashboardPayload, TaskCounts, TaskRecord } from "../types";
+import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
   formatActivitySummary, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
 } from "./observability";
@@ -14,6 +15,7 @@ export interface DashboardViewState {
   autoRefresh: boolean;
   showFinished: boolean;
   busy: boolean;
+  cancel: CancelTaskState;
   notice: { tone: "ok" | "danger" | "warn"; text: () => string } | null;
 }
 
@@ -25,6 +27,7 @@ export function createDashboardViewState(payload: DashboardPayload | null): Dash
     autoRefresh: true,
     showFinished: true,
     busy: false,
+    cancel: { armed: null, pending: new Set() },
     notice: null,
   };
 }
@@ -32,7 +35,7 @@ export function createDashboardViewState(payload: DashboardPayload | null): Dash
 export interface DashboardCallbacks {
   rpc: HarnessRpc;
   onOpenTask: (taskId: string, approvalId?: string | null) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh: (afterDecision?: boolean) => Promise<void>;
   onRerender: () => void;
 }
 
@@ -250,6 +253,18 @@ function renderTaskCard(
     if (currentAction && excerpt !== currentAction) summary.title = translateActivitySummary(currentAction);
   }
 
+  if (running) {
+    const action = card.appendChild(el("div", "task-card-actions cancel-task-action"));
+    const stop = action.appendChild(renderCancelTask(task, state.cancel, {
+      ...cb,
+      onFeedback: (tone, text) => { state.notice = { tone, text }; },
+    }, true));
+    stop.dataset.dashboardFocus = `cancel-${task.task_id}`;
+    if (state.cancel.armed === cancelTaskScope(task)) {
+      appendCancelWarning(action, stop, `cancel-warning-${task.task_id}`);
+    }
+  }
+
   return card;
 }
 
@@ -461,6 +476,8 @@ export function renderDashboardView(
 
 function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: DashboardCallbacks) {
   const tasks: DashboardTask[] = state.payload?.tasks ?? [];
+  if (state.cancel.armed && !tasks.some((task) =>
+    isInProgress(task.status) && cancelTaskScope(task) === state.cancel.armed)) state.cancel.armed = null;
   const counts = state.payload?.counts;
   const filters = root.appendChild(el("div", "dashboard-filters"));
   const segments = filters.appendChild(el("div", "seg-tabs"));

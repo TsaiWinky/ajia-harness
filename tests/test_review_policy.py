@@ -1,4 +1,5 @@
 """策略及自动闭环测试，全程使用子进程和内存 HTTP 处理器，不绑定端口。"""
+import errno
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -16,6 +18,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
+from ajia_harness.daemon import DaemonTaskEngine
+from ajia_harness.platform_support import start_isolated_process, terminate_process_group
 from ajia_harness.task_engine import TaskEngine
 from ajia_harness.review_policy import (DEFAULT_REVIEW_POLICY, STALE_HOST_VERIFICATION_REASON,
                            build_reviewer_prompt, evaluate_review_policy,
@@ -106,6 +110,90 @@ def assert_process_stopped(pid):
             return
         time.sleep(.01)
     pytest.fail(f"子进程 {pid} 仍在运行")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Restored process-group signalling uses Linux procfs")
+@pytest.mark.parametrize("ownership", ["recorded", "legacy_pid_only", "leader_exited"])
+def test_cancel_restored_process_group(tmp_path, ownership):
+    path = tmp_path / "state.json"
+    engine = TaskEngine("test", path)
+    original = CliTaskDispatcher(engine)
+    args = {"prompt": "run", "repo_root": str(tmp_path)}
+    ticket = engine.issue_binding_ticket("host", "conversation", "start_cli_task", args)
+    task, _ = engine.start_bound_cli_task(ticket, "host", "conversation", args, lambda value: value)
+    tid = task["task_id"]
+    assert engine.mark_cli_running(tid)[0]
+    engine.record_cli_event(tid, "thread_started", "existing thread", thread_id="thread")
+    child_file = tmp_path / "child.pid"
+    command = shell_child_command(child_file)
+    proc = start_isolated_process(command, shell=True, cwd=tmp_path, stdout=subprocess.DEVNULL)
+    restored = None
+    try:
+        if ownership == "recorded":
+            fd = os.open(f"/proc/{proc.pid}", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                signal.pidfd_send_signal(fd, 0, None, 1 << 2)
+            except OSError as exc:
+                if exc.errno in {errno.EINVAL, errno.ENOSYS}:
+                    pytest.skip("Kernel lacks signalling through a process-group descriptor")
+                raise
+            finally:
+                os.close(fd)
+        if ownership == "legacy_pid_only":
+            engine.set_cli_pid(tid, proc.pid)
+        else:
+            original._register_verification(tid, proc)
+        original._forget_process(tid, proc)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and (not child_file.exists() or not child_file.stat().st_size):
+            time.sleep(.01)
+        child_pid = int(child_file.read_text())
+
+        if ownership == "leader_exited":
+            proc.kill()
+            proc.wait(timeout=2)
+            assert Path(f"/proc/{child_pid}").exists()
+
+        published = []
+        child_stat = Path(f"/proc/{child_pid}/stat")
+
+        def observe(_task_id, event):
+            if event["event_type"] == "cancelled":
+                child_state = None
+                with suppress(FileNotFoundError, ProcessLookupError):
+                    child_state = child_stat.read_bytes().rsplit(b")", 1)[1].split()[0]
+                published.append((proc.poll(), child_state))
+
+        reloaded = DaemonTaskEngine("test", path, on_event=observe)
+        assert reloaded.recover_orphaned_cli_tasks() == []
+        restored = CliTaskDispatcher(reloaded)
+        assert tid not in restored._procs
+
+        ok, result = restored.cancel_and_cleanup(tid)
+        notices = json.loads(path.read_text())["outbox"]
+        if ownership == "recorded":
+            assert ok, result
+            assert result["status"] == "cancelled" and result["pid"] is None
+            assert [entry["outcome"] for entry in result["rounds"]] == ["cancelled"]
+            [(parent_returncode, child_state)] = published
+            assert parent_returncode is not None and child_state in {None, b"Z", b"X"}
+            assert [notice["event_kind"] for notice in notices.values()] == ["cancelled"]
+            assert restored.resume_cli_task(tid)[0]
+        else:
+            assert not ok and "confirm ownership" in result
+            assert reloaded.get_task(tid)["status"] == "running"
+            assert not published and not notices
+            assert not restored.resume_cli_task(tid)[0]
+            assert child_stat.read_bytes().rsplit(b")", 1)[1].split()[0] != b"Z"
+            # A later timeout/failure must not unblock a resume into an occupied worktree.
+            assert reloaded.fail_task(tid, "test timeout")[0]
+            assert not restored.resume_cli_task(tid)[0]
+    finally:
+        terminate_process_group(proc)
+        proc.wait(timeout=2)
+        original.shutdown(wait=True)
+        if restored is not None:
+            restored.shutdown(wait=True)
 
 
 def test_shell_timeout_kills_descendants(tmp_path):
@@ -1527,7 +1615,7 @@ def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
     assert app_only_cli == {
         "app_watch_task",
         "app_list_tasks", "app_get_task_brief", "app_get_task_diff", "app_resolve_approval",
-        "app_prune_tasks", "app_retry_task", "app_resume_task", "app_rollback_round",
+        "app_prune_tasks", "app_retry_task", "app_resume_task", "app_rollback_round", "app_cancel_task",
     }
     schema = next(t.input_schema for t in server.build_tools(cli_only=True) if t.name == "rework_cli_task")
     assert schema["required"] == ["task_id", "feedback"]

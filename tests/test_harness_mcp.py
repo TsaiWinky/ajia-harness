@@ -49,6 +49,7 @@ TOOL_HINTS = {
     "resume_cli_task": (False, False, False, True),
     "app_retry_task": (False, False, False, True),
     "app_resume_task": (False, False, False, True),
+    "app_cancel_task": (False, True, False, False),
     "cancel_cli_task": (False, True, True, False),
     "app_prune_tasks": (False, True, True, False),
     "app_resolve_approval": (False, True, False, True),
@@ -112,6 +113,13 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
     timeout = wait_tool["inputSchema"]["properties"]["timeout_sec"]
     assert timeout["type"] == ["number", "null"]
     assert (timeout["minimum"], timeout["maximum"]) == (1, 300)
+    cancel_tool = next(tool for tool in tools if tool["name"] == "app_cancel_task")
+    assert cancel_tool["_meta"]["ui"]["visibility"] == ["app"]
+    assert cancel_tool["inputSchema"] == {
+        "type": "object",
+        "properties": {"task_id": {"type": "string"}, "reason": {"type": ["string", "null"]}},
+        "required": ["task_id"],
+    }
     assert "default" not in timeout
     assert "after_seq=last_event_seq" in wait_tool["description"]
     assert "read-only wait" in wait_tool["inputSchema"]["properties"]["watch_id"]["description"]
@@ -374,6 +382,7 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                     "app_prune_tasks",
                     "app_retry_task",
                     "app_resume_task",
+                    "app_cancel_task",
                 }
                 assert {
                     "start_cli_task",

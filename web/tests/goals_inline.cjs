@@ -15,6 +15,7 @@ function mcpHarness(bundle, task, {
   rollbackRound = () => ({ ok: true, task }),
   resolveApproval = () => ({ ok: true }),
   recoverTask = () => ({ ok: true }),
+  cancelTask = () => ({ ok: true }),
   openSource = () => ({}),
 } = {}) {
   const app = harness();
@@ -90,6 +91,7 @@ function mcpHarness(bundle, task, {
     app_resolve_approval: resolveApproval,
     app_retry_task: args => recoverTask('app_retry_task', args),
     app_resume_task: args => recoverTask('app_resume_task', args),
+    app_cancel_task: cancelTask,
   };
   const receive = message => window.message({ source: window.parent, data: { jsonrpc: '2.0', ...message } });
   const notify = (method, params) => receive({ method: `ui/notifications/${method}`, params });
@@ -3040,9 +3042,11 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     const buttons = descendants(card).filter(node => node.tag === 'button');
     const [actions] = byClass(card, 'task-card-actions');
     const canRecover = task.status === 'failed' || task.status === 'cancelled';
-    assert.deepEqual(buttons.map(button => button.textContent.trim()), canRecover ? ['重新执行', '继续执行'] : []);
+    const canStop = task.status === 'queued' || task.status === 'running';
+    assert.deepEqual(buttons.map(button => button.textContent.trim()),
+      canRecover ? ['重新执行', '继续执行'] : canStop ? ['停止并取消'] : []);
     assert.ok(buttons.every(button => button.type === 'button'));
-    assert.deepEqual(actions?.children, canRecover ? buttons : undefined);
+    assert.deepEqual(actions?.children, canRecover || canStop ? buttons : undefined);
   }
 
   const modifiers = [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }];
@@ -3383,6 +3387,60 @@ test('Dashboard recovery buttons handle clicks and keyboard activation without o
   assert.equal(byClass(app.root, 'toast-banner').length, 0);
   assert.equal(app.document.activeElement, byClass(app.root, 'refresh-action')[0]);
 });
+
+for (const [locale, stop, confirm, warning, stopping, done, cancelled] of [
+  ['zh-CN', '停止并取消', '确认停止', '再次点击「确认停止」将中止当前任务。', '正在停止…', '任务已停止取消。', '已取消'],
+  ['en-US', 'Stop & Cancel', 'Confirm Stop', 'Click Confirm Stop to stop this task.', 'Stopping…', 'Task stopped and cancelled.', 'Cancelled'],
+]) {
+  for (const view of ['brief', 'dashboard']) {
+    test(`${view} Stop and Cancel confirms before sending the app tool in ${locale}`, async () => {
+      let task = { task_id: 'stop-me', label: 'Stop me', kind: 'cli_exec', status: view === 'brief' ? 'running' : 'queued' };
+      let finish;
+      const calls = [];
+      const app = mcpHarness(bundle, task, {
+        hostContext: { locale },
+        getBrief: () => ({ view: 'brief', task }),
+        getDashboard: () => ({ view: 'dashboard', tasks: [task] }),
+        cancelTask(args) {
+          calls.push({ ...args });
+          return new Promise(resolve => { finish = resolve; });
+        },
+      });
+      await app.flush();
+      app.result(view === 'brief' ? { view, task } : { view, tasks: [task] });
+      await app.flush();
+
+      const button = app.button(stop);
+      button.focus();
+      assert.equal(fireBubblingEvent(button, 'click', { button: 0 }).propagationStopped, true);
+      const armed = app.button(confirm);
+      assert.equal(app.document.activeElement, armed);
+      assert.equal(byClass(app.root, 'cancel-task-warning')[0].textContent, warning);
+      assert.equal(armed.fire('keydown', { key: 'Enter', repeat: true }).defaultPrevented, true);
+      assert.equal(armed.fire('keydown', { key: ' ', repeat: true }).defaultPrevented, true);
+      assert.deepEqual(app.outgoing, []);
+
+      assert.equal(fireBubblingEvent(armed, 'click', { button: 0 }).propagationStopped, true);
+      await app.flush();
+      assert.equal(app.button(stopping).disabled, true);
+      app.button(stopping).fire('click');
+      assert.deepEqual(app.outgoing, ['app_cancel_task']);
+      assert.deepEqual(calls, [{ task_id: task.task_id }]);
+
+      task = { ...task, status: 'cancelled' };
+      finish({ ok: true, task });
+      await app.flush();
+      assert.deepEqual(app.outgoing, ['app_cancel_task', view === 'brief' ? 'app_get_task_brief' : 'app_list_tasks']);
+      const status = view === 'brief' ? byClass(app.root, 'status-pill')[0].textContent
+        : byClass(app.root, 'history-status')[0].getAttribute('aria-label');
+      assert.equal(status, cancelled);
+      assert.equal(byClass(app.root, 'toast-message')[0].textContent.trim(), done);
+      assert.equal(app.button(stop), undefined);
+      assert.equal(app.button(confirm), undefined);
+      assert.equal(byClass(app.root, `${view}-header`).length, 1);
+    });
+  }
+}
 
 function mockDashboardSelection({ root, document, window }) {
   const query = root.querySelectorAll;
@@ -4361,6 +4419,34 @@ function webHarness(bundle, {
     },
   };
 }
+
+test('Standalone Web UI stops a running task through the encoded daemon route', async () => {
+  let task = { task_id: 'stop/web', status: 'running', kind: 'cli_exec' };
+  const web = webHarness(bundle, {
+    bootstrap: { view: 'dashboard', tasks: [task] },
+    fetchHandler: async (url, init) => {
+      if (init.method === 'POST') {
+        assert.equal(url, '/tasks/stop%2Fweb/cancel');
+        assert.equal(init.credentials, 'same-origin');
+        task = { ...task, status: 'cancelled' };
+        return { ok: true, status: 200, json: async () => ({ task }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ view: 'dashboard', tasks: [task] }) };
+    },
+  });
+  await web.flush();
+  const before = web.requests.length;
+  web.button('停止并取消').fire('click');
+  assert.equal(web.requests.length, before);
+  web.button('确认停止').fire('click');
+  await web.flush();
+  assert.deepEqual(web.requests.slice(before), [
+    { url: '/tasks/stop%2Fweb/cancel', method: 'POST', body: {} },
+    { url: '/api/tasks', method: 'GET', body: null },
+  ]);
+  assert.equal(byClass(web.root, 'history-status')[0].getAttribute('aria-label'), '已取消');
+  assert.equal(byClass(web.root, 'toast-message')[0].textContent.trim(), '任务已停止取消。');
+});
 
 for (const [view, search, route, offlineMessage] of [
   ['dashboard', '', '/api/tasks', /Mode B 守护进程未运行/],

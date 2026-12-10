@@ -33,9 +33,10 @@ from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
 from .cli_orchestrator import (
-    CliTaskDispatcher, WorktreeManager, prune_terminal_tasks, resolve_cli_spec, rollback_request_error,
+    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks, resolve_cli_spec,
+    rollback_request_error,
 )
-from .task_engine import CLI_START_ARGUMENTS, TaskEngine
+from .task_engine import CLI_START_ARGUMENTS, StateCommitError, TaskEngine
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
@@ -118,6 +119,7 @@ APP_ONLY_TOOLS = {
     "app_prune_tasks",
     "app_retry_task",
     "app_resume_task",
+    "app_cancel_task",
 }
 
 
@@ -919,6 +921,26 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             meta=APP_ONLY_META,
         ),
         types.Tool(
+            name="app_cancel_task",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+            title="App Stop and Cancel Task",
+            description="App-only: human-triggered cancellation that preserves the task's worktree.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string"},
+                    "reason": {"type": ["string", "null"]},
+                },
+                "required": ["task_id"],
+            },
+            meta=APP_ONLY_META,
+        ),
+        types.Tool(
             name="app_retry_task",
             annotations=types.ToolAnnotations(
                 readOnlyHint=False,
@@ -1428,6 +1450,35 @@ async def run_server(
                 payload_p = {"mode": mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
                 return _text_result(payload_p, is_error=code_p >= 400, structured=payload_p)
 
+            if name == "app_cancel_task":
+                tid = args.get("task_id")
+                try:
+                    if not isinstance(tid, str) or not tid.strip():
+                        raise ValueError("task_id must be a non-empty string")
+                    reason = normalize_cancel_reason(args.get("reason"))
+                except ValueError as exc:
+                    payload = {"mode": mode_tag, "ok": False, "error": str(exc)}
+                    return _text_result(payload, is_error=True, structured=payload)
+
+                if engine is not None:
+                    assert dispatcher is not None
+                    try:
+                        ok, result = await anyio.to_thread.run_sync(
+                            partial(dispatcher.cancel_and_cleanup, tid, reason=reason),
+                        )
+                    except StateCommitError:
+                        ok, result = False, "Task state could not be committed"
+                    body = {"task": result} if ok else {"error": result}
+                else:
+                    code, body = await anyio.to_thread.run_sync(
+                        _http_json, "POST", f"{daemon_url}/tasks/{quote(tid, safe='')}/cancel", {"reason": reason},
+                    )
+                    ok = code < 400
+                if ok and isinstance(body.get("task"), dict):
+                    body = {**body, "task": _compact_task(body["task"])}
+                payload = {**body, "mode": mode_tag, "ok": ok}
+                return _text_result(payload, is_error=not ok, structured=payload)
+
             if name == "app_retry_task":
                 tid = str(args["task_id"])
                 if engine is not None:
@@ -1452,7 +1503,7 @@ async def run_server(
                 instruction = args.get("instruction")
                 if engine is not None:
                     assert dispatcher is not None
-                    ok_rs, res_rs = engine.resume_cli_task(tid, instruction=instruction, source="mcp_app_ui")
+                    ok_rs, res_rs = dispatcher.resume_cli_task(tid, instruction=instruction, source="mcp_app_ui")
                     if ok_rs:
                         dispatcher.poll_and_dispatch()
                         payload_rs = {"mode": mode_tag, "ok": True, "task": _compact_task(res_rs)}
@@ -1542,7 +1593,7 @@ async def run_server(
                     is_error=not ok,
                 )
             if name == "resume_cli_task":
-                ok, res = engine.resume_cli_task(
+                ok, res = dispatcher.resume_cli_task(
                     task_id=str(args["task_id"]),
                     instruction=args.get("instruction"),
                     timeout_sec=args.get("timeout_sec"),

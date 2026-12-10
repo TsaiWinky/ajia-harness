@@ -1,11 +1,15 @@
 """Lifecycle integration with real Git and local subprocesses, without sockets."""
 
+import errno
 import json
+import os
 import shlex
+import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -16,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ajia_harness import cli_orchestrator
 from ajia_harness import cli_spec
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
+from ajia_harness.daemon import DaemonTaskEngine
 from ajia_harness.lifecycle_hooks import HOOK_EVENTS, HookRunner
 from ajia_harness.task_engine import TaskEngine
 
@@ -153,7 +158,7 @@ print("hook output")
             "approval_id": approval_id, "merge_info": merge_info,
         }
         assert record["status"] == {
-            "on_worktree_create": "queued", "on_before_review": "running",
+            "on_worktree_create": "running", "on_before_review": "running",
             "on_waiting_approval": "waiting_for_approval", "on_after_merge": "completed",
         }[event]
         env = record["env"]
@@ -194,6 +199,7 @@ def test_failed_create_hook_cleans_worktree(harness, monkeypatch):
     task = engine.get_task(task_id)
     assert task["status"] == "failed"
     assert task["error"] == "worktree_hook_failed: setup: exit_code_7"
+    assert task["worktree_path"] is None
     assert not (dispatcher.worktree_root / task_id).exists()
     assert not git(repo, "branch", "--list", f"task/{task_id}")
     assert str(dispatcher.worktree_root / task_id) not in git(repo, "worktree", "list", "--porcelain")
@@ -394,9 +400,34 @@ def test_notifications_are_best_effort_and_outside_lifecycle_lock(harness, monke
 def process_stopped(pid):
     stat = Path(f"/proc/{pid}/stat")
     try:
-        return stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        return stat.read_text().rsplit(")", 1)[1].split()[0] in {"Z", "X"}
     except (FileNotFoundError, ProcessLookupError):
         return True
+
+
+def test_durable_hook_launcher_ignores_worktree_subprocess_module(harness, monkeypatch):
+    repo, config, engine, _, dispatcher = harness
+    (repo / "subprocess.py").write_text(
+        "open('shadow-imported', 'w').close()\nraise RuntimeError('worktree subprocess imported')\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "subprocess.py")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Add shadow module")
+    monkeypatch.setenv("PYTHONPATH", ".")
+    command = [sys.executable, "-I", "-c", "from pathlib import Path; Path('hook-ran').touch()"]
+    config.write_text(json.dumps({"hooks": {"on_worktree_create": [{"command": command}]}}))
+    monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", Mock(return_value="done"))
+    task_id = start(engine, repo)
+
+    dispatcher._run_task(task_id)
+
+    task = engine.get_task(task_id)
+    assert task["status"] == "waiting_for_approval"
+    [event] = hook_events(engine, task_id)
+    assert event["event_type"] == "hook_completed"
+    worktree = Path(task["worktree_path"])
+    assert (worktree / "subprocess.py").is_file() and (worktree / "hook-ran").is_file()
+    assert not (worktree / "shadow-imported").exists()
 
 
 @pytest.mark.parametrize("action", ["timeout", "cancel", "shutdown"])
@@ -406,6 +437,7 @@ def test_shell_hook_stops_process_group(harness, tmp_path, monkeypatch, action):
     command = [
         sys.executable, "-c",
         "import json, os, subprocess, sys, time; from pathlib import Path\n"
+        "Path('hook-progress.txt').write_text('written before stop')\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         "Path(sys.argv[1]).write_text(json.dumps([os.getpid(), child.pid]))\n"
         "time.sleep(60)\n",
@@ -421,7 +453,12 @@ def test_shell_hook_stops_process_group(harness, tmp_path, monkeypatch, action):
     parent, child = wait_for(lambda: json.loads(pids.read_text()) if pids.exists() and pids.stat().st_size else None)
 
     if action == "cancel":
-        assert dispatcher.cancel_and_cleanup(task_id)[0]
+        ok, cancelled = dispatcher.cancel_and_cleanup(task_id)
+        assert ok and cancelled["status"] == "cancelled"
+        worktree = dispatcher.worktree_root / task_id
+        assert cancelled["worktree_path"] == str(worktree)
+        assert cancelled["worktree_branch"] == f"task/{task_id}"
+        assert (worktree / "hook-progress.txt").read_text() == "written before stop"
     elif action == "shutdown":
         dispatcher.shutdown()
     wait_for(lambda: process_stopped(parent) and process_stopped(child))
@@ -430,9 +467,165 @@ def test_shell_hook_stops_process_group(harness, tmp_path, monkeypatch, action):
     event, = hook_events(engine, task_id)
     assert event["event_type"] == "hook_failed"
     assert event["data"]["returncode"] == -9
-    assert not (dispatcher.worktree_root / task_id).exists()
-    if action == "timeout":
+    if action == "cancel":
+        reloaded = TaskEngine("test", engine.state_file)
+        assert (worktree / "hook-progress.txt").read_text() == "written before stop"
+        assert [entry["outcome"] for entry in reloaded.get_task(task_id)["rounds"]] == ["cancelled"]
+        ok, resumed = reloaded.resume_cli_task(task_id)
+        assert ok and resumed["status"] == "queued" and resumed["worktree_path"] == str(worktree)
+    elif action == "timeout":
+        assert not (dispatcher.worktree_root / task_id).exists()
         assert engine.get_task(task_id)["error"] == "worktree_hook_failed: spawn child: hook_timeout_after_1s"
+    else:
+        reloaded = DaemonTaskEngine("test", engine.state_file)
+        assert reloaded.recover_orphaned_cli_tasks() == [task_id]
+        worktree = Path(reloaded.get_task(task_id)["worktree_path"])
+        assert (worktree / "hook-progress.txt").read_text() == "written before stop"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Restored process-group signalling uses Linux procfs")
+@pytest.mark.parametrize(("hook_event", "ownership"), [
+    ("on_worktree_create", "recorded"),
+    ("on_worktree_create", "pid_only"),
+    ("on_worktree_create", "unregistered"),
+    ("on_before_review", "recorded"),
+])
+def test_restored_hook_blocks_resume_and_dispatch_until_cancelled(harness, tmp_path, hook_event, ownership):
+    repo, config, engine, _, original = harness
+    progress = "written by the original hook"
+    pids = tmp_path / "pids.json"
+    hook = [sys.executable, "-c", """
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+[task] = json.loads(Path(sys.argv[3]).read_bytes())["tasks"]
+assert task["worktree_path"] == str(Path.cwd())
+assert task["pid"] == task["live_activity"]["process_identity"]["pid"] == os.getpid()
+Path('hook-progress.txt').write_text(sys.argv[2])
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+path = Path(sys.argv[1])
+temporary = path.with_suffix('.tmp')
+temporary.write_text(json.dumps([os.getpid(), child.pid]))
+temporary.replace(path)
+time.sleep(60)
+""", str(pids), progress, str(engine.state_file)]
+    config.write_text(json.dumps({"hooks": {hook_event: [{"command": hook, "timeout_sec": 40}]}}))
+    args = {"prompt": "edit", "repo_root": str(repo), "sandbox": "workspace-write", "auto_review": False}
+    ticket = engine.issue_binding_ticket("host", "conversation", "start_cli_task", args)
+    task, _ = engine.start_bound_cli_task(ticket, "host", "conversation", args, lambda value: value)
+    tid = task["task_id"]
+    continued = hook_event == "on_before_review"
+    if continued:
+        worktree, branch, base_branch, base_commit = WorktreeManager.create(repo, tid, original.worktree_root)
+        assert engine.mark_cli_running(tid, worktree_path=str(worktree), worktree_branch=branch,
+                                       base_branch=base_branch, base_commit=base_commit)[0]
+        (worktree / "draft.txt").write_text("draft")
+        changes = WorktreeManager.inspect_changes(worktree, base_commit=base_commit)
+        snapshot = changes["snapshot"]
+        ok, waiting = engine.set_cli_waiting_approval(
+            tid, "review", changes["changed_files"], changes["diff_stat"], changes["diff_preview"],
+            snapshot=snapshot, missing_gates=["on_before_review"], review_gate_blocks=["on_before_review:test"],
+        )
+        assert ok and engine.continue_cli_review(tid, waiting["approval"]["approval_id"], "test", True, snapshot)[0]
+
+    controller = subprocess.Popen([sys.executable, "-c", """
+import sys, threading
+from pathlib import Path
+from ajia_harness.cli_orchestrator import CliTaskDispatcher
+from ajia_harness.task_engine import TaskEngine
+
+engine = TaskEngine('test', Path(sys.argv[1]))
+dispatcher = CliTaskDispatcher(engine, Path(sys.argv[2]))
+assert dispatcher.poll_and_dispatch() == 1
+threading.Event().wait()
+""", str(engine.state_file), str(original.worktree_root)])
+    restored = None
+    parent = child = None
+    try:
+        parent, child = wait_for(lambda: json.loads(pids.read_text()) if pids.exists() else None)
+        snapshot = json.loads(engine.state_file.read_bytes())
+        [record] = snapshot["tasks"]
+        worktree = original.worktree_root / tid
+        assert record["status"] == "running" and record["worktree_path"] == str(worktree)
+        assert record["worktree_branch"] == f"task/{tid}" and record["base_branch"] == "main"
+        assert record["base_commit"] == git(repo, "rev-parse", "HEAD")
+        assert record["pid"] == parent == record["live_activity"]["process_identity"]["pid"]
+        assert all(notice["event_kind"] != "cancelled" for notice in snapshot["outbox"].values())
+
+        controller.kill()
+        controller.wait(timeout=2)
+        assert not process_stopped(parent) and not process_stopped(child)
+
+        if ownership == "recorded":
+            fd = os.open(f"/proc/{parent}", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                signal.pidfd_send_signal(fd, 0, None, 1 << 2)
+            except OSError as exc:
+                if exc.errno in {errno.EINVAL, errno.ENOSYS}:
+                    pytest.skip("Kernel lacks signalling through a process-group descriptor")
+                raise
+            finally:
+                os.close(fd)
+        else:
+            record["live_activity"].pop("process_identity")
+            if ownership == "unregistered":
+                record.update(status="queued", pid=None, worktree_path=None, worktree_branch=None,
+                              base_branch=None, base_commit=None)
+            engine.state_file.write_text(json.dumps(snapshot))
+
+        notice_process_states = []
+
+        def observe(_task_id, event):
+            if event["event_type"] == "cancelled":
+                notice_process_states.append((process_stopped(parent), process_stopped(child)))
+
+        reloaded = DaemonTaskEngine("test", engine.state_file, on_event=observe)
+        restored = CliTaskDispatcher(reloaded, original.worktree_root)
+        assert reloaded.recover_orphaned_cli_tasks() == ([tid] if continued else [])
+        if continued:
+            assert reloaded.get_task(tid)["status"] == "queued"
+            ok, error = restored.resume_cli_task(tid)
+            assert not ok and "previous process group is still running" in error
+        assert restored.poll_and_dispatch() == 0
+        ok, cancelled = restored.cancel_and_cleanup(tid)
+        if ownership != "recorded":
+            assert not ok and "confirm ownership" in cancelled
+            assert restored.poll_and_dispatch() == 0
+            assert not process_stopped(parent) and not process_stopped(child)
+            assert not restored.resume_cli_task(tid)[0]
+            assert notice_process_states == [] and json.loads(engine.state_file.read_bytes())["outbox"] == {}
+            assert reloaded.fail_task(tid, "test timeout")[0]
+            assert not restored.resume_cli_task(tid)[0]
+            return
+
+        assert ok and cancelled["status"] == "cancelled"
+        assert notice_process_states == [(True, True)]
+        notices = json.loads(engine.state_file.read_bytes())["outbox"].values()
+        assert [notice["event_kind"] for notice in notices].count("cancelled") == 1
+        assert cancelled["worktree_path"] == str(worktree)
+        if continued:
+            config.write_text("{}")
+
+        resumed_from = []
+
+        def execute(_tid, _cmd, cwd, _timeout):
+            resumed_from.append((cwd, Path(cwd, "hook-progress.txt").read_text()))
+            return "resumed"
+
+        restored._execute_cli_subprocess = execute
+        assert restored.resume_cli_task(tid)[0]
+        assert restored.poll_and_dispatch() == 1
+        wait_for(lambda: resumed_from)
+        assert resumed_from == [(str(worktree), progress)]
+    finally:
+        if controller.poll() is None:
+            controller.kill()
+            controller.wait(timeout=2)
+        if parent is not None and (not process_stopped(parent) or not process_stopped(child)):
+            with suppress(ProcessLookupError):
+                os.killpg(parent, signal.SIGKILL)
+        if restored is not None:
+            restored.shutdown(wait=True)
 
 
 def test_trusted_global_and_normalized_repo_hooks(harness, tmp_path, monkeypatch):

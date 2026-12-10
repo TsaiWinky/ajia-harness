@@ -276,7 +276,8 @@ def test_dispatcher_bootstraps_before_hook_and_coder_and_squash_excludes_inputs(
     def hook(context):
         check_inputs(Path(context["worktree_path"]))
         task = engine.get_task(context["task_id"])
-        assert task["events"][-1]["event_type"] == "worktree_bootstrap"
+        assert [event["event_type"] for event in task["events"]][-2:] == ["worktree_bootstrap", "started"]
+        assert task["worktree_path"] == context["worktree_path"]
         observed.append("hook")
 
     def coder(task_id, cmd, cwd, timeout):

@@ -105,7 +105,7 @@ def test_daemon_refuses_shared_state_before_loading_or_rotating_credentials(tmp_
     other_args = ["daemon.py", "--state-file", str(state_alias), "--pid-file", str(tmp_path / "other.pid"),
                   "--log-dir", str(tmp_path / "other-logs"), "--port", "19002"]
     engines = []
-    engine_type = daemon.TaskEngine
+    engine_type = daemon.DaemonTaskEngine
 
     def open_engine(**options):
         engine = engine_type(**options)
@@ -131,7 +131,7 @@ def test_daemon_refuses_shared_state_before_loading_or_rotating_credentials(tmp_
     next_server = Mock()
     fake_server = Mock(side_effect=[first_server, next_server])
     monkeypatch.setattr(sys, "argv", args)
-    monkeypatch.setattr(daemon, "TaskEngine", open_engine)
+    monkeypatch.setattr(daemon, "DaemonTaskEngine", open_engine)
     monkeypatch.setattr(daemon, "ThreadingHTTPServer", fake_server)
     monkeypatch.setattr(daemon.signal, "signal", Mock())
     assert daemon.main() == 0

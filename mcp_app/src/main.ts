@@ -349,7 +349,7 @@ function render() {
         showLoading(message("loadingBrief", { taskId }));
         void refreshBrief(true, approvalId);
       },
-      onRefresh: () => refreshDashboard(false),
+      onRefresh: (afterDecision) => refreshDashboard(false, afterDecision),
       onRerender: render,
     });
   }
@@ -357,8 +357,8 @@ function render() {
   syncTimers();
 }
 
-async function refreshDashboard(silent: boolean): Promise<void> {
-  if (mode !== "dashboard" || refreshRequest) return;
+async function refreshDashboard(silent: boolean, afterDecision = false): Promise<void> {
+  if (mode !== "dashboard" || (!afterDecision && refreshRequest)) return;
   const request = refreshRequest = Symbol();
   if (!silent && !dashboardState.payload) {
     showLoading(message("loadingDashboard"));
