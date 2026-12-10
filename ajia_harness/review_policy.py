@@ -23,7 +23,7 @@ DEFAULT_REVIEW_POLICY = {
     "max_changed_files": 12, "max_diff_lines": 600,
     "protected_paths": [
         "review_policy.py", "cli_orchestrator.py", "task_engine.py", "daemon.py", "server.py",
-        "worktree_manager.py", "cli_spec.py", "lifecycle_hooks.py", "platform_support.py", *SENSITIVE_REVIEW_PATHS,
+        "worktree_manager.py", "cli_spec.py", "handoff.py", "lifecycle_hooks.py", "platform_support.py", *SENSITIVE_REVIEW_PATHS,
     ],
     "allowed_paths": None, "forbidden_paths": [],
     "allow_deletions": False, "require_tests_passed": True,
@@ -516,6 +516,10 @@ def build_reviewer_prompt(task: dict[str, Any], changes: dict[str, Any], policy:
         "diff_stat": changes.get("diff_stat", ""), "diff_preview": changes.get("diff_preview", ""),
         "策略": policy,
     }
+    criteria = (task.get("cli_spec") or {}).get("acceptance_criteria")
+    if criteria:
+        context["本单验收项"] = criteria
+    upstream = (task.get("active_round_upstream_handoff") or {}).get("text")
     if prechecks is not None:
         context["增量静态预检结果"] = {
             **{key: prechecks[key] for key in ("action", "all_passed", "total", "passed_count", "failed_count")},
@@ -556,12 +560,25 @@ def build_reviewer_prompt(task: dict[str, Any], changes: dict[str, Any], policy:
         "且只输出唯一的 ```json ... ``` 裁决块，字段必须完整：\n"
         '{"verdict":"approve|rework|escalate","risk_level":"low|medium|high",'
         '"test_audit_passed":true|false|null,"summary":"...","rework_instruction":"...","escalation_reason":"..."}\n'
+        + (upstream + "\n" if upstream else "")
         + verification_guidance + rework_guidance + json.dumps(context, ensure_ascii=False, indent=2)
     )
 
 
 def reviewer_test_audit(review: dict[str, Any]) -> bool | None:
     return review.get("test_audit_passed", review.get("tests_passed"))
+
+
+def completion_evidence(round_data: dict[str, Any]) -> dict[str, Any]:
+    host = round_data.get("host_verification") or {}
+    review = round_data.get("ai_review") or {}
+    return {
+        "process_exit_ok": round_data.get("process_exit_ok"),
+        "host_verified": None if host.get("snapshot_matches") is False else host.get("all_passed"),
+        "reviewer_verdict": review.get("verdict"),
+        "test_audit_passed": reviewer_test_audit(review),
+        "zero_diff": round_data.get("zero_diff"),
+    }
 
 
 def parse_reviewer_verdict(text: str | None) -> dict[str, Any]:

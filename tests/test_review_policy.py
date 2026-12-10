@@ -1088,8 +1088,9 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
         str(tmp_path.resolve()): [[sys.executable, "-V"]],
     }}}))
     monkeypatch.setenv("CLI_ROLES_FILE", str(roles))
+    handoff = {"handoff_mode": "none", "acceptance_criteria": ["Keep the API compatible"]}
     options = {"prompt": "实现", "repo_root": str(tmp_path), "sandbox": "workspace-write",
-               "auto_review": True, "review_policy": policy, **contract}
+               "auto_review": True, "review_policy": policy, **contract, **handoff}
     calls = []
     monkeypatch.setattr(server, "CliTaskDispatcher", Mock())
     monkeypatch.setattr(server.signal, "signal", Mock())
@@ -1124,6 +1125,7 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
             assert spec["auto_review"] is True
             assert spec["review_policy"]["max_changed_files"] == 4
             assert {field: spec[field] for field in contract} == contract
+            assert {field: spec[field] for field in handoff} == handoff
     monkeypatch.setattr(server, "Server", MemoryServer)
     assert anyio.run(server.run_server, mode, "http://memory", tmp_path / "logs") == 0
     if mode == "b":
@@ -1131,6 +1133,7 @@ def test_mcp_review_options_in_memory(tmp_path, monkeypatch, mode):
             "role": None, "label": None, "agent": None, "model": None, "effort": None,
             "timeout_sec": None, "depends_on": []})
     tool = next(t for t in server.build_tools() if t.name == "start_cli_task")
+    assert handoff.keys() <= tool.input_schema["properties"].keys()
     assert {"auto_review", "review_policy", "allowed_paths", "forbidden_paths", "verify_commands"} <= tool.input_schema["properties"].keys()
 
 

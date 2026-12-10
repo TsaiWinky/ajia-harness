@@ -252,6 +252,8 @@ def main() -> int:
     p_cli.add_argument("--model", default=None)
     p_cli.add_argument("--effort", choices=["low", "medium", "high", "xhigh"], default=None)
     p_cli.add_argument("--depends-on", action="append", default=[])
+    p_cli.add_argument("--handoff-mode", choices=["summary", "none"], help="Upstream result summaries or execution order only")
+    p_cli.add_argument("--acceptance-criterion", dest="acceptance_criteria", action="append", help="Acceptance check (repeatable)")
 
     p_get = sub.add_parser("get")
     p_get.add_argument("task_id")
@@ -314,6 +316,8 @@ def main() -> int:
                 "model": args.model,
                 "effort": args.effort,
                 "depends_on": args.depends_on,
+                "handoff_mode": args.handoff_mode,
+                "acceptance_criteria": args.acceptance_criteria,
             },
         )
         print(json.dumps(body, indent=2, ensure_ascii=False))

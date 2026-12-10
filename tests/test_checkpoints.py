@@ -125,6 +125,10 @@ def test_zero_diff_requires_human_completion(harness, monkeypatch, decision):
     if decision == "approve":
         assert resolved["approval"]["merge_info"] is None and resolved["pending_cleanup"] is None
         assert "merge" not in resolved["events"][-1]["message"]
+        source, = h.engine.mark_cli_running(child)[1]["active_round_upstream_handoff"]["sources"]
+        assert source["merge_commit"] is None and source["changed_files"] == []
+        assert source["approval_source"] == "ui" and source["completion_evidence"]["zero_diff"] is True
+        assert source["completion_evidence"]["host_verified"] is None
     merge.assert_not_called()
     assert [call.args[0] for call in notify.call_args_list] == ["on_waiting_approval"]
     assert git(h.repo, "rev-parse", "HEAD") == base
@@ -238,6 +242,29 @@ def two_rounds(h):
     assert task["rounds"][0] == first_task["rounds"][0]
     assert task["approval_history"] == reworked["approval_history"]
     return task, Path(task["worktree_path"])
+
+
+@pytest.mark.parametrize("approved_round", [1, 2])
+def test_handoff_follows_the_approved_checkpoint_and_its_steering(harness, approved_round):
+    h = harness
+    task, _ = two_rounds(h)
+    tid = task["task_id"]
+    child = h.engine.start_cli_task("Review delivered result", str(h.repo), depends_on=[tid])["task_id"]
+    if approved_round == 1:
+        ok, task = h.dispatcher.rollback_round(tid, 1, mode="prepare_approval")
+        assert ok
+    assert h.dispatcher.resolve_approval(tid, task["approval"]["approval_id"], "approve", "ui", True)[0]
+    source, = h.engine.mark_cli_running(child)[1]["active_round_upstream_handoff"]["sources"]
+    accepted = task["rounds"][approved_round - 1]
+    assert source["round"] == approved_round and source["final_message"] == accepted["coder_summary"]
+    assert source["changed_files"] == task["approval"]["changed_files"]
+    assert source["merge_commit"] == git(h.repo, "rev-parse", "HEAD")
+    if approved_round == 1:
+        assert "steering_messages" not in source
+        assert "second.txt" not in source["changed_files"]
+    else:
+        note, = source["steering_messages"]
+        assert (note["round"], note["source"], note["instruction"]) == (2, "human", "Try again")
 
 
 def assert_round_one(h, wt, snapshot):
@@ -373,7 +400,8 @@ def test_merge_persists_before_cleanup_and_retries_after_restart(harness, monkey
     assert git(h.repo, "rev-parse", "HEAD^") == base
     assert (h.repo / "result.txt").read_text() == "verified result\n"
     info = task["approval"]["merge_info"]
-    assert info == {"merge_commit": git(h.repo, "rev-parse", "--short", "HEAD"), "merged_branch": task["worktree_branch"]}
+    assert info == {"merge_commit": git(h.repo, "rev-parse", "--short", "HEAD"),
+                    "merge_commit_full": git(h.repo, "rev-parse", "HEAD"), "merged_branch": task["worktree_branch"]}
     pending = task["pending_cleanup"]
     assert pending == {"repo_root": str(h.repo), "task_id": tid, "worktree_path": str(h.dispatcher.worktree_root / tid),
                        "worktree_branch": task["worktree_branch"]}

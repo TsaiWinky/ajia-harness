@@ -92,6 +92,8 @@ def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
         allowed_paths=body.get("allowed_paths"),
         forbidden_paths=body.get("forbidden_paths"),
         verify_commands=body.get("verify_commands"),
+        handoff_mode=body.get("handoff_mode"),
+        acceptance_criteria=body.get("acceptance_criteria"),
     )
     if not ok:
         raise ValueError(spec)

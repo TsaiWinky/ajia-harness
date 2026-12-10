@@ -1028,7 +1028,7 @@ class CliTaskDispatcher:
                             self._update_execution(task_id, "fail_cli_task", f"worktree_hook_failed: {error}")
                         return
 
-            ok, _ = self._update_execution(task_id, "mark_cli_running", **worktree)
+            ok, task = self._update_execution(task_id, "mark_cli_running", **worktree)
             if not ok:
                 if new_worktree is not None:
                     WorktreeManager.cleanup(repo_root, new_worktree, worktree["worktree_branch"])

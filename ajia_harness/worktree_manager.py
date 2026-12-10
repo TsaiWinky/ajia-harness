@@ -141,6 +141,22 @@ class WorktreeManager:
         return result.stdout
 
     @classmethod
+    def resolve_commit_id(cls, repo_root: str | None, recorded: str) -> str | None:
+        """Expand the recorded merge in its source repository, even if HEAD moved."""
+        if not isinstance(recorded, str):
+            return None
+        if _OBJECT_ID.fullmatch(recorded):
+            return recorded
+        if not repo_root or not re.fullmatch(r"[0-9a-f]{4,63}", recorded):
+            return None
+        try:
+            result = cls._git(Path(repo_root), "rev-parse", "--verify", f"{recorded}^{{commit}}", timeout=2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        oid = result.stdout.strip()
+        return oid if result.returncode == 0 and _OBJECT_ID.fullmatch(oid) and oid.startswith(recorded) else None
+
+    @classmethod
     def ensure_git_repo(cls, repo_root: Path) -> str:
         if not repo_root.exists():
             raise RuntimeError(f"Repository path does not exist: {repo_root}")
@@ -1086,7 +1102,8 @@ class WorktreeManager:
                     elif git(repo_root, "log", "-1", "--format=%B").partition("\n")[0] != subject:
                         failure = "提交钩子修改了 Squash 提交主题，请重新验证和审查"
                     else:
-                        head_sha = git(repo_root, "rev-parse", "--short", "HEAD").strip()
+                        merge_oid = git(repo_root, "rev-parse", "--verify", "HEAD").strip()
+                        head_sha = git(repo_root, "rev-parse", "--short", merge_oid).strip()
             except git_errors as exc:
                 failure = f"{merge_error}: {exc}"
 
@@ -1099,7 +1116,7 @@ class WorktreeManager:
 
             if cleanup:
                 cls.cleanup(repo_root, worktree_path, branch_name, task_id=task_id)
-            return True, {"merged_branch": branch_name, "merge_commit": head_sha}
+            return True, {"merged_branch": branch_name, "merge_commit": head_sha, "merge_commit_full": merge_oid}
 
     @classmethod
     def cleanup(

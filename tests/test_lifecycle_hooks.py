@@ -143,7 +143,8 @@ print("hook output")
         approval = record["approval"]
         approval_id = approval["approval_id"] if in_repo else None
         changed = ["coder.txt", "hook.txt"] if in_repo else (["coder.txt"] if event == "on_before_review" else [])
-        merge = {"merged_branch": final["worktree_branch"], "merge_commit": git(repo, "rev-parse", "--short", "HEAD")}
+        merge = {"merged_branch": final["worktree_branch"], "merge_commit": git(repo, "rev-parse", "--short", "HEAD"),
+                 "merge_commit_full": git(repo, "rev-parse", "HEAD")}
         merge_info = merge if event == "on_after_merge" else {}
         assert record["context"] == {
             "event": event, "task_id": task_id, "label": final["label"], "repo_root": str(repo),

@@ -601,7 +601,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                         ]},
                         "description": "Plan/Build contract verification commands to run on the host",
                     },
-                    "depends_on": {"type": "array", "items": {"type": "string"}, "default": []},
+                    "depends_on": {"type": "array", "items": {"type": "string"}, "default": [],
+                                   "description": "Direct upstream task IDs. Wait for all to complete before starting."},
+                    "handoff_mode": {"type": "string", "enum": ["summary", "none"],
+                                     "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only."},
+                    "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1},
+                                            "description": "Acceptance checks for this task, also available as reference to its dependents."},
                     "origin_conversation_id": {"type": "string", "description": "Reserved for the trusted host hook."},
                     "origin_binding_ticket": {"type": "string", "description": "Reserved for the trusted host hook."},
                 },
@@ -1436,6 +1441,8 @@ async def run_server(
                     allowed_paths=args.get("allowed_paths"),
                     forbidden_paths=args.get("forbidden_paths"),
                     verify_commands=args.get("verify_commands"),
+                    handoff_mode=args.get("handoff_mode"),
+                    acceptance_criteria=args.get("acceptance_criteria"),
                 )
                 if not ok:
                     return _text_result({"mode": "a_inproc", "error": spec}, is_error=True)
@@ -1464,6 +1471,8 @@ async def run_server(
                     allowed_paths=spec.get("allowed_paths"),
                     forbidden_paths=spec.get("forbidden_paths"),
                     verify_commands=spec.get("verify_commands"),
+                    handoff_mode=spec.get("handoff_mode"),
+                    acceptance_criteria=spec.get("acceptance_criteria"),
                 )
                 dispatcher.poll_and_dispatch()
                 return model_result({"mode": "a_inproc", "task": rec})

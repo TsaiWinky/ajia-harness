@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .cli_spec import _task_review_policy, resolve_commit_subject
+from .handoff import freeze_handoff, handoff_options, source_summary
 from .platform_support import is_pid_alive
 from .review_policy import (
-    blocking_precheck_scopes, check_build_contract, configured_verify_commands, load_review_policy,
-    protected_review_paths, review_gate_scope, reviewer_test_audit,
+    blocking_precheck_scopes, check_build_contract, completion_evidence, configured_verify_commands, load_review_policy,
+    protected_review_paths, review_gate_scope,
 )
+from .worktree_manager import WorktreeManager
 
 
 class TaskStatus(str, Enum):
@@ -57,7 +59,7 @@ _ACTIVITY_LIMIT = 20
 CLI_START_ARGUMENTS = (
     "prompt", "repo_root", "label", "agent", "sandbox", "model", "effort", "timeout_sec",
     "max_runtime_sec", "depends_on", "role", "auto_review", "review_policy",
-    "allowed_paths", "forbidden_paths", "verify_commands",
+    "allowed_paths", "forbidden_paths", "verify_commands", "handoff_mode", "acceptance_criteria",
 )
 BINDING_TTL_SEC = 300
 OUTBOX_LEASE_SEC = 120
@@ -69,18 +71,6 @@ class DeliveryConflict(ValueError):
 
 class StateCommitError(RuntimeError):
     """The task transition could not be durably committed."""
-
-
-def _completion_evidence(round_data: dict[str, Any]) -> dict[str, Any]:
-    host = round_data.get("host_verification") or {}
-    review = round_data.get("ai_review") or {}
-    return {
-        "process_exit_ok": round_data.get("process_exit_ok"),
-        "host_verified": None if host.get("snapshot_matches") is False else host.get("all_passed"),
-        "reviewer_verdict": review.get("verdict"),
-        "test_audit_passed": reviewer_test_audit(review),
-        "zero_diff": round_data.get("zero_diff"),
-    }
 
 
 def _binding_digest(arguments: dict[str, Any]) -> str:
@@ -191,6 +181,8 @@ class SteeringMessage:
     seq: int
     timestamp: float
     instruction: str
+    source: str = "unknown"
+    round: int | None = None
 
 
 @dataclass
@@ -302,7 +294,9 @@ class TaskRecord:
         if self.active_cli_round and self.active_cli_round.get("stage_finished_at"):
             result["active_round_stage_finished_at"] = copy.deepcopy(self.active_cli_round["stage_finished_at"])
         if self.active_cli_round is not None:
-            result["active_round_completion_evidence"] = _completion_evidence(self.active_cli_round)
+            result["active_round_completion_evidence"] = completion_evidence(self.active_cli_round)
+            if "upstream_handoff" in self.active_cli_round:
+                result["active_round_upstream_handoff"] = copy.deepcopy(self.active_cli_round["upstream_handoff"])
         if self.approval and self.kind == "cli_exec" and (self.cli_spec or {}).get("sandbox") == "workspace-write":
             approval = result["approval"]
             if approval["commit_subject"] is None:
@@ -347,6 +341,7 @@ class TaskEngine:
         self._cond = threading.Condition(self._lock)
         self._tasks: dict[str, TaskRecord] = {}
         self._pruned_dependency_statuses: dict[str, TaskStatus] = {}
+        self._pruned_dependency_handoffs: dict[str, dict] = {}
         self._cli_process_started: dict[str, tuple[str, float]] = {}
         self._outbox: dict[str, OutboxEntry] = {}
         self._binding_tickets: dict[str, BindingTicket] = {}
@@ -378,6 +373,7 @@ class TaskEngine:
             task_id: TaskStatus(status)
             for task_id, status in raw.get("pruned_dependency_statuses", {}).items()
         }
+        self._pruned_dependency_handoffs = raw.get("pruned_dependency_handoffs", {})
         for item in raw.get("tasks", []):
             approval_raw = item.get("approval")
             approval = ApprovalRequest(**approval_raw) if approval_raw else None
@@ -581,6 +577,7 @@ class TaskEngine:
                     "saved_at": time.time(),
                     "tasks": [asdict(rec) for rec in self._tasks.values()],
                     "pruned_dependency_statuses": self._pruned_dependency_statuses,
+                    "pruned_dependency_handoffs": self._pruned_dependency_handoffs,
                     "outbox": {key: asdict(entry) for key, entry in self._outbox.items()},
                     "binding_tickets": {key: asdict(ticket) for key, ticket in self._binding_tickets.items()},
                 }, indent=2, ensure_ascii=False).encode("utf-8")
@@ -721,6 +718,8 @@ class TaskEngine:
         allowed_paths: list[str] | None = None,
         forbidden_paths: list[str] | None = None,
         verify_commands: list[Any] | None = None,
+        handoff_mode: str | None = None,
+        acceptance_criteria: list[str] | None = None,
         *, _binding: BindingTicket | None = None,
     ) -> dict[str, Any]:
         """Queue a real local CLI execution task managed by TaskEngine."""
@@ -733,6 +732,7 @@ class TaskEngine:
             max_runtime_sec = max(timeout_sec + 60, min(int(max_runtime_sec), 3600))
             deps = [str(d) for d in (depends_on or []) if str(d).strip()]
             cli_spec = {
+                **handoff_options(handoff_mode, acceptance_criteria),
                 "agent": agent,
                 "prompt": prompt,
                 "repo_root": repo_root,
@@ -873,7 +873,7 @@ class TaskEngine:
                 rec, "failed", finished_at=now, checkpoint_ref=checkpoint_ref, snapshot=snapshot,
             )
             rec.auto_resume_count += 1
-            self._queue_cli_resume(rec, instruction, now, source=source)
+            self._queue_cli_resume(rec, instruction, now, source=source, steering_source="automatic")
             self._emit(rec, "auto_timeout_resume", f"CLI 超时后自动续跑（第 {rec.auto_resume_count} 次）", {
                 "source": source, "reason": reason, "instruction": instruction,
                 "auto_resume_count": rec.auto_resume_count, "rework_count": rec.rework_count,
@@ -881,14 +881,16 @@ class TaskEngine:
             self._save_state()
             return True, "已排队自动续跑"
 
-    def _queue_cli_resume(self, rec: TaskRecord, instruction: str, now: float, *, source: str) -> None:
+    def _queue_cli_resume(
+        self, rec: TaskRecord, instruction: str, now: float, *, source: str, steering_source: str = "unknown",
+    ) -> None:
         self._supersede_pending_approval(rec, now, source=source)
         rec.cli_spec = {
             **(rec.cli_spec or {}),
             "resume_instruction": instruction,
             "resume_from_thread": bool(rec.thread_id),
         }
-        rec.steering_messages.append(SteeringMessage(rec.next_steer_seq, now, instruction))
+        rec.steering_messages.append(SteeringMessage(rec.next_steer_seq, now, instruction, steering_source, rec.rework_count + 2))
         rec.next_steer_seq += 1
         rec.rework_count += 1
         rec.error = None
@@ -921,6 +923,28 @@ class TaskEngine:
         dep = self._tasks.get(task_id)
         return dep.status if dep else self._pruned_dependency_statuses.get(task_id)
 
+    def _dependency_handoff(self, task_id: str) -> dict:
+        dep = self._tasks.get(task_id)
+        if dep is not None:
+            return source_summary(dep, WorktreeManager.resolve_commit_id)
+        return self._pruned_dependency_handoffs.get(task_id, {
+            "task_id": task_id, "round": None, "unavailable": "pruned_status_only",
+        })
+
+    def _bind_upstream_handoff(self, rec: TaskRecord) -> None:
+        active = rec.active_cli_round
+        if not rec.depends_on or active is None or "upstream_handoff" in active:
+            return
+        # A reopened review uses exactly what its coder received, including pre-D03 rounds.
+        if (rec.approval and rec.approval.status == "continued") or not self._deps_satisfied(rec):
+            return
+        for previous in reversed(rec.rounds):
+            if "upstream_handoff" in previous:
+                active["upstream_handoff"] = previous["upstream_handoff"]
+                return
+        mode = (rec.cli_spec or {}).get("handoff_mode", "summary")
+        active["upstream_handoff"] = freeze_handoff(rec.depends_on, mode, self._dependency_handoff)
+
     def update_cli_execution(
         self, task_id: str, rework_count: int, update: Callable[[], Any], *,
         require_queued: bool = False,
@@ -938,6 +962,8 @@ class TaskEngine:
                     or rec.status not in {TaskStatus.QUEUED, TaskStatus.RUNNING}
                     or (require_queued and rec.status != TaskStatus.QUEUED)):
                 return False, "执行轮次或状态已变化，忽略旧 worker 写入"
+            if require_queued and not self._deps_satisfied(rec):
+                return False, "任务依赖尚未完成"
             return update()
 
     @staticmethod
@@ -1032,7 +1058,9 @@ class TaskEngine:
             "zero_diff": zero_diff if zero_diff is not None else active.get("zero_diff"),
             "usage": active.get("usage") or _task_usage(),
         }
-        data["completion_evidence"] = _completion_evidence(data)
+        data["completion_evidence"] = completion_evidence(data)
+        if "upstream_handoff" in active:
+            data["upstream_handoff"] = active["upstream_handoff"]
         if prechecks is not None:
             data["prechecks"] = prechecks
         commit_preflight = active.get("commit_preflight", (ai_review or {}).get("commit_preflight"))
@@ -1072,6 +1100,7 @@ class TaskEngine:
                 rec.max_runtime_sec = max(rec.max_runtime_sec, elapsed + spec_timeout + 60)
                 if rec.status == TaskStatus.QUEUED:
                     self._start_cli_round(rec, now)
+                    self._bind_upstream_handoff(rec)
             rec.set_status(TaskStatus.RUNNING)
             if rec.approval and rec.approval.status == "continued":
                 rec.pid = None
@@ -1384,7 +1413,7 @@ class TaskEngine:
                 changed_files=changed_files, diff_stat=diff_stat, host_verification=host_verification, ai_review=ai_review,
                 prechecks=prechecks, checkpoint_ref=checkpoint_ref, snapshot=snapshot, zero_diff=zero_diff,
             )
-            rec.steering_messages.append(SteeringMessage(rec.next_steer_seq, now, instruction))
+            rec.steering_messages.append(SteeringMessage(rec.next_steer_seq, now, instruction, "automatic", rec.rework_count + 2))
             rec.next_steer_seq += 1
             rec.rework_count += 1
             rec.ai_review = ai_review
@@ -1547,7 +1576,7 @@ class TaskEngine:
                 previous_approval.status = "rework"
                 previous_approval.resolution_source = source
                 self._record_approval_resolution(rec, now)
-            self._queue_cli_resume(rec, instruction, now, source=source)
+            self._queue_cli_resume(rec, instruction, now, source=source, steering_source="human")
             rec.ai_review = None
             rec.live_activity = _initial_activity(TaskStatus.QUEUED, now)
             self._emit(rec, "round_rolled_back", f"已回退至 Round {target_round} 并排队返工", {
@@ -1802,20 +1831,33 @@ class TaskEngine:
             }
             retained = {ticket.task_id for ticket in self._binding_tickets.values() if ticket.task_id}
             retained.update(entry.task_id for entry in self._outbox.values() if entry.state != "acked")
-            pruned = [rec.to_dict() for rec in self._tasks.values()
-                      if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup and rec.task_id not in retained]
-            for task in pruned:
-                del self._tasks[task["task_id"]]
-                self._pruned_dependency_statuses[task["task_id"]] = TaskStatus(task["status"])
-            # Keep only outcomes still needed by remaining tasks, without retaining
-            # the pruned records or changing active tasks' dependency histories.
-            referenced = {dep_id for rec in self._tasks.values() for dep_id in rec.depends_on}
+            pruned = []
+            referenced, summaries = set(), set()
+            for rec in self._tasks.values():
+                if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup and rec.task_id not in retained:
+                    pruned.append(rec)
+                else:
+                    referenced.update(rec.depends_on)
+                    if (rec.cli_spec or {}).get("handoff_mode") != "none":
+                        summaries.update(rec.depends_on)
+            # Prepare the bounded results and cleanup snapshots before removing the source records.
+            handoffs = {
+                tid: entry for tid, entry in self._pruned_dependency_handoffs.items() if tid in summaries
+            }
+            for rec in pruned:
+                if rec.status == TaskStatus.COMPLETED and rec.task_id in summaries:
+                    handoffs[rec.task_id] = source_summary(rec, WorktreeManager.resolve_commit_id)
+            snapshots = [rec.to_dict() for rec in pruned]
+            for rec in pruned:
+                del self._tasks[rec.task_id]
+                self._pruned_dependency_statuses[rec.task_id] = rec.status
+            self._pruned_dependency_handoffs = handoffs
             self._pruned_dependency_statuses = {
                 task_id: status for task_id, status in self._pruned_dependency_statuses.items()
                 if task_id in referenced
             }
             self._save_state()
-            return pruned
+            return snapshots
 
     def cancel_task(self, task_id: str, reason: str = "explicit_cancel") -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
@@ -1858,7 +1900,7 @@ class TaskEngine:
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Cannot steer task {task_id} in terminal status {rec.status.value}"
             now = time.time()
-            msg = SteeringMessage(seq=rec.next_steer_seq, timestamp=now, instruction=instruction)
+            msg = SteeringMessage(seq=rec.next_steer_seq, timestamp=now, instruction=instruction, round=rec.rework_count + 1)
             rec.next_steer_seq += 1
             rec.steering_messages.append(msg)
             self._emit(
@@ -1982,7 +2024,7 @@ class TaskEngine:
                 rec.active_cli_round = {
                     key: previous[key] for key in (
                         "started_at", "coder_summary", "steering_instruction", "changed_files", "diff_stat", "usage",
-                        "checkpoint_ref", "snapshot", "process_exit_ok", "zero_diff",
+                        "checkpoint_ref", "snapshot", "process_exit_ok", "zero_diff", "upstream_handoff",
                     ) if key in previous
                 }
                 rec.active_cli_round["stage_finished_at"] = {
@@ -2073,7 +2115,7 @@ class TaskEngine:
             self._record_approval_resolution(res, now)
             res.approval = None
 
-            msg = SteeringMessage(seq=res.next_steer_seq, timestamp=now, instruction=note)
+            msg = SteeringMessage(res.next_steer_seq, now, note, "human" if trusted else "unknown", res.rework_count + 2)
             res.next_steer_seq += 1
             res.steering_messages.append(msg)
             res.rework_count += 1

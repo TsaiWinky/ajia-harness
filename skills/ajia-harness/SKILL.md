@@ -33,7 +33,7 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
 
 1. **Plan Phase (Align & Define Contract)**:
    - When the cause or affected paths need investigation, delegate that question to `start_cli_task(role="researcher", repo_root=..., prompt=...)`. Read `task.final_message` from `wait_cli_task`. It contains the finding, file references, suggested edit boundaries, checks and open questions. Trust the researcher's cited evidence without re-reading every cited file; only spot-check a file if the report flags an unverified hypothesis or ambiguity.
-   - For a requested implementation, pass the relevant findings, acceptance checks and confirmed path boundaries to the coder. `depends_on` controls execution order. Dispatch the coder directly when the goal and scope are clear.
+   - When the downstream goal and path boundaries are known, queue the coder as soon as the upstream task ID is available. Put the ID in `depends_on`. On start, the worker and its background reviewer receive the same bounded, read-only summary of each direct dependency's delivered round. Use `handoff_mode="none"` when only execution order matters. Put this task's own checks in `acceptance_criteria`; its path and command contracts still belong to this dispatch.
    - Compile a structured **Build Contract** when calling `start_cli_task`:
      - `prompt`: State the change and its acceptance checks in a few sentences for routine work. Reference tracked design files, examples and repository instructions by path. Include essential details from chat or unavailable mockups directly. Put paths and commands in their contract fields once. Keep complex requirements as detailed as needed.
      - `repo_root`: **Absolute path** of the target Git repository.

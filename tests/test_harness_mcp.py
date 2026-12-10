@@ -454,7 +454,7 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
         "    print(json.dumps({'type': 'result', 'result': 'app.txt:1 has v0'}), flush=True)\n"
         "    sys.exit(0)\n"
         "if 'resume' not in args:\n"
-        "    assert 'Research finding: app.txt:1 has v0' in args[-1]\n"
+        "    assert '[UPSTREAM HANDOFF' in args[-1] and 'app.txt:1 has v0' in args[-1]\n"
         "    (cwd / 'app.txt').write_text('v1\\n', encoding='utf-8')\n"
         "else:\n"
         "    assert 'apply v2-reworked' in args[-1]\n"
@@ -513,14 +513,11 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
                     assert not started.is_error
                     receipt = json.loads(started.content[0].text)["task"]
                     assert receipt["role"] == "researcher" and receipt["agent"] == "codex"
-                    waited = await session.call_tool("wait_cli_task", {"task_id": receipt["task_id"], "timeout_sec": 10})
-                    report = json.loads(waited.content[0].text)["task"]
-                    assert report["status"] == "completed" and report["final_message"] == "app.txt:1 has v0"
-                    assert "approval" not in report
                     res = await session.call_tool(
                         "start_cli_task",
                         {
-                            "prompt": "Update the value. Research finding: " + report["final_message"],
+                            "prompt": "Update the value from the research.",
+                            "depends_on": [receipt["task_id"]],
                             "repo_root": str(repo),
                             "sandbox": "workspace-write",
                             "auto_review": False,
@@ -529,6 +526,10 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
                     payload = json.loads(res.content[0].text)
                     assert not res.is_error
                     task_id_holder.append(payload["task"]["task_id"])
+                    waited = await session.call_tool("wait_cli_task", {"task_id": receipt["task_id"], "timeout_sec": 10})
+                    report = json.loads(waited.content[0].text)["task"]
+                    assert report["status"] == "completed" and report["final_message"] == "app.txt:1 has v0"
+                    assert "approval" not in report
 
         # Run session 1 and disconnect completely (MCP stdio process exits)
         anyio.run(_session_1)

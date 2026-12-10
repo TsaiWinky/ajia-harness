@@ -334,7 +334,11 @@ def test_trusted_transports_return_while_worker_is_reviewing(gates, monkeypatch,
 @pytest.mark.parametrize("tampered", [False, True])
 def test_continuation_survives_restart_and_rechecks_snapshot_on_worker(gates, monkeypatch, tampered):
     g = gates
-    tid, wt = g.start("daemon.py")
+    upstream = g.engine.start_cli_task("research", str(g.repo))["task_id"]
+    g.engine.complete_cli_task(upstream, "prior finding")
+    tid, wt = g.start("daemon.py", depends_on=[upstream])
+    handoff = g.engine.get_task(tid)["active_round_upstream_handoff"]
+    assert handoff["sources"][0]["final_message"] == "prior finding"
     g.gate(tid, wt)
     aid = g.wait(tid)["approval"]["approval_id"]
     monkeypatch.setattr(g.dispatcher, "poll_and_dispatch", lambda: 0)
@@ -358,6 +362,8 @@ def test_continuation_survives_restart_and_rechecks_snapshot_on_worker(gates, mo
             assert not g.trace.exists()
         else:
             assert result["task"]["ai_review"]["verdict"] == "approve"
+            assert handoff["text"] in review.call_args.args[1][-1]
+        assert result["task"]["rounds"][0]["upstream_handoff"] == handoff
         assert result["task"]["rounds"][0]["coder_summary"] == "coder summary"
     finally:
         worker.shutdown()

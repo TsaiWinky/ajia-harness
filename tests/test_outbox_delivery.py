@@ -232,7 +232,8 @@ def test_worker_reaps_child_before_deregistering_on_storage_error(harness, tmp_p
 
 def test_binding_and_internal_http_authorization(harness):
     args = {"prompt": "edit", "repo_root": ".", "depends_on": ["dependent"], "sandbox": "workspace-write",
-            "review_policy": {"auto_merge": False}, "allowed_paths": ["module.py"], "forbidden_paths": ["web/"]}
+            "review_policy": {"auto_merge": False}, "allowed_paths": ["module.py"], "forbidden_paths": ["web/"],
+            "handoff_mode": "summary", "acceptance_criteria": ["Check compatibility"]}
     ticket_request = harness.ticket_request(args)
     browser_session = harness.state.create_session()
     for headers in ({}, {"X-Approval-Token": "approver"}, {"Cookie": f"approval_session={browser_session}"}):
@@ -246,7 +247,8 @@ def test_binding_and_internal_http_authorization(harness):
     ticket = harness.ticket(args)
     payload = dict(args, origin_conversation_id="A", origin_binding_ticket=ticket)
     for changes in ({"origin_binding_ticket": "fake"}, {"origin_conversation_id": "B"},
-                    {"prompt": "different"}, {"allowed_paths": ["web/"]}, {"max_runtime_sec": 1234}):
+                    {"prompt": "different"}, {"allowed_paths": ["web/"]}, {"max_runtime_sec": 1234},
+                    {"handoff_mode": "none"}, {"acceptance_criteria": []}):
         code, response = harness.post("/cli-tasks", payload | changes)
         assert code == 400 and "binding ticket" in response["error"].lower()
     assert harness.engine.list_tasks() == []
@@ -260,6 +262,7 @@ def test_binding_and_internal_http_authorization(harness):
     stored, = harness.snapshot()["tasks"]
     assert (stored["origin_conversation_id"], stored["origin_host_scope"]) == ("A", harness.state.origin_host_scope)
     assert stored["cli_spec"]["allowed_paths"] == ["module.py"]
+    assert stored["cli_spec"]["handoff_mode"] == "summary" and stored["cli_spec"]["acceptance_criteria"] == args["acceptance_criteria"]
     assert stored["depends_on"] == ["dependent"]
     assert ticket not in harness.path.read_text()
     assert harness.state.dispatcher.poll_and_dispatch.call_count == 1

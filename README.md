@@ -102,6 +102,12 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 安装并启用后，首次使用会自动初始化独立 Python 环境并拉起本机守护进程，无需手动配置。直接在 Antigravity 侧边栏打开 **Ajia Harness**，或在对话中让 Agent 派发调研 / 编码 / 审查任务即可。
 
+### 预派有依赖的任务
+
+先用 `start_cli_task` 派 A。拿到回执中的 `task_id` 后即可派 B，把这个 ID 放进 B 的 `depends_on`。所有直接依赖完成后，B 的执行者会收到上游摘要，包含交付轮次、最终说明，以及写任务可用的提交号和验证证据。该轮若触发后台审查，审查者会收到相同的摘要。B 的 `acceptance_criteria` 用来列出本单验收项。仅需要执行顺序时，传 `handoff_mode: "none"`。
+
+用 `get_cli_task(task_id=B.task_id, detail="full")` 可回查交接原文。B 执行中看 `active_round_upstream_handoff.text`，该轮结束后看 `rounds[].upstream_handoff.text`。
+
 ### 要求人工确认后再合并
 
 默认 `coder` 会自动审查并合并低风险改动。如果希望某个任务在合并前**必须由你亲自点头**，派单时传 `auto_review: false`：

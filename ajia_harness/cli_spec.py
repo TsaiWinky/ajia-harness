@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
+from .handoff import handoff_options
 from .paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
 from .platform_support import start_isolated_process
 from .review_policy import authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict
@@ -126,8 +127,14 @@ def resolve_cli_spec(
     allowed_paths: list[str] | None = None,
     forbidden_paths: list[str] | None = None,
     verify_commands: list[Any] | None = None,
+    handoff_mode: str | None = None,
+    acceptance_criteria: list[str] | None = None,
 ) -> tuple[bool, dict[str, Any] | str]:
     """Resolve role defaults + explicit overrides into a normalized cli_spec."""
+    try:
+        handoff = handoff_options(handoff_mode, acceptance_criteria)
+    except ValueError as exc:
+        return False, str(exc)
     roles, agents, policy_file = _load_cli_config(roles_file)
     disabled_agents = _disabled_agents(agents)
     preset: dict[str, Any] = {}
@@ -216,6 +223,7 @@ def resolve_cli_spec(
             return False, auth_err
 
     spec: dict[str, Any] = {
+        **handoff,
         "role": role,
         "agent": resolved_agent,
         "prompt": full_prompt,
@@ -540,6 +548,11 @@ def build_effective_prompt(
     allowed = policy.get("allowed_paths")
     forbidden = policy.get("forbidden_paths")
     lines = [base_prompt]
+    if spec.get("acceptance_criteria"):
+        lines.extend(["", "[ACCEPTANCE CRITERIA / 本单验收项]", json.dumps(spec["acceptance_criteria"], ensure_ascii=False)])
+    upstream = (task.get("active_round_upstream_handoff") or {}).get("text")
+    if upstream:
+        lines.extend(["", upstream])
     subject = (
         resolve_commit_subject(task.get("label"), task.get("task_id"))
         if spec.get("sandbox") == "workspace-write" else None

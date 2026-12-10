@@ -102,6 +102,12 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 On first launch, the plugin automatically bootstraps an isolated Python environment and starts its localhost daemon. Open **Ajia Harness** from the Antigravity sidebar or ask your agent to dispatch a research, coding, or review task.
 
+### Queue dependent tasks
+
+Dispatch A with `start_cli_task`, then put the returned task ID in B's `depends_on`. Once all direct dependencies complete, B's worker receives a summary of the delivered rounds, including reports and any applicable merge commits and verification evidence. If B triggers a background review, the reviewer receives the same summary. Use `acceptance_criteria` for B's own checks and `handoff_mode: "none"` for ordering alone.
+
+Call `get_cli_task(task_id=B.task_id, detail="full")` to inspect the exact handoff text. Read `active_round_upstream_handoff.text` while B is running or `rounds[].upstream_handoff.text` after the round ends.
+
 ### Require Human Approval Before Merge
 
 By default, `coder` runs automatic review and can merge eligible low-risk edits. Pass `auto_review: false` to always review and approve manually:
