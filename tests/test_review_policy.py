@@ -1250,12 +1250,25 @@ def test_policy(v, changes, count, decision, reason):
     assert reason in result["escalation_reason"]
 
 
-@pytest.mark.parametrize("path", DEFAULT_REVIEW_POLICY["protected_paths"][:7] +
-                         [".github/workflows/test.yml", "secret.pem", "keys/private.key", ".env.local", "app/.env"])
+@pytest.mark.parametrize("path", [
+    "ajia_harness/review_policy.py", "ajia_harness/cli_orchestrator.py", "ajia_harness/task_engine.py",
+    "ajia_harness/daemon.py", "ajia_harness/server.py", "ajia_harness/worktree_manager.py",
+    "ajia_harness/cli_spec.py", "ajia_harness/handoff.py", "ajia_harness/lifecycle_hooks.py",
+    "ajia_harness/platform_support.py", ".github/workflows/test.yml", "secret.pem", "keys/private.key",
+    ".env.local", "app/.env",
+])
 def test_protected_paths(path):
-    result = evaluate_review_policy(verdict(), {"changed_files": [path]}, 0, DEFAULT_REVIEW_POLICY)
+    result = evaluate_review_policy(verdict(), {"changed_files": [path]}, 0, {})
     assert result["decision"] == "escalated"
-    assert "受保护" in result["escalation_reason"]
+    assert f"命中受保护路径：{path}" in result["escalation_reason"]
+
+
+@pytest.mark.parametrize("path", ["server.py", "daemon.py", "app/server.py", "workers/daemon.py"])
+def test_other_project_entry_points_pass_protected_path_gate(path):
+    policy = load_review_policy(Path(__file__).resolve().parents[1] / "agents.json")
+    result = evaluate_review_policy(verdict(test_audit_passed=True), {"changed_files": [path]}, 0, policy,
+                                    host_verification={"all_passed": True})
+    assert result["decision"] == "auto_approved"
 
 
 def test_full_diff_fallback_and_override():
@@ -1646,10 +1659,12 @@ def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
 def test_p0_protected_paths_cannot_be_cleared_and_preempt_host_verify(running_review_task, monkeypatch):
     # Overrides cannot strip base protected_paths
     pol = load_review_policy(overrides={"protected_paths": ["custom_secret.txt"]})
-    assert "daemon.py" in pol["protected_paths"] and "custom_secret.txt" in pol["protected_paths"]
+    path = "ajia_harness/daemon.py"
+    assert {path, "custom_secret.txt"} <= set(pol["protected_paths"])
 
     engine, dispatcher, tid, repo, wt = running_review_task
-    (wt / "daemon.py").write_text("# modified protected file\n")
+    (wt / path).parent.mkdir()
+    (wt / path).write_text("# modified protected file\n")
     before = WorktreeManager.inspect_changes(wt)
     host_verify = Mock(side_effect=AssertionError("命中受保护路径时不得先执行宿主机验证"))
     reviewer = Mock(side_effect=AssertionError("命中受保护路径时不得启动 reviewer"))
@@ -1661,7 +1676,7 @@ def test_p0_protected_paths_cannot_be_cleared_and_preempt_host_verify(running_re
     task = engine.get_task(tid)
     assert task["status"] == "waiting_for_approval"
     assert task["ai_review"]["decision"] == "escalated"
-    assert "daemon.py" in task["ai_review"]["escalation_reason"]
+    assert path in task["ai_review"]["escalation_reason"]
     assert not host_verify.called and not reviewer.called
 
 
@@ -1678,7 +1693,7 @@ def test_additive_path_policy_through_all_layers(tmp_path):
                                 forbidden_paths=["task/", "contract/"])
     assert ok
     policy = spec["review_policy"]
-    assert {"server.py", "private.txt"} <= set(policy["protected_paths"])
+    assert {"ajia_harness/server.py", "private.txt"} <= set(policy["protected_paths"])
     assert policy["forbidden_paths"] == ["global/", "role/", "task/", "contract/"]
 
 

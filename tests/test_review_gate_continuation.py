@@ -23,6 +23,8 @@ from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
 from ajia_harness.task_engine import TaskEngine, TaskStatus
 from test_approval_api import in_memory_requests
 
+PROTECTED_DAEMON_PATH = "ajia_harness/daemon.py"
+
 
 def verdict(decision):
     return json.dumps(dict(verdict=decision, risk_level="low", tests_passed=True,
@@ -100,7 +102,8 @@ def approve_reviewer(*args, reviewer=False, **kwargs):
 @pytest.mark.parametrize("first", ["approve", "rework", "verify_failure"])
 def test_allowed_protected_source_runs_all_gates_and_still_needs_final_approval(gates, monkeypatch, first):
     g = gates
-    tid, wt = g.start("server.py", allowed_paths=["server.py"])
+    path = "ajia_harness/server.py"
+    tid, wt = g.start(path, allowed_paths=[path])
     g.dispatcher.hook_runner.register("on_before_review", lambda _: g.trace.open("a").write("hook\n"))
     preflight = Mock(return_value=None)
     monkeypatch.setattr(WorktreeManager, "preflight_commit", preflight)
@@ -133,12 +136,12 @@ def test_allowed_protected_source_runs_all_gates_and_still_needs_final_approval(
     assert checked["ai_review"]["verdict"] == "approve"
     assert checked["ai_review"]["host_verification"]["all_passed"]
     assert checked["rounds"][-1]["prechecks"]["all_passed"]
-    assert "server.py" in checked["ai_review"]["escalation_reason"]
-    assert not (g.repo / "server.py").exists()
+    assert path in checked["ai_review"]["escalation_reason"]
+    assert not (g.repo / path).exists()
 
 
 @pytest.mark.parametrize("path, allowed", [
-    ("daemon.py", None), (".env.local", [".env*"]), ("private/service.key", ["private/"]),
+    (PROTECTED_DAEMON_PATH, None), (".env.local", [".env*"]), ("private/service.key", ["private/"]),
     ("agents.json", ["agents.json"]), (".github/workflows/ci.yml", [".github/"]),
     (".githooks/commit-msg", [".githooks/"]), ("runtime/settings", ["runtime/"]),
 ])
@@ -163,7 +166,7 @@ def test_sensitive_paths_block_all_execution_even_if_listed(gates, monkeypatch, 
 
 def test_continuation_is_trusted_snapshot_bound_and_gets_a_new_approval(gates, monkeypatch):
     g = gates
-    tid, wt = g.start("daemon.py")
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
     monkeypatch.setattr(g.dispatcher, "_execute_cli_subprocess", approve_reviewer)
     g.gate(tid, wt)
     before = g.wait(tid)
@@ -171,10 +174,10 @@ def test_continuation_is_trusted_snapshot_bound_and_gets_a_new_approval(gates, m
     aid = approval["approval_id"]
     assert not g.dispatcher.resolve_approval(tid, aid, "continue_review", "model", False)[0]
     assert not g.dispatcher.resolve_approval(tid, aid, "approve", "human", True)[0]
-    (wt / "daemon.py").write_text("tampered\n")
+    (wt / PROTECTED_DAEMON_PATH).write_text("tampered\n")
     ok, message = g.dispatcher.resolve_approval(tid, aid, "continue_review", "human", True)
     assert not ok and "快照不一致" in message
-    (wt / "daemon.py").write_text("change\n")
+    (wt / PROTECTED_DAEMON_PATH).write_text("change\n")
     ok, accepted = g.dispatcher.resolve_approval(tid, aid, "continue_review", "human", True)
     assert ok and accepted["approval"]["status"] == "continued"
     checked = g.wait(tid)
@@ -186,25 +189,25 @@ def test_continuation_is_trusted_snapshot_bound_and_gets_a_new_approval(gates, m
     assert checked["rounds"][0]["checkpoint_ref"] == before["rounds"][0]["checkpoint_ref"]
     authorization = next(event["data"] for event in checked["events"] if event["event_type"] == "review_gate_authorized")
     assert authorization == dict(approval_id=aid, source="human", trusted=True, snapshot=approval["snapshot"],
-                                 gates=["path:daemon.py"], missing_gates=approval["missing_gates"])
+                                 gates=[f"path:{PROTECTED_DAEMON_PATH}"], missing_gates=approval["missing_gates"])
     assert not g.dispatcher.resolve_approval(tid, aid, "approve", "human", True, confirm_skip_review=True)[0]
     assert not g.dispatcher.resolve_approval(tid, checked["approval"]["approval_id"], "continue_review", "human", True)[0]
-    assert not (g.repo / "daemon.py").exists()
+    assert not (g.repo / PROTECTED_DAEMON_PATH).exists()
     assert g.dispatcher.resolve_approval(tid, checked["approval"]["approval_id"], "approve", "human", True)[0]
-    assert (g.repo / "daemon.py").read_text() == "change\n"
+    assert (g.repo / PROTECTED_DAEMON_PATH).read_text() == "change\n"
 
 
 @pytest.mark.parametrize("new_sensitive", [False, True])
 def test_rework_keeps_existing_grant_but_needs_one_for_new_sensitive_file(gates, monkeypatch, new_sensitive):
     g = gates
-    tid, wt = g.start("daemon.py")
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
     calls = []
 
     def execute(*args, reviewer=False, **kwargs):
         calls.append("reviewer" if reviewer else "coder")
         if reviewer:
             return verdict("rework" if calls == ["reviewer"] else "approve")
-        (wt / "daemon.py").write_text("fixed\n")
+        (wt / PROTECTED_DAEMON_PATH).write_text("fixed\n")
         if new_sensitive:
             (wt / ".env").write_text("dummy\n")
         return "fixed"
@@ -224,11 +227,11 @@ def test_rework_keeps_existing_grant_but_needs_one_for_new_sensitive_file(gates,
 
 @pytest.mark.parametrize("options", [
     {"auto_review": False, "verifies": False},
-    {"allowed_paths": ["result.txt"]}, {"forbidden_paths": ["daemon.py"]},
+    {"allowed_paths": ["result.txt"]}, {"forbidden_paths": [PROTECTED_DAEMON_PATH]},
 ])
 def test_manual_only_and_contract_violations_cannot_be_continued(gates, options):
     g = gates
-    tid, wt = g.start("daemon.py", **options)
+    tid, wt = g.start(PROTECTED_DAEMON_PATH, **options)
     g.gate(tid, wt)
     approval = g.wait(tid)["approval"]
     assert not approval["can_continue_review"]
@@ -336,7 +339,7 @@ def test_continuation_survives_restart_and_rechecks_snapshot_on_worker(gates, mo
     g = gates
     upstream = g.engine.start_cli_task("research", str(g.repo))["task_id"]
     g.engine.complete_cli_task(upstream, "prior finding")
-    tid, wt = g.start("daemon.py", depends_on=[upstream])
+    tid, wt = g.start(PROTECTED_DAEMON_PATH, depends_on=[upstream])
     handoff = g.engine.get_task(tid)["active_round_upstream_handoff"]
     assert handoff["sources"][0]["final_message"] == "prior finding"
     g.gate(tid, wt)
@@ -352,7 +355,7 @@ def test_continuation_survives_restart_and_rechecks_snapshot_on_worker(gates, mo
     monkeypatch.setattr(worker, "_execute_cli_subprocess", review)
     try:
         if tampered:
-            (wt / "daemon.py").write_text("tampered after authorization")
+            (wt / PROTECTED_DAEMON_PATH).write_text("tampered after authorization")
         assert worker.poll_and_dispatch() == 1
         ok, result = restarted.wait_for_task(tid, timeout_sec=5)
         assert ok and not result["timed_out"]
@@ -372,7 +375,7 @@ def test_continuation_survives_restart_and_rechecks_snapshot_on_worker(gates, mo
 
 def test_existing_blocked_approval_gains_continuation_after_upgrade(gates):
     g = gates
-    tid, wt = g.start("daemon.py")
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
     g.gate(tid, wt)
     state = json.loads(g.state_file.read_text())
     approval = state["tasks"][0]["approval"]
@@ -382,7 +385,7 @@ def test_existing_blocked_approval_gains_continuation_after_upgrade(gates):
     reloaded = TaskEngine("test", state_file=g.state_file).get_task(tid)["approval"]
     assert reloaded["approval_id"] == approval["approval_id"]
     assert reloaded["review_bypassed"] and reloaded["can_continue_review"]
-    assert reloaded["review_gate_blocks"] == ["path:daemon.py"]
+    assert reloaded["review_gate_blocks"] == [f"path:{PROTECTED_DAEMON_PATH}"]
 
 
 def test_cancellation_of_continued_review_keeps_the_original_checkpoint(gates, monkeypatch):
@@ -414,7 +417,7 @@ def test_cancellation_of_continued_review_keeps_the_original_checkpoint(gates, m
 
 def test_skip_requires_confirmation_for_quick_api_and_native_form(gates, monkeypatch):
     g = gates
-    tid, wt = g.start("daemon.py")
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
     g.gate(tid, wt)
     aid = g.wait(tid)["approval"]["approval_id"]
     request = in_memory_requests(daemon.DaemonState(g.engine, g.dispatcher, Mock(), "127.0.0.1", 0))
@@ -425,14 +428,14 @@ def test_skip_requires_confirmation_for_quick_api_and_native_form(gates, monkeyp
     assert request("POST", "/api/approve", json.dumps(args).encode())[0] == 400
     code, _, page = request("POST", "/approve-form", urlencode(args).encode())
     assert code == 200 and "确认跳过审查直接合并" in page.decode()
-    assert not (g.repo / "daemon.py").exists()
+    assert not (g.repo / PROTECTED_DAEMON_PATH).exists()
     assert request("POST", "/approve-form", urlencode(args | {"confirm_skip_review": aid}).encode())[0] == 200
-    assert (g.repo / "daemon.py").exists()
+    assert (g.repo / PROTECTED_DAEMON_PATH).exists()
 
 
 def test_continuation_handover_waits_for_previous_worker_to_retire(gates, monkeypatch):
     g = gates
-    tid, wt = g.start("daemon.py")
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
     worker_finishing, release = threading.Event(), threading.Event()
     run_gate = g.dispatcher._run_reviewer_and_gate
     coder = Mock(return_value="coder summary")

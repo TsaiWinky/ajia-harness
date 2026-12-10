@@ -506,7 +506,9 @@ def test_hook_added_protected_file_skips_prechecks(harness, monkeypatch):
     task_id = start()
 
     def add_protected_file(task):
-        (Path(task["worktree_path"]) / "review_policy.py").write_text("invalid (")
+        path = Path(task["worktree_path"]) / "ajia_harness/review_policy.py"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("invalid (")
 
     dispatcher.hook_runner.register("on_before_review", add_protected_file)
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", lambda *args: None)
