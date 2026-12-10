@@ -13,7 +13,9 @@ from typing import Any, Callable
 from .handoff import handoff_options
 from .paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
 from .platform_support import start_isolated_process
-from .review_policy import authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict
+from .review_policy import (
+    _trusted_config_paths, authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict,
+)
 
 DEFAULT_ROLES_FILE = resolve_roles_file()
 DEFAULT_WORKTREE_ROOT = get_runtime_dir() / "worktrees"
@@ -46,11 +48,10 @@ def _read_cli_config(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
-def _load_cli_config(roles_file: Path | None) -> tuple[dict, dict, Path]:
-    path = resolve_roles_file(roles_file)
-    bundled = BASE_DIR / "agents.json"
+def _load_cli_config(roles_file: Path | None) -> tuple[dict, dict]:
+    *inherited, path = _trusted_config_paths(roles_file)
     config = _read_cli_config(path)
-    defaults = (config if path == bundled else _read_cli_config(bundled)) or {}
+    defaults = (_read_cli_config(inherited[0]) or {}) if inherited else {}
     default_roles = _object(defaults.get("roles"))
     agents = _object(defaults.get("agents"))
     roles = {}
@@ -58,23 +59,19 @@ def _load_cli_config(roles_file: Path | None) -> tuple[dict, dict, Path]:
         agent_overrides = config.get("agents")
         if isinstance(agent_overrides, dict):
             agents = {**agents, **agent_overrides}
-        # An agent-only override inherits role presets and the trusted review policy.
-        inherits_roles = isinstance(agent_overrides, dict) and "roles" not in config
-        presets = config.get("roles", default_roles if inherits_roles else {})
+        presets = config.get("roles", default_roles)
         if isinstance(presets, dict):
             roles = presets.copy()
             for name in ("reviewer", "researcher"):
                 preset = roles.get(name, default_roles.get(name))
                 if isinstance(preset, dict):
                     roles[name] = {**preset, "sandbox": "read-only", "allow_sandbox_override": False}
-        if inherits_roles and "review_policy" not in config:
-            path = bundled
-    return roles, agents, path
+    return roles, agents
 
 
 def load_roles(roles_file: Path | None = None) -> dict[str, dict[str, Any]]:
     """Load role presets including disabled roles."""
-    roles, _, _ = _load_cli_config(roles_file)
+    roles, _ = _load_cli_config(roles_file)
     return roles
 
 
@@ -100,12 +97,12 @@ def available_cli_roles(roles: dict, disabled_agents: set[str]) -> dict:
 
 
 def cli_roles_payload(*, full: bool = False) -> dict[str, Any]:
-    roles, agents, policy_file = _load_cli_config(None)
+    roles, agents = _load_cli_config(None)
     disabled_agents = _disabled_agents(agents)
     payload = {
         "roles": roles if full else available_cli_roles(roles, disabled_agents),
         "disabled_agents": sorted(disabled_agents),
-        "review_policy": load_review_policy(policy_file),
+        "review_policy": load_review_policy(),
     }
     if full:
         payload["agents"] = agents
@@ -135,7 +132,7 @@ def resolve_cli_spec(
         handoff = handoff_options(handoff_mode, acceptance_criteria)
     except ValueError as exc:
         return False, str(exc)
-    roles, agents, policy_file = _load_cli_config(roles_file)
+    roles, agents = _load_cli_config(roles_file)
     disabled_agents = _disabled_agents(agents)
     preset: dict[str, Any] = {}
     if role:
@@ -214,11 +211,11 @@ def resolve_cli_spec(
                 for cmd in rp_verify
             ):
                 return False, "Invalid verify_commands: must be a list of non-empty commands"
-            ok_auth, auth_err = authorize_verify_commands(rp_verify, repo_root, roles_file=policy_file, role=role)
+            ok_auth, auth_err = authorize_verify_commands(rp_verify, repo_root, roles_file=roles_file, role=role)
             if not ok_auth:
                 return False, auth_err
     if verify_commands is not None:
-        ok_auth, auth_err = authorize_verify_commands(verify_commands, repo_root, roles_file=policy_file, role=role)
+        ok_auth, auth_err = authorize_verify_commands(verify_commands, repo_root, roles_file=roles_file, role=role)
         if not ok_auth:
             return False, auth_err
 
@@ -242,11 +239,11 @@ def resolve_cli_spec(
 
     if resolved_sandbox == "workspace-write":
         with_auto_review = auto_review if auto_review is not None else preset.get("auto_review", False)
-        policy_overrides = merge_review_policies(preset.get("review_policy"), review_policy, _build_contract(spec))
+        policy_overrides = merge_review_policies(review_policy, _build_contract(spec))
         if with_auto_review:
             spec["auto_review"] = True
-        if with_auto_review or policy_overrides:
-            spec["review_policy"] = load_review_policy(policy_file, policy_overrides, role=role)
+        if with_auto_review or preset.get("review_policy") or policy_overrides:
+            spec["review_policy"] = load_review_policy(roles_file, policy_overrides, role=role)
     return True, spec
 
 

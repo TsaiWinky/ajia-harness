@@ -11,10 +11,10 @@ from mcp import ClientSession
 
 from test_approval_api import in_memory_requests
 from ajia_harness import daemon, server
-from ajia_harness.cli_spec import load_roles, resolve_cli_spec
+from ajia_harness.cli_spec import cli_roles_payload, load_roles, resolve_cli_spec
 from ajia_harness.model_view import summarize_tool_result
 from ajia_harness.paths import BASE_DIR
-from ajia_harness.review_policy import load_review_policy
+from ajia_harness.review_policy import load_review_policy, resolve_verify_commands
 from ajia_harness.task_engine import TaskEngine
 
 
@@ -38,6 +38,36 @@ def test_agent_only_plugin_config_inherits_roles_and_policy(plugin_config, flag)
         assert resolve_cli_spec("edit", root, **options) == (False, "Agent 'claude' is disabled")
     ok, spec = resolve_cli_spec("edit", root, role="coder")
     assert ok and spec["review_policy"] == load_review_policy(bundled)
+
+
+@pytest.mark.parametrize("agents", [{}, {"agents": {"claude": {"enabled": False}}}])
+def test_partial_plugin_review_policy_inherits_bundled_defaults(plugin_config, agents):
+    repo = str(plugin_config.parent)
+    commands = [["pytest", "-q"]]
+    plugin_config.write_text(json.dumps({
+        **agents, "review_policy": {"repo_verify_commands": {repo: commands}},
+    }))
+
+    payload = cli_roles_payload(full=True)
+    assert payload["roles"] == load_roles(BASE_DIR / "agents.json")
+    if agents:
+        assert payload["agents"]["claude"] == {"enabled": False}
+        assert payload["disabled_agents"] == ["claude"]
+        assert resolve_cli_spec("edit", repo, role="claude_coder") == (False, "Agent 'claude' is disabled")
+
+    ok, spec = resolve_cli_spec("edit", repo, role="coder", verify_commands=commands)
+    assert ok, spec
+    for policy in (payload["review_policy"], spec["review_policy"]):
+        assert policy["max_diff_lines"] == 800
+        assert "ajia_harness/" in policy["protected_paths"]
+        assert policy["repo_verify_commands"][repo] == commands
+        assert resolve_verify_commands(policy, repo, role="coder") == commands
+
+
+def test_repo_prechecks_only_plugin_config_inherits_roles(plugin_config):
+    plugin_config.write_text(json.dumps({"repo_prechecks": {str(plugin_config.parent): []}}))
+
+    assert load_roles() == load_roles(BASE_DIR / "agents.json")
 
 
 @pytest.mark.parametrize("flag", [{"enabled": False}, {"disabled": True}])

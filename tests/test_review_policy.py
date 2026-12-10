@@ -17,13 +17,16 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ajia_harness import paths
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager, resolve_cli_spec
+from ajia_harness.cli_spec import load_roles
 from ajia_harness.daemon import DaemonTaskEngine
 from ajia_harness.platform_support import start_isolated_process, terminate_process_group
 from ajia_harness.task_engine import TaskEngine
 from ajia_harness.review_policy import (DEFAULT_REVIEW_POLICY, STALE_HOST_VERIFICATION_REASON,
                            build_reviewer_prompt, evaluate_review_policy,
-                           load_review_policy, parse_reviewer_verdict, resolve_verify_commands,
+                           load_review_policy, load_trusted_prechecks, load_trusted_verify_commands,
+                           parse_reviewer_verdict, resolve_verify_commands,
                            run_host_verifications)
 
 
@@ -1299,6 +1302,69 @@ def test_load_and_resolve(tmp_path, monkeypatch):
         "steering_messages": [{"instruction": "修复"}]}, {"changed_files": ["x"], "diff_stat": "统计", "diff_preview": "补丁"}, policy)
     assert all(word in prompt for word in ["需求", "修复", "统计", "补丁", "只读", "```json"])
     assert "coder总结" not in prompt and "总结" not in prompt
+
+
+@pytest.fixture
+def layered_trusted_config(tmp_path, monkeypatch):
+    bundled = tmp_path / "bundled"
+    plugin = tmp_path / "plugin"
+    bundled.mkdir()
+    plugin.mkdir()
+    repo = str(tmp_path / "repo")
+    (bundled / "agents.json").write_text(json.dumps({
+        "review_policy": {"max_diff_lines": 800, "repo_verify_commands": {repo: [["pytest"]]}},
+        "roles": {"coder": {
+            "sandbox": "workspace-write", "auto_review": True, "verify_commands": [["pytest", "tests"]],
+            "review_policy": {"max_diff_lines": 750, "protected_paths": ["bundled-role/"]},
+        }},
+        "prechecks": [{"name": "bundled global", "match": ["*.py"], "command": ["python", "-V"]}],
+        "repo_prechecks": {repo: [{"name": "bundled repo", "match": ["*.py"], "command": ["python", "-V"]}]},
+    }))
+    monkeypatch.setattr(paths, "BASE_DIR", bundled)
+    monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(plugin))
+    monkeypatch.delenv("CLI_ROLES_FILE", raising=False)
+    return plugin / "agents.json", repo
+
+
+def test_plugin_review_policy_layers_over_inherited_role(layered_trusted_config):
+    config, repo = layered_trusted_config
+    command = ["pytest", "-q"]
+    plugin = {"review_policy": {"max_diff_lines": 700, "repo_verify_commands": {repo: [command]}}}
+    config.write_text(json.dumps(plugin))
+
+    assert load_trusted_verify_commands(repo, role="coder") == [["pytest"], ["pytest", "tests"], command]
+    ok, spec = resolve_cli_spec("edit", repo, role="coder")
+    assert ok, spec
+    assert spec["review_policy"]["max_diff_lines"] == 700
+    assert "bundled-role/" in spec["review_policy"]["protected_paths"]
+
+    config.write_text(json.dumps({**plugin, "roles": {}}))
+    assert load_trusted_verify_commands(repo, role="coder") == [["pytest"], command]
+    assert "bundled-role/" not in load_review_policy(role="coder")["protected_paths"]
+
+
+@pytest.mark.parametrize("source", ["implicit", "argument", "environment"])
+def test_trusted_config_inheritance_depends_on_source(layered_trusted_config, monkeypatch, source):
+    config, repo = layered_trusted_config
+    plugin = {"agents": {"claude": {"enabled": False}}, "review_policy": {"max_changed_files": 3}}
+    options = {}
+    if source == "argument":
+        options["roles_file"] = config
+    elif source == "environment":
+        monkeypatch.setenv("CLI_ROLES_FILE", str(config))
+    implicit = source == "implicit"
+    bundled_prechecks = ["bundled global", "bundled repo"] if implicit else []
+
+    config.write_text(json.dumps(plugin))
+    assert set(load_roles(**options)) == ({"coder"} if implicit else set())
+    assert load_review_policy(**options)["max_diff_lines"] == (800 if implicit else DEFAULT_REVIEW_POLICY["max_diff_lines"])
+    assert load_review_policy(**options)["max_changed_files"] == 3
+    assert load_trusted_verify_commands(repo, **options) == ([["pytest"]] if implicit else [])
+    assert [rule["name"] for rule in load_trusted_prechecks(repo, **options)] == bundled_prechecks
+
+    plugin["repo_prechecks"] = {repo: [{"name": "plugin repo", "match": ["*.py"], "command": ["python", "-V"]}]}
+    config.write_text(json.dumps(plugin))
+    assert [rule["name"] for rule in load_trusted_prechecks(repo, **options)] == [*bundled_prechecks, "plugin repo"]
 
 
 def test_task_cannot_relax_trusted_manual_merge_gate(tmp_path):

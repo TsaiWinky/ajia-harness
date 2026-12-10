@@ -126,6 +126,8 @@ def test_upgrade_persistent_roles_keeps_customizations_and_read_only_defaults(tm
         assert not ok and "read-only" in error
     assert path.read_text() == saved
     path.write_text("{}")
+    assert set(load_roles()) == set(load_roles(BASE_DIR / "agents.json"))
+    path.write_text('{"roles": {}}')
     assert set(load_roles()) == {"researcher", "reviewer"}
 
 

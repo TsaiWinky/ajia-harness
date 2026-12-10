@@ -10,6 +10,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from . import paths
 from .diff_parser import parse_unified_diff
 from .platform_support import start_isolated_process, terminate_process_group
 
@@ -107,21 +108,24 @@ def merge_review_policies(*layers: dict[str, Any] | None) -> dict[str, Any]:
     return policy
 
 
-def _extract_trusted_layers(
-    roles_file: str | Path | None = None,
-    role: str | None = None,
-) -> list[dict[str, Any]]:
-    from .paths import resolve_roles_file
+def _trusted_config_paths(roles_file: str | Path | None) -> tuple[Path, ...]:
+    path = paths.resolve_roles_file(roles_file)
+    bundled = paths.BASE_DIR / "agents.json"
+    if roles_file is None and not os.environ.get("CLI_ROLES_FILE", "").strip() and path != bundled:
+        return bundled, path
+    return (path,)
 
-    path = resolve_roles_file(roles_file)
+
+def _read_trusted_policy_config(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raw = {}
-    except (OSError, ValueError, AttributeError):
-        raw = {}
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
-    layers: list[dict[str, Any]] = [copy.deepcopy(DEFAULT_REVIEW_POLICY)]
+
+def _policy_layers(raw: dict[str, Any], role: str | None) -> list[dict[str, Any]]:
+    layers: list[dict[str, Any]] = []
     if isinstance(raw.get("review_policy"), dict):
         layers.append(raw["review_policy"])
     roles = raw.get("roles")
@@ -135,6 +139,20 @@ def _extract_trusted_layers(
                 role_cmd_layer[k] = preset[k]
         if role_cmd_layer:
             layers.append(role_cmd_layer)
+    return layers
+
+
+def _extract_trusted_layers(
+    roles_file: str | Path | None = None,
+    role: str | None = None,
+) -> list[dict[str, Any]]:
+    *inherited, path = _trusted_config_paths(roles_file)
+    config = _read_trusted_policy_config(path)
+    layers = [copy.deepcopy(DEFAULT_REVIEW_POLICY)]
+    if inherited:
+        inherited_role = None if "roles" in config else role
+        layers.extend(_policy_layers(_read_trusted_policy_config(inherited[0]), inherited_role))
+    layers.extend(_policy_layers(config, role))
     return layers
 
 
@@ -176,10 +194,14 @@ def authorize_verify_commands(
 
 
 def load_trusted_prechecks(repo_root: str, *, roles_file: Path | None = None) -> list[dict[str, Any]]:
-    """Read top-level static diagnostics from the service's trusted role file."""
-    from .paths import resolve_roles_file
+    """Read top-level static diagnostics from the service's trusted role files."""
+    return [
+        rule for path in _trusted_config_paths(roles_file)
+        for rule in _load_prechecks_from_file(path, repo_root)
+    ]
 
-    path = resolve_roles_file(roles_file)
+
+def _load_prechecks_from_file(path: Path, repo_root: str) -> list[dict[str, Any]]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
