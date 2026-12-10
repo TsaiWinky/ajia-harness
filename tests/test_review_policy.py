@@ -526,16 +526,23 @@ def _open_merge_approval(engine, tid, wt):
     return waiting["approval"]["approval_id"]
 
 
-def test_squash_runs_changelog_commit_msg_hook_once(running_review_task, tmp_path):
+@pytest.mark.parametrize("worktree_config", [False, True])
+def test_squash_runs_changelog_commit_msg_hook_once(running_review_task, tmp_path, worktree_config):
     engine, dispatcher, tid, repo, wt = running_review_task
     task = engine.get_task(tid)
     (wt / "CHANGELOG.md").write_text(f"# {task['label']}\n")
     hook_log = tmp_path / "commit-msg.log"
-    _install_hook(repo, "commit-msg", f"""printf '%s\\n' "$PWD" >> {shlex.quote(str(hook_log))}
+    hook = _install_hook(repo, "commit-msg", f"""printf '%s\\n' "$PWD" >> {shlex.quote(str(hook_log))}
 subject=$(head -n 1 "$1")
 heading=$(sed -n '1s/^# //p' CHANGELOG.md)
 [ "$heading" = "$subject" ] || {{ echo 'CHANGELOG title mismatch' >&2; exit 1; }}
 """)
+    if worktree_config:
+        _git_output(repo, "config", "extensions.worktreeConfig", "true")
+        configured_hooks = repo / ".local-hooks"
+        configured_hooks.mkdir()
+        hook.rename(configured_hooks / hook.name)
+        _git_output(repo, "config", "--worktree", "core.hooksPath", ".local-hooks")
     aid = _open_merge_approval(engine, tid, wt)
     ok, completed = dispatcher.resolve_approval(tid, aid, "approve", "localhost_web_ui", trusted=True)
 
@@ -617,6 +624,7 @@ def test_squash_refuses_dirty_target_without_touching_it(running_review_task, di
 @pytest.mark.parametrize("overlap", [False, True])
 def test_squash_checks_target_changes_since_review_base(running_review_task, monkeypatch, overlap):
     engine, dispatcher, tid, repo, wt = running_review_task
+    Path(os.environ["CLI_ROLES_FILE"]).write_text("{}")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     _git_output(repo, "config", "merge.ff", "only")
@@ -642,6 +650,342 @@ def test_squash_checks_target_changes_since_review_base(running_review_task, mon
         assert (repo / "target.txt").read_text() == "target only\n"
         assert (repo / "base.txt").read_text() == "task prepends\nbase\n"
         assert (repo / "result.txt").read_text() == "result\n"
+
+
+_COMBINATION_CHECK = """from pathlib import Path
+def read(name):
+    path = Path(name)
+    return int(path.read_text()) if path.exists() else 0
+
+raise SystemExit(0 if read("result.txt") + read("b.txt") <= 1 else 1)
+"""
+
+
+def _configure_combined_checks(repo, wt, monkeypatch, *, command=None, prechecks=None):
+    from ajia_harness import cli_orchestrator
+
+    config = Path(os.environ["CLI_ROLES_FILE"])
+    roles = json.loads(config.read_text())
+    roles["review_policy"]["repo_verify_commands"][str(repo)] = [command] if command else []
+    if prechecks:
+        roles["repo_prechecks"] = {str(repo): prechecks}
+    config.write_text(json.dumps(roles))
+    (wt / "result.txt").write_text("1\n")
+    return cli_orchestrator
+
+
+def _advance_combined_target(repo, value):
+    (repo / "b.txt").write_text(f"{value}\n")
+    _git_output(repo, "add", "b.txt")
+    _git_output(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "target change")
+    return _git_output(repo, "rev-parse", "HEAD")
+
+
+def _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, mode):
+    if mode == "manual":
+        aid = _open_merge_approval(engine, tid, wt)
+        return dispatcher.resolve_approval(tid, aid, "approve", "localhost_web_ui", trusted=True)
+    monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", Mock(return_value=json.dumps(verdict())))
+    task = engine.get_task(tid)
+    changes = WorktreeManager.inspect_changes(wt, base_commit=task["base_commit"])
+    dispatcher._run_reviewer_and_gate(tid, changes, "merge")
+    return None
+
+
+def _assert_combined_cleanup(repo, candidates):
+    assert candidates
+    for candidate in candidates:
+        assert not candidate.parent.exists()
+        assert str(candidate) not in _git_output(repo, "worktree", "list", "--porcelain")
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+@pytest.mark.parametrize("passes", [False, True])
+def test_verify_combined_tree_before_squash(running_review_task, monkeypatch, mode, passes):
+    from ajia_harness.model_view import summarize_tool_result
+
+    engine, dispatcher, tid, repo, wt = running_review_task
+    command = [sys.executable, "-c", _COMBINATION_CHECK]
+    orchestrator = _configure_combined_checks(repo, wt, monkeypatch, command=command)
+    target_head = _advance_combined_target(repo, 0 if passes else 1)
+    for checkout in (repo, wt):
+        assert subprocess.run(command, cwd=checkout).returncode == 0
+    # Repositories can depend on local tooling even though it is absent from Git.
+    exclude = repo / ".git" / "info" / "exclude"
+    with exclude.open("a") as stream:
+        stream.write("/.worktreeinclude\n/.local-tool\n")
+    (repo / ".worktreeinclude").write_text("copy:.local-tool\n")
+    (repo / ".local-tool").write_text("tool\n")
+    candidates = []
+
+    def verify(commands, cwd, **kwargs):
+        candidate = Path(cwd)
+        if candidate != wt:
+            candidates.append(candidate)
+            assert not dispatcher._lifecycle_lock._is_owned()
+            assert not WorktreeManager._repo_lock(repo)._is_owned()
+            assert _git_output(candidate, "rev-parse", "HEAD") == target_head
+            assert (candidate / ".local-tool").read_text() == "tool\n"
+            assert (candidate / "result.txt").read_text() == "1\n"
+            assert (candidate / "b.txt").read_text() == ("0\n" if passes else "1\n")
+        return run_host_verifications(commands, cwd, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_host_verifications", verify)
+    outcome = _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, mode)
+    if mode == "manual":
+        assert outcome[0] == passes, outcome
+    task = engine.get_task(tid)
+    assert task["status"] == ("completed" if passes else "waiting_for_approval"), task.get("merge_error")
+    host = task["ai_review"]["host_verification"]
+    assert task["rounds"][-1]["host_verification"] == host
+    assert host["verified_target_head"] == target_head and host["snapshot_matches"] is True
+    assert host["combined_tree_verified"] == passes
+    assert host["all_passed"] == passes and host["results"][0]["returncode"] == (0 if passes else 1)
+    summary = summarize_tool_result("get_cli_task", {"task": task})["task"]
+    assert summary["host_verification"]["verified_tree"] == host["verified_tree"]
+    assert summary["combined_verification"]["combined_tree_verified"] == passes
+    events = [event["event_type"] for event in task["events"]]
+    assert events.count("combined_verify_started") == events.count("combined_verify_completed") == 1
+    if passes:
+        assert _git_output(repo, "rev-parse", "HEAD^") == target_head
+        assert _git_output(repo, "rev-parse", "HEAD^{tree}") == host["verified_tree"]
+        info = task["approval"]["merge_info"]
+        assert info["verified_target_head"] == target_head and info["combined_tree_verified"] is True
+        assert not wt.exists()
+    else:
+        _assert_clean_target(repo, target_head)
+        assert "merge_failed" in events and wt.exists()
+        assert task["approval"]["status"] == "pending"
+        if mode == "auto":
+            assert task["ai_review"]["decision"] == "escalated"
+    _assert_combined_cleanup(repo, candidates)
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+@pytest.mark.parametrize("keep_moving", [False, True])
+def test_combined_verification_retries_target_cas(running_review_task, monkeypatch, mode, keep_moving):
+    engine, dispatcher, tid, repo, wt = running_review_task
+    orchestrator = _configure_combined_checks(repo, wt, monkeypatch, command=[sys.executable, "-c", _COMBINATION_CHECK])
+    heads = [_advance_combined_target(repo, -1)]
+    checked_heads, candidates = [], []
+
+    def verify(commands, cwd, **kwargs):
+        candidate = Path(cwd)
+        if candidate != wt:
+            candidates.append(candidate)
+            checked_heads.append(_git_output(candidate, "rev-parse", "HEAD"))
+            assert checked_heads[-1] == heads[-1]
+            if len(checked_heads) == 1 or keep_moving:
+                on_start = kwargs["on_start"]
+
+                def advance(proc):
+                    on_start(proc)
+                    heads.append(_advance_combined_target(repo, -1 - len(checked_heads)))
+
+                kwargs["on_start"] = advance
+        return run_host_verifications(commands, cwd, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_host_verifications", verify)
+    outcome = _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, mode)
+    if mode == "manual":
+        assert outcome[0] == (not keep_moving), outcome
+    task = engine.get_task(tid)
+    assert checked_heads == heads[:2]
+    moved = [e for e in task["events"] if e["event_type"] == "combined_verify_target_moved"]
+    assert len(moved) == (2 if keep_moving else 1)
+    assert moved[0]["data"]["actual_target_head"] == heads[1]
+    assert task["ai_review"]["host_verification"]["verified_target_head"] == heads[1]
+    if keep_moving:
+        assert task["status"] == "waiting_for_approval"
+        assert "重试上限" in task["merge_error"] and wt.exists()
+        _assert_clean_target(repo, heads[-1])
+    else:
+        assert task["status"] == "completed", task.get("merge_error")
+        assert task["approval"]["merge_info"]["verified_target_head"] == heads[-1]
+        assert _git_output(repo, "rev-parse", "HEAD^") == heads[-1]
+    _assert_combined_cleanup(repo, candidates)
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+def test_combined_checks_reject_verification_mutation(running_review_task, monkeypatch, mode):
+    engine, dispatcher, tid, repo, wt = running_review_task
+    command = [sys.executable, "-c",
+               "from pathlib import Path; Path('b.txt').write_text('2') if Path('b.txt').exists() else None"]
+    _configure_combined_checks(repo, wt, monkeypatch, command=command)
+    target_head = _advance_combined_target(repo, 0)
+    outcome = _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, mode)
+    if mode == "manual":
+        assert outcome[0] is False
+    task = engine.get_task(tid)
+    assert task["status"] == "waiting_for_approval" and wt.exists()
+    _assert_clean_target(repo, target_head)
+    host = task["rounds"][-1]["host_verification"]
+    assert host["all_passed"] is True and host["snapshot_matches"] is False
+    assert host["combined_tree_verified"] is False
+    _assert_combined_cleanup(repo, [Path(host["cwd"])])
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+def test_combined_prechecks_without_host_commands(running_review_task, monkeypatch, authorized):
+    from ajia_harness.review_policy import review_gate_scope
+
+    engine, dispatcher, tid, repo, wt = running_review_task
+    command = [sys.executable, "-c", _COMBINATION_CHECK]
+    rule = {"name": "invariant", "match": ["result.txt"], "command": [*command, "{files}"], "on_fail": "escalate"}
+    orchestrator = _configure_combined_checks(repo, wt, monkeypatch, prechecks=[rule])
+    target_head = _advance_combined_target(repo, 1)
+    aid = _open_merge_approval(engine, tid, wt)
+    if authorized:
+        gate = review_gate_scope("precheck", "invariant", [*command, "result.txt"], ["result.txt"], "escalate")
+        engine.record_cli_event(tid, "review_gate_authorized", "Authorized", {"trusted": True, "gates": [gate]})
+    candidates = []
+    run_prechecks = orchestrator.run_incremental_prechecks
+
+    def check(rules, changed, deleted, candidate, **kwargs):
+        assert not dispatcher._lifecycle_lock._is_owned()
+        assert not WorktreeManager._repo_lock(repo)._is_owned()
+        candidates.append(candidate)
+        return run_prechecks(rules, changed, deleted, candidate, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_incremental_prechecks", check)
+    ok, result = dispatcher.resolve_approval(tid, aid, "approve", "localhost_web_ui", trusted=True)
+    assert ok == authorized, result
+    prechecks = engine.get_task(tid)["rounds"][-1]["prechecks"]
+    assert prechecks["results"][0]["returncode"] == 1
+    assert prechecks["verified_target_head"] == target_head and prechecks["combined_tree_verified"] == authorized
+    if authorized:
+        assert result["approval"]["merge_info"]["combined_tree_verified"] is True
+    else:
+        _assert_clean_target(repo, target_head)
+        assert wt.exists()
+    _assert_combined_cleanup(repo, candidates)
+
+
+def test_merge_cas_rejects_unverified_staged_tree(running_review_task):
+    engine, _, tid, repo, wt = running_review_task
+    target_head = _advance_combined_target(repo, 1)
+    task = engine.get_task(tid)
+    changes = WorktreeManager.inspect_changes(wt, task["base_commit"])
+    ok, error = WorktreeManager.merge_task(
+        task, repo, changes["snapshot"], changes["changed_files"], allowed_paths=None, forbidden_paths=None,
+        expected_target_head=target_head, expected_combined_tree=changes["snapshot"][1],
+    )
+    assert not ok and "暂存树与已验证的组合树不一致" in error
+    _assert_clean_target(repo, target_head)
+    assert wt.exists()
+
+
+@pytest.mark.parametrize("when", ["commit_hook", "update_ref"])
+def test_external_commit_during_final_squash_is_preserved(running_review_task, tmp_path, monkeypatch, when):
+    engine, _, tid, repo, wt = running_review_task
+    target_head = _advance_combined_target(repo, 0)
+    task = engine.get_task(tid)
+    changes = WorktreeManager.inspect_changes(wt, task["base_commit"])
+    head, tree, candidate = WorktreeManager.prepare_combined_merge(
+        task, repo, changes["snapshot"], changes["changed_files"], allowed_paths=None, forbidden_paths=None,
+    )
+    WorktreeManager.cleanup_combined_merge(repo, candidate)
+    assert head == target_head
+
+    # An independent Git process can advance the ref without taking the
+    # dispatcher lock or using the target checkout's staged index.
+    external = tmp_path / "external"
+    _git_output(repo, "worktree", "add", "--detach", str(external), head)
+    (external / "concurrent.txt").write_text("external commit\n")
+    _git_output(external, "add", "concurrent.txt")
+    _git_output(external, "-c", "user.name=External", "-c", "user.email=external@example.com",
+                "commit", "-m", "external change")
+    external_head = _git_output(external, "rev-parse", "HEAD")
+    target_ref = _git_output(repo, "symbolic-ref", "HEAD")
+
+    if when == "commit_hook":
+        _install_hook(repo, "commit-msg", f"""
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+git -C {shlex.quote(str(external))} update-ref {target_ref} {external_head} {head}
+exit 1
+""")
+    else:
+        git = WorktreeManager._git
+
+        def publish(cwd, *args, **kwargs):
+            if "update-ref" in args and target_ref in args:
+                _git_output(external, "update-ref", target_ref, external_head, head)
+            return git(cwd, *args, **kwargs)
+
+        monkeypatch.setattr(WorktreeManager, "_git", staticmethod(publish))
+
+    ok, error = WorktreeManager.merge_task(
+        task, repo, changes["snapshot"], changes["changed_files"], allowed_paths=None, forbidden_paths=None,
+        expected_target_head=head, expected_combined_tree=tree,
+    )
+    assert not ok
+    assert error == {"code": "target_moved", "expected_target_head": head, "actual_target_head": external_head}
+    _assert_clean_target(repo, external_head)
+    assert (repo / "concurrent.txt").read_text() == "external commit\n"
+    assert not (repo / "result.txt").exists() and wt.exists()
+    assert "ajia-squash-commit-" not in _git_output(repo, "worktree", "list", "--porcelain")
+
+
+@pytest.mark.parametrize("failure", ["cancel", "timeout", "exception"])
+def test_combined_candidate_cleanup_on_interrupted_manual_verification(running_review_task, monkeypatch, failure):
+    engine, dispatcher, tid, repo, wt = running_review_task
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    orchestrator = _configure_combined_checks(repo, wt, monkeypatch, command=command)
+    target_head = _advance_combined_target(repo, 0)
+    candidates = []
+
+    def verify(commands, cwd, **kwargs):
+        candidates.append(Path(cwd))
+        if failure == "exception":
+            raise RuntimeError("simulated verification exception")
+        if failure == "cancel":
+            on_start = kwargs["on_start"]
+
+            def cancel(proc):
+                on_start(proc)
+                assert dispatcher.cancel_and_cleanup(tid)[0]
+
+            kwargs["on_start"] = cancel
+        kwargs["timeout_sec"] = 1
+        return run_host_verifications(commands, cwd, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "run_host_verifications", verify)
+    ok, error = _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, "manual")
+    assert not ok
+    task = engine.get_task(tid)
+    assert task["status"] == ("cancelled" if failure == "cancel" else "waiting_for_approval")
+    if failure == "timeout":
+        assert task["ai_review"]["host_verification"]["results"][0]["timed_out"] is True
+    if failure == "exception":
+        assert "simulated verification exception" in error
+        assert task["ai_review"]["combined_verification"]["combined_tree_verified"] is False
+    _assert_clean_target(repo, target_head)
+    assert tid not in dispatcher._procs
+    _assert_combined_cleanup(repo, candidates)
+
+
+def test_target_moving_from_original_base_cannot_skip_combined_checks(running_review_task, monkeypatch):
+    engine, dispatcher, tid, repo, wt = running_review_task
+    _configure_combined_checks(repo, wt, monkeypatch, command=[sys.executable, "-c", _COMBINATION_CHECK])
+    merge = WorktreeManager.merge_task
+    target_heads = []
+
+    def race(*args, **kwargs):
+        assert kwargs["expected_target_head"] == engine.get_task(tid)["base_commit"]
+        assert kwargs["expected_combined_tree"] is None
+        target_heads.append(_advance_combined_target(repo, 1))
+        return merge(*args, **kwargs)
+
+    monkeypatch.setattr(WorktreeManager, "merge_task", race)
+    ok, _ = _run_combined_approval(engine, dispatcher, tid, wt, monkeypatch, "manual")
+    assert not ok
+    task = engine.get_task(tid)
+    assert task["status"] == "waiting_for_approval"
+    target_head, = target_heads
+    _assert_clean_target(repo, target_head)
+    host = task["ai_review"]["host_verification"]
+    assert host["verified_target_head"] == target_head and host["combined_tree_verified"] is False
+    _assert_combined_cleanup(repo, [Path(host["cwd"])])
 
 
 @pytest.mark.parametrize("target_change", ["branch", "history"])
@@ -761,6 +1105,31 @@ def test_parse_primary_test_audit_and_strip_host_verification(audit):
     payload.pop("test_audit_passed")
     with pytest.raises(ValueError, match="测试真实性"):
         parse_reviewer_verdict(json.dumps(payload))
+
+
+def test_reviewer_cannot_supply_combined_verification_evidence(running_review_task, monkeypatch):
+    engine, dispatcher, tid, repo, wt = running_review_task
+    _configure_combined_checks(repo, wt, monkeypatch)
+    config = Path(os.environ["CLI_ROLES_FILE"])
+    roles = json.loads(config.read_text())
+    roles["review_policy"]["require_tests_passed"] = False
+    config.write_text(json.dumps(roles))
+    forged = {
+        "verified_target_head": "forged-head", "verified_tree": "forged-tree", "combined_tree_verified": True,
+    }
+    extra = forged | {key: dict(forged, all_passed=True) for key in (
+        "host_verification", "prechecks", "combined_verification", "commit_preflight", "merge_info",
+    )}
+    payload = verdict(**extra)
+    assert not extra.keys() & parse_reviewer_verdict(json.dumps(payload)).keys()
+    assert not extra.keys() & evaluate_review_policy(payload, {}, 0, {}).keys()
+    monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", Mock(return_value=json.dumps(payload)))
+    dispatcher._run_reviewer_and_gate(tid, WorktreeManager.inspect_changes(wt), "merge")
+    task = engine.get_task(tid)
+    assert task["status"] == "completed", task.get("merge_error")
+    assert not extra.keys() & task["ai_review"].keys()
+    assert not forged.keys() & task["approval"]["merge_info"].keys()
+    assert task["rounds"][-1]["host_verification"] is None
 
 
 @pytest.mark.parametrize("text", ["", "garbage", "{}", '{"verdict":',

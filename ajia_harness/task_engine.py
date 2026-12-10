@@ -1063,6 +1063,8 @@ class TaskEngine:
             data["upstream_handoff"] = active["upstream_handoff"]
         if prechecks is not None:
             data["prechecks"] = prechecks
+        if combined := (ai_review or {}).get("combined_verification"):
+            data["combined_verification"] = combined
         commit_preflight = active.get("commit_preflight", (ai_review or {}).get("commit_preflight"))
         if commit_preflight is not None:
             data["commit_preflight"] = commit_preflight
@@ -2050,6 +2052,7 @@ class TaskEngine:
         merge_info: dict[str, Any] | None = None,
         commit_subject: str | None = None,
         *, pending_cleanup: dict[str, Any] | None = None, zero_diff: bool = False,
+        combined_evidence: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
             ok, res = self._check_pending_approval(task_id, approval_id, trusted=trusted, require_trusted=True)
@@ -2058,6 +2061,7 @@ class TaskEngine:
             assert isinstance(res, TaskRecord)
             assert res.approval is not None
             now = time.time()
+            self._record_combined_evidence(res, combined_evidence)
             res.approval.status = "approved"
             res.approval.resolution_source = source
             res.approval.trusted = trusted
@@ -2079,6 +2083,30 @@ class TaskEngine:
             self._emit(res, "completed", f"CLI task {task_id} completed" + ("" if zero_diff else " after merge"))
             self._save_state()
             return True, res.to_dict()
+
+    @staticmethod
+    def _record_combined_evidence(rec: TaskRecord, evidence: dict[str, Any] | None) -> None:
+        if not evidence:
+            return
+        rec.ai_review = {**(rec.ai_review or {}), **copy.deepcopy(evidence)}
+        if rec.rounds and rec.approval and rec.approval.checkpoint_round is None:
+            current = rec.rounds[-1]
+            if current.get("round") == rec.rework_count + 1 and current.get("snapshot") == rec.approval.snapshot:
+                current.update(copy.deepcopy(evidence), ai_review=copy.deepcopy(rec.ai_review))
+                current["completion_evidence"] = completion_evidence(current)
+
+    def record_cli_merge_failure(
+        self, task_id: str, approval_id: str, error: str, evidence: dict[str, Any] | None,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            ok, rec = self._check_pending_approval(task_id, approval_id, trusted=True)
+            if not ok:
+                return False, str(rec)
+            assert isinstance(rec, TaskRecord)
+            self._record_combined_evidence(rec, evidence)
+            self._emit(rec, "merge_failed", error, {"error": error})
+            self._save_state()
+            return False, error
 
     def rework_cli_task(
         self,

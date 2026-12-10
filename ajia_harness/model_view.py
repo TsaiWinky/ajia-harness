@@ -8,6 +8,7 @@ from .cli_spec import available_cli_roles
 from .review_policy import reviewer_test_audit
 
 _CHECK_FIELDS = ("host_verification", "prechecks", "commit_preflight")
+_COMBINED_FIELDS = ("verified_target_head", "verified_tree", "combined_tree_verified")
 
 
 def _fields(record: dict, *keys: str, limit: int = 600) -> dict:
@@ -31,7 +32,8 @@ def _list_entry(task: dict) -> dict:
 
 
 def _check_summary(check: dict) -> dict:
-    summary = _fields(check, "all_passed", "snapshot_matches", "passed_count", "failed_count", "total", "action", "reason")
+    summary = _fields(check, "all_passed", "snapshot_matches", "passed_count", "failed_count", "total", "action",
+                      "reason", *_COMBINED_FIELDS)
     failures = []
     for failure in check.get("results", ()):
         if failure.get("passed") is False:
@@ -50,7 +52,9 @@ def _check_summary(check: dict) -> dict:
 def _outcome(task: dict, approval: dict) -> dict:
     # Restoring a checkpoint creates a fresh approval and invalidates the last round's review.
     if approval.get("checkpoint_round") is not None:
-        return {}
+        # A restored checkpoint can have fresh combined verification at approval time.
+        return {key: _check_summary(check) for key in (*_CHECK_FIELDS, "combined_verification")
+                if (check := (task.get("ai_review") or {}).get(key)) and "combined_tree_verified" in check}
     rounds = task.get("rounds") or []
     current = rounds[-1] if rounds else {}
     if current.get("round") != task.get("rework_count", 0) + 1:
@@ -84,6 +88,8 @@ def _outcome(task: dict, approval: dict) -> dict:
         check = task.get("active_round_" + key) or review.get(key) or current.get(key)
         if check:
             result[key] = _check_summary(check)
+    if combined := review.get("combined_verification"):
+        result["combined_verification"] = _check_summary(combined)
     evidence = task.get("active_round_completion_evidence") or current.get("completion_evidence")
     if evidence is not None:
         evidence = dict(evidence)
@@ -113,6 +119,8 @@ def _task_status(task: dict) -> dict:
                         "review_bypassed", "missing_gates", "can_continue_review", "checkpoint_round")
         files = approval.get("changed_files") or []
         brief.update(changed_files=files[:12], changed_files_count=len(files))
+        if combined := _fields(approval.get("merge_info") or {}, *_COMBINED_FIELDS):
+            brief["merge_info"] = combined
         result["approval"] = brief
 
     result.update(_outcome(task, approval))
@@ -152,7 +160,7 @@ def _validate_checks(record: dict, prefix: str = "") -> None:
             continue
         if not isinstance(check, dict):
             raise ValueError(f"expected a {field} object")
-        for flag in ("all_passed", "snapshot_matches"):
+        for flag in ("all_passed", "snapshot_matches", "combined_tree_verified"):
             if flag in check and not isinstance(check[flag], bool):
                 raise ValueError(f"expected a boolean {field}.{flag}")
 

@@ -422,6 +422,15 @@ def run_host_verifications(
             "results": results}
 
 
+def precheck_path_matches(patterns: list[str], filename: str) -> bool:
+    path = PurePosixPath(filename)
+    return not path.is_absolute() and ".." not in path.parts and any(
+        path.full_match(pattern + "**" if pattern.endswith("/") else pattern)
+        if "/" in pattern else fnmatch.fnmatchcase(path.name, pattern)
+        for pattern in patterns
+    )
+
+
 def match_precheck_files(
     patterns: list[str], changed_files: list[str], deleted_files: list[str], cwd: str | Path,
 ) -> list[str]:
@@ -429,16 +438,9 @@ def match_precheck_files(
     root = Path(cwd).resolve()
     matched = []
     for filename in dict.fromkeys(changed_files):
-        path = PurePosixPath(filename)
-        if filename in deleted or path.is_absolute() or ".." in path.parts:
+        if filename in deleted or not precheck_path_matches(patterns, filename):
             continue
-        if not any(
-            path.full_match(pattern + "**" if pattern.endswith("/") else pattern)
-            if "/" in pattern else fnmatch.fnmatchcase(path.name, pattern)
-            for pattern in patterns
-        ):
-            continue
-        candidate = root / path
+        candidate = root / filename
         if candidate.is_file() and candidate.resolve().is_relative_to(root):
             matched.append(filename)
     return matched
@@ -581,6 +583,9 @@ def completion_evidence(round_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_REVIEWER_FIELDS = ("verdict", "risk_level", "summary", "rework_instruction", "escalation_reason")
+
+
 def parse_reviewer_verdict(text: str | None) -> dict[str, Any]:
     decoder = json.JSONDecoder()
     candidates = []
@@ -605,13 +610,10 @@ def parse_reviewer_verdict(text: str | None) -> dict[str, Any]:
         audit is not None and not isinstance(audit, bool)
     ):
         raise ValueError("无效的测试真实性审查结果")
-    for key in ("summary", "rework_instruction", "escalation_reason"):
+    for key in _REVIEWER_FIELDS[2:]:
         if not isinstance(obj.get(key), str):
             raise ValueError(f"无效字段：{key}")
-    obj.pop("tests_passed", None)
-    obj.pop("host_verification", None)
-    obj["test_audit_passed"] = audit
-    return obj
+    return {key: obj[key] for key in _REVIEWER_FIELDS} | {"test_audit_passed": audit}
 
 
 def evaluate_review_policy(
@@ -628,10 +630,8 @@ def evaluate_review_policy(
 ) -> dict[str, Any]:
     policy = merge_review_policies(DEFAULT_REVIEW_POLICY, policy)
     verdict_data = verdict_data or {}
-    result = dict(verdict_data)
+    result = {key: verdict_data[key] for key in _REVIEWER_FIELDS if key in verdict_data}
     test_audit_passed = reviewer_test_audit(verdict_data)
-    result.pop("tests_passed", None)
-    result.pop("host_verification", None)
     result["test_audit_passed"] = test_audit_passed
     if host_verification is not None:
         result["host_verification"] = host_verification
