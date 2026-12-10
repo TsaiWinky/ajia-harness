@@ -17,6 +17,7 @@ from mcp import ClientSession
 import pytest
 
 from test_approval_api import in_memory_requests
+from test_cli_orchestrator import _init_git_repo
 from test_hook_scripts import hook, tool_input
 from ajia_harness import daemon, server, task_engine
 from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
@@ -304,7 +305,9 @@ def test_concurrent_binding_consumption_and_failed_save(harness, monkeypatch):
 
 def test_canonical_notices_for_manual_and_automatic_merge(harness, monkeypatch, tmp_path):
     engine = harness.engine
-    tid = harness.start(sandbox="workspace-write")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    tid = harness.start(sandbox="workspace-write", repo_root=str(repo))
     pending = engine.set_cli_waiting_approval(tid, "edit", ["x"], "stat", "diff")[1]
     aid = pending["approval"]["approval_id"]
     assert engine.set_cli_waiting_approval(tid, "edit", ["x"], "stat", "diff")[1] == pending

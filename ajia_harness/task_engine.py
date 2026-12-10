@@ -226,6 +226,7 @@ class TaskRecord:
     active_cli_round: dict[str, Any] | None = None
     live_activity: dict[str, Any] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=_task_usage)
+    pending_merge: dict[str, Any] | None = None
     pending_cleanup: dict[str, Any] | None = None
     origin_conversation_id: str | None = None
     origin_host_scope: str | None = None
@@ -270,6 +271,7 @@ class TaskRecord:
             "depends_on": list(self.depends_on),
             "worktree_path": self.worktree_path,
             "worktree_branch": self.worktree_branch,
+            "pending_merge": copy.deepcopy(self.pending_merge),
             "pending_cleanup": copy.deepcopy(self.pending_cleanup),
             "base_branch": self.base_branch,
             "base_commit": self.base_commit,
@@ -410,6 +412,7 @@ class TaskEngine:
                 depends_on=list(item.get("depends_on", [])),
                 worktree_path=item.get("worktree_path"),
                 worktree_branch=item.get("worktree_branch"),
+                pending_merge=item.get("pending_merge"),
                 pending_cleanup=item.get("pending_cleanup"),
                 base_branch=item.get("base_branch"),
                 base_commit=item.get("base_commit"),
@@ -1135,7 +1138,7 @@ class TaskEngine:
         recovered: list[str] = []
         with self._lock:
             for rec in self._tasks.values():
-                if rec.kind != "cli_exec" or rec.status != TaskStatus.RUNNING:
+                if rec.kind != "cli_exec" or rec.status != TaskStatus.RUNNING or rec.pending_merge:
                     continue
                 if rec.approval and rec.approval.status == "continued":
                     # A surviving subprocess must exit before another worker can use this worktree.
@@ -1451,6 +1454,7 @@ class TaskEngine:
                 resolution_source=source, trusted=True, merge_info=dict(merge_info) if merge_info else None,
                 changed_files=list(changed_files), diff_stat=diff_stat, diff_preview=diff_preview)
             rec.pending_cleanup = dict(pending_cleanup) if pending_cleanup else None
+            rec.pending_merge = None
             self._record_approval_resolution(rec, now)
             rec.ai_review = ai_review
             self._finish_cli_round(
@@ -1522,6 +1526,8 @@ class TaskEngine:
             rec = self._tasks.get(task_id)
             if not rec:
                 return False, f"Task not found: {task_id}"
+            if rec.pending_merge is not None:
+                return False, f"Cannot fail task {task_id} with an unreconciled pending_merge"
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Task {task_id} already terminal ({rec.status.value})"
             rec.pid = None
@@ -1536,7 +1542,7 @@ class TaskEngine:
 
     def _cli_rollback_record(self, task_id: str) -> TaskRecord | None:
         rec = self._tasks.get(task_id)
-        if rec and rec.kind == "cli_exec" and rec.status in CLI_ROLLBACK_STATUSES:
+        if rec and rec.kind == "cli_exec" and rec.status in CLI_ROLLBACK_STATUSES and not rec.pending_merge:
             return rec
         return None
 
@@ -1799,6 +1805,52 @@ class TaskEngine:
                 out.append(rec.to_dict(after_seq=0))
             return out
 
+    def record_pending_merge(self, task_id: str, intent: dict[str, Any]) -> tuple[bool, str | None]:
+        """Persist authorization and the recovery payload before publishing a Git commit."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or rec.kind != "cli_exec":
+                return False, f"CLI task not found: {task_id}"
+            if rec.pending_merge:
+                return False, "任务正在等待 Git 合入对账"
+            if intent["mode"] == "human":
+                ok, result = self._check_pending_approval(
+                    task_id, intent["approval_id"], trusted=intent["trusted"], require_trusted=True,
+                )
+                if not ok:
+                    return False, str(result)
+            elif intent["mode"] != "auto" or rec.status != TaskStatus.RUNNING:
+                return False, "任务未处于可自动批准状态"
+            rec.pending_merge = copy.deepcopy(intent)
+            self._save_state()
+            return True, None
+
+    def record_pending_merge_staging(
+        self, task_id: str, merge_id: str, *, target_ref: str, target_head: str, staged_tree: str,
+    ) -> None:
+        """Pin the expected index tree before Git stages into the target checkout."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            intent = rec.pending_merge if rec else None
+            if (not intent or intent["merge_id"] != merge_id or intent.get("target_ref") != target_ref
+                    or intent["orig_target_head"] != target_head):
+                raise StateCommitError("Merge intent no longer matches the target checkout")
+            rec.pending_merge = intent | {"staged_tree": staged_tree}
+            self._save_state()
+
+    def clear_pending_merge(self, task_id: str) -> bool:
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if not rec or not rec.pending_merge:
+                return False
+            rec.pending_merge = None
+            self._save_state()
+            return True
+
+    def list_pending_merges(self) -> list[str]:
+        with self._lock:
+            return [rec.task_id for rec in self._tasks.values() if rec.pending_merge]
+
     def list_pending_cleanups(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(rec.pending_cleanup) for rec in self._tasks.values() if rec.pending_cleanup]
@@ -1866,6 +1918,8 @@ class TaskEngine:
             rec = self._tasks.get(task_id)
             if not rec:
                 return False, f"Task not found: {task_id}"
+            if rec.pending_merge:
+                return False, "任务正在等待 Git 合入对账"
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Task {task_id} already in terminal status {rec.status.value}"
             if rec.status == TaskStatus.RUNNING or rec.active_cli_round is not None:
@@ -1919,6 +1973,8 @@ class TaskEngine:
             rec = self._tasks.get(task_id)
             if not rec:
                 return False, f"Task not found: {task_id}"
+            if rec.pending_merge is not None:
+                return False, f"Cannot fail task {task_id} with an unreconciled pending_merge"
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Task {task_id} already in terminal status {rec.status.value}"
             if rec.status == TaskStatus.RUNNING or rec.active_cli_round is not None:
@@ -1965,11 +2021,14 @@ class TaskEngine:
         trusted: bool,
         require_trusted: bool = False,
         allow_untrusted_cli: bool = False,
+        finalizing_merge: bool = False,
     ) -> tuple[bool, TaskRecord | str]:
         self._require_writable_state()
         rec = self._tasks.get(task_id)
         if not rec:
             return False, f"Task not found: {task_id}"
+        if rec.pending_merge and not finalizing_merge:
+            return False, "任务正在等待 Git 合入对账"
         if (require_trusted or (rec.kind == "cli_exec" and not allow_untrusted_cli)) and trusted is not True:
             return False, f"Untrusted approval is not permitted for {rec.kind} task {task_id}"
         if not rec.approval:
@@ -1980,7 +2039,8 @@ class TaskEngine:
         if rec.approval.status != "pending":
             return False, f"Duplicate/already-resolved approval {eff_aid} (status={rec.approval.status})"
         now = time.time()
-        if now > rec.approval.expires_at:
+        # A persisted intent authorized before expiry can be finalized after expiry.
+        if now > rec.approval.expires_at and not rec.pending_merge:
             rec.approval.status = "expired"
             self._record_approval_resolution(rec, now)
             rec.set_status(TaskStatus.FAILED)
@@ -2055,7 +2115,10 @@ class TaskEngine:
         combined_evidence: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         with self._lock:
-            ok, res = self._check_pending_approval(task_id, approval_id, trusted=trusted, require_trusted=True)
+            ok, res = self._check_pending_approval(
+                task_id, approval_id, trusted=trusted, require_trusted=True,
+                finalizing_merge=bool(merge_info and merge_info.get("merge_commit")),
+            )
             if not ok:
                 return False, str(res)
             assert isinstance(res, TaskRecord)
@@ -2069,6 +2132,7 @@ class TaskEngine:
             res.approval.commit_subject = None if zero_diff else commit_subject
             res.approval.merge_info = dict(merge_info) if merge_info else None
             res.pending_cleanup = dict(pending_cleanup) if pending_cleanup else None
+            res.pending_merge = None
             res.set_status(TaskStatus.COMPLETED)
             res.current_step = res.total_steps
             res.progress = 1.0
@@ -2243,7 +2307,7 @@ class TaskEngine:
 
     def _advance_record(self, rec: TaskRecord, force_step: bool) -> bool:
         now = time.time()
-        if rec.status in TERMINAL_STATUSES:
+        if rec.status in TERMINAL_STATUSES or rec.pending_merge:
             return False
 
         # Handle approval expiration while waiting

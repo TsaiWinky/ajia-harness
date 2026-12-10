@@ -416,6 +416,11 @@ class CliTaskDispatcher:
         """Stop execution before publishing cancellation and preserve its worktree."""
         with self._lifecycle_lock:
             task = self.engine.get_task(task_id)
+            if task and task.get("pending_merge"):
+                reconciled = self.reconcile_pending_merge(task_id)
+                if reconciled is not None:
+                    ok, result = reconciled
+                    return False, "任务已合入并完成" if ok else result
             if not task or TaskStatus(task["status"]) in TERMINAL_STATUSES:
                 return self.engine.cancel_task(task_id, reason=reason)
             with self._lock:
@@ -492,6 +497,83 @@ class CliTaskDispatcher:
         with self._lifecycle_lock:
             return sum(self._try_cleanup(pending) for pending in self.engine.list_pending_cleanups())
 
+    def _finalize_pending_merge(self, task: dict, intent: dict, merge_info: dict) -> tuple[bool, dict | str]:
+        task_id = task["task_id"]
+        cleanup = self._pending_cleanup(task | intent, Path(intent["repo_root"]))
+        evidence = intent.get("combined_evidence") or {}
+        manual = intent["mode"] == "human"
+        review = evidence if manual else intent["round_details"]["ai_review"]
+        if verification := review.get("combined_verification"):
+            merge_info = merge_info | {key: verification[key] for key in (
+                "verified_target_head", "verified_tree", "combined_tree_verified",
+            )}
+        if manual:
+            try:
+                ok, saved = self.engine.finalize_cli_approval(
+                    task_id, intent["approval_id"], intent["source"], intent["trusted"],
+                    merge_info=merge_info, commit_subject=intent["commit_subject"],
+                    pending_cleanup=cleanup, combined_evidence=evidence,
+                )
+            except StateCommitError:
+                return False, f"Git 已合入 {merge_info['merge_commit']}，任务状态落盘失败。请重试审批以对账。"
+        else:
+            ok, saved = self.engine.finalize_ai_auto_approval(
+                task_id, intent["operation"], diff_preview=intent["diff_preview"], source=intent["source"],
+                merge_info=merge_info, pending_cleanup=cleanup, **intent["round_details"],
+            )
+        if ok:
+            self._try_cleanup(cleanup)
+            self._notify_hook("on_after_merge", task, saved, merge_info)
+            saved = self.engine.get_task(task_id) or saved
+        return ok, saved
+
+    def reconcile_pending_merge(self, task_id: str) -> tuple[bool, dict | str] | None:
+        """Resolve a saved intent from Git. Return None if there is no published merge."""
+        with self._lifecycle_lock:
+            task = self.engine.get_task(task_id)
+            if not task or not (intent := task.get("pending_merge")):
+                return None
+            repo_root = Path(intent["repo_root"])
+            merge_id, orig_head = intent["merge_id"], intent["orig_target_head"]
+            try:
+                with WorktreeManager._repo_lock(repo_root):
+                    merge_info = WorktreeManager.find_merged_commit(
+                        repo_root, merge_id=merge_id, orig_target_head=orig_head,
+                        base_branch=intent["base_branch"], target_ref=intent.get("target_ref"),
+                        worktree_branch=intent["worktree_branch"],
+                    )
+                    try:
+                        WorktreeManager.recover_squash_checkout(
+                            repo_root, merge_id=merge_id, orig_target_head=orig_head,
+                            target_ref=intent.get("target_ref"), staged_tree=intent.get("staged_tree"),
+                            published=merge_info is not None,
+                        )
+                    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                        if merge_info is None:
+                            raise
+                        _LOG.warning("Could not remove squash message for %s: %s", task_id, exc)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                return False, f"无法核对 Git 合入记录：{exc}"
+            if merge_info is None:
+                self.engine.clear_pending_merge(task_id)
+                return None
+            return self._finalize_pending_merge(task, intent, merge_info)
+
+    def reconcile_pending_merges(self) -> int:
+        completed = 0
+        for task_id in self.engine.list_pending_merges():
+            try:
+                result = self.reconcile_pending_merge(task_id)
+            except StateCommitError as exc:
+                result = False, str(exc)
+            if result is not None:
+                ok, saved = result
+                if ok:
+                    completed += 1
+                else:
+                    _LOG.warning("Could not reconcile merge for %s: %s", task_id, saved)
+        return completed
+
     def resolve_approval(
         self,
         task_id: str,
@@ -556,6 +638,12 @@ class CliTaskDispatcher:
         if task.get("kind") != "cli_exec":
             return self.engine.submit_approval(task_id, approval_id, decision, source, trusted)
 
+        if task.get("pending_merge") and norm in {"continue_review", "rework", "reject", "rejected"}:
+            reconciled = self.reconcile_pending_merge(task_id)
+            if reconciled is not None:
+                ok, result = reconciled
+                return False, "任务已合入并完成" if ok else result
+
         if norm == "continue_review":
             if self._verification_cancelled(task_id):
                 return False, "调度器已关闭或任务已取消，不能继续审查"
@@ -605,6 +693,14 @@ class CliTaskDispatcher:
             task = self.engine.get_task(task_id)
             if not task:
                 return False, f"Task not found: {task_id}"
+            if task.get("pending_merge"):
+                reconciled = self.reconcile_pending_merge(task_id)
+                if reconciled is not None:
+                    ok, result = reconciled
+                    if not ok:
+                        return reconciled
+                    assert isinstance(result, dict)
+                    task = result
             approval = task.get("approval") or {}
             # Only a recorded merge can be replayed. Ordinary approvals keep their duplicate check.
             if (trusted is True and task["status"] == TaskStatus.COMPLETED.value
@@ -648,38 +744,30 @@ class CliTaskDispatcher:
             if commit_subject is not None and snapshot is None:
                 return False, "审批单没有可合入的工作区快照"
 
-        def finish(merged: bool = False, merge_result=None, evidence=None):
-            merge_info = {}
-            pending_cleanup = None
-            if zero_diff:
-                pending_cleanup = self._pending_cleanup(res, repo_root)
-            elif merged:
-                merge_info = merge_result
-                pending_cleanup = self._pending_cleanup(res, repo_root)
-            elif merge_result is not None:
-                return self.engine.record_cli_merge_failure(task_id, approval_id, str(merge_result), evidence)
+        def finish(merge_error=None, evidence=None):
+            if merge_error is not None:
+                return self.engine.record_cli_merge_failure(task_id, approval_id, str(merge_error), evidence)
+            pending_cleanup = self._pending_cleanup(res, repo_root) if zero_diff else None
             try:
                 ok, saved = self.engine.finalize_cli_approval(
                     task_id=task_id, approval_id=approval_id, source=source, trusted=trusted,
-                    merge_info=merge_info, commit_subject=commit_subject, pending_cleanup=pending_cleanup,
+                    commit_subject=commit_subject, pending_cleanup=pending_cleanup,
                     zero_diff=zero_diff, combined_evidence=evidence,
                 )
             except StateCommitError:
-                if merge_info.get("merge_commit"):
-                    return False, f"Git 已合入 {merge_info['merge_commit']}，任务状态落盘失败。请先核对合入记录。"
                 return False, "审批结果落盘失败，请重试。"
             if ok:
                 if pending_cleanup:
                     self._try_cleanup(pending_cleanup)
                     saved = self.engine.get_task(task_id) or saved
                 if not zero_diff:
-                    self._notify_hook("on_after_merge", res, saved, merge_info)
+                    self._notify_hook("on_after_merge", res, saved, {})
             return ok, saved
 
         if not zero_diff and snapshot is not None:
             return self._merge_with_combined_verification(
                 res, policy, snapshot, res["approval"]["changed_files"], finish,
-                commit_subject=commit_subject, approval_id=approval_id,
+                source=source, commit_subject=commit_subject, approval_id=approval_id,
             )
         with self._lifecycle_lock:
             if self._verification_cancelled(task_id):
@@ -760,13 +848,15 @@ class CliTaskDispatcher:
 
     def _merge_with_combined_verification(
         self, task: dict, policy: dict, snapshot: tuple[str, str], changed_files: list[str],
-        finish: Callable, *, commit_subject: str | None = None, approval_id: str | None = None,
+        finish: Callable, *, source: str = "ai_policy_gate", commit_subject: str | None = None,
+        approval_id: str | None = None, auto_payload: Callable[[dict], dict] | None = None,
     ):
         """Prepare and check candidates outside lifecycle locks, then commit and finalize together."""
         task_id, spec = task["task_id"], task["cli_spec"]
         repo_root = Path(spec["repo_root"])
         paths = {"allowed_paths": policy.get("allowed_paths"), "forbidden_paths": policy.get("forbidden_paths")}
         manual = approval_id is not None
+        merge_id = f"{task_id}:{approval_id}" if manual else self._auto_merge_id(task)
 
         def cancelled() -> bool:
             if self._verification_cancelled(task_id):
@@ -784,6 +874,11 @@ class CliTaskDispatcher:
             with self._lifecycle_lock:
                 if not cancelled():
                     self.engine.record_cli_event(task_id, event, message, data, role="system")
+
+        def record_staging(target_ref: str, target_head: str, staged_tree: str) -> None:
+            self.engine.record_pending_merge_staging(
+                task_id, merge_id, target_ref=target_ref, target_head=target_head, staged_tree=staged_tree,
+            )
 
         evidence = {}
         for attempt in range(_COMBINED_MERGE_ATTEMPTS):
@@ -822,28 +917,61 @@ class CliTaskDispatcher:
             with self._lifecycle_lock:
                 if cancelled():
                     break
-                if manual:
-                    ok, message = self.engine.validate_pending_approval(task_id, approval_id, trusted=True)
-                    if not ok:
-                        return False, message
                 if error:
-                    return finish(False, error, evidence)
-                merged, result = WorktreeManager.merge_task(
-                    task, repo_root, snapshot, changed_files, **paths, commit_subject=commit_subject,
-                    trusted=manual, cleanup=False, expected_target_head=head,
-                    expected_combined_tree=tree,
-                )
-                if not merged and isinstance(result, dict) and result.get("code") == "target_moved":
+                    return finish(error, evidence)
+                try:
+                    with WorktreeManager._repo_lock(repo_root):
+                        target_ref = WorktreeManager._target_ref(repo_root)
+                        orig_head = head or WorktreeManager._git_output(repo_root, "rev-parse", "--verify", "HEAD").strip()
+                        checkout_clean = WorktreeManager._tracked_checkout_clean(repo_root)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    return finish(str(exc), evidence)
+                if not checkout_clean:
+                    return finish("目标仓存在未提交改动，拒绝合入", evidence)
+                intent = {
+                    "merge_id": merge_id, "mode": "human" if manual else "auto", "repo_root": str(repo_root),
+                    "base_branch": task.get("base_branch"), "target_ref": target_ref, "orig_target_head": orig_head,
+                    "expected_snapshot": list(snapshot), "worktree_path": task["worktree_path"],
+                    "worktree_branch": task["worktree_branch"], "source": source, "trusted": True,
+                    "commit_subject": cli_spec.resolve_commit_subject(task.get("label"), task_id,
+                                                                      commit_subject=commit_subject),
+                }
+                if manual:
+                    intent.update(approval_id=approval_id, combined_evidence=evidence)
+                else:
+                    assert auto_payload is not None
+                    intent.update(auto_payload(evidence))
+                try:
+                    ok, message = self.engine.record_pending_merge(task_id, intent)
+                    if not ok:
+                        return (False, message) if manual else False
+                    merged, result = WorktreeManager.merge_task(
+                        task, repo_root, snapshot, changed_files, **paths, commit_subject=commit_subject,
+                        trusted=manual, cleanup=False, expected_target_head=orig_head, expected_combined_tree=tree,
+                        merge_id=merge_id, before_staging=record_staging,
+                    )
+                except StateCommitError:
+                    if manual:
+                        return False, "合入意图落盘失败，请重试审批。"
+                    raise
+                # A failed Git command can report an error after publishing the ref.
+                finalized = (self._finalize_pending_merge(task, intent, result) if merged
+                             else self.reconcile_pending_merge(task_id))
+                if finalized is not None:
+                    if not manual and not finalized[0]:
+                        _LOG.warning("Could not finalize automatic merge for %s: %s", task_id, finalized[1])
+                    return finalized if manual else False
+                if isinstance(result, dict) and result.get("code") == "target_moved":
                     emit("combined_verify_target_moved", "验证后目标分支已前进", result)
                     if attempt + 1 < _COMBINED_MERGE_ATTEMPTS:
                         continue
-                    return finish(False, "验证期间目标分支持续前进，已达到合入重试上限，请重试审批", evidence)
-                if merged and evidence:
-                    result.update({key: evidence["combined_verification"][key] for key in (
-                        "verified_target_head", "verified_tree", "combined_tree_verified",
-                    )})
-                return finish(merged, result, evidence)
+                    return finish("验证期间目标分支持续前进，已达到合入重试上限，请重试审批", evidence)
+                return finish(result, evidence)
         return (False, "调度器已关闭、任务已取消或审批已变化，不能合入") if manual else False
+
+    @staticmethod
+    def _auto_merge_id(task: dict) -> str:
+        return f"{task['task_id']}:auto:r{task['rework_count'] + 1}"
 
     def rollback_round(
         self, task_id: str, target_round: int, *, mode: str = "rework",
@@ -866,6 +994,10 @@ class CliTaskDispatcher:
             return ok, result
 
         with self._lifecycle_lock:
+            reconciled = self.reconcile_pending_merge(task_id)
+            if reconciled is not None:
+                ok, saved = reconciled
+                return False, "任务已合入并完成" if ok else saved
             result = self.engine.update_cli_rollback(
                 task_id, restore, target_round=target_round, mode=mode, steer_note=steer_note,
                 request_id=request_id, expected_event_seq=expected_event_seq,
@@ -1160,6 +1292,7 @@ class CliTaskDispatcher:
             previous = commit_preflight
             commit_preflight = WorktreeManager.preflight_commit(
                 task, changes, cancelled=lambda: self._verification_cancelled(task_id), on_run=commit_preflight_started,
+                merge_id=self._auto_merge_id(task),
             ) if changes.get("changed_files") else None
             if commit_preflight is not None or previous is not None:
                 self._update_execution(task_id, "record_cli_commit_preflight", commit_preflight)
@@ -1363,50 +1496,46 @@ class CliTaskDispatcher:
                 reason, review.get("escalation_reason") or review.get("rework_instruction"),
             ))))
 
-        def finish(merged: bool = False, merge_result=None, evidence=None):
+        def round_details(current: dict, evidence: dict | None) -> dict:
+            final_review = review | (evidence or {})
+            return {
+                "final_message": final_message,
+                "host_verification": final_review.get("host_verification", host_verification),
+                "prechecks": final_review.get("prechecks", prechecks),
+                "ai_review": final_review or None,
+                "changed_files": changes.get("changed_files", []),
+                "diff_stat": changes.get("diff_stat", ""),
+                "zero_diff": zero_diff,
+                **self._checkpoint_round(current, reviewed_snapshot),
+            }
+
+        def auto_payload(evidence: dict) -> dict:
+            return {"operation": operation, "diff_preview": changes["diff_preview"],
+                    "round_details": round_details(task, evidence)}
+
+        def finish(merge_error=None, evidence=None):
             # Policy evaluation may race shutdown/cancel. Recheck inside the same
             # critical section used by stop requests and retain it through finalization.
             current = self.engine.get_task(task_id)
             if (self._verification_cancelled(task_id) or not current
                     or current["status"] != TaskStatus.RUNNING.value):
                 return False
-            review.update(evidence or {})
-            round_details = {
-                "final_message": final_message,
-                "host_verification": review.get("host_verification", host_verification),
-                "prechecks": review.get("prechecks", prechecks),
-                "ai_review": review or None,
-                "changed_files": changes.get("changed_files", []),
-                "diff_stat": changes.get("diff_stat", ""),
-                "zero_diff": zero_diff,
-                **self._checkpoint_round(current, reviewed_snapshot),
-            }
+            if merge_error is not None:
+                merge_error = str(merge_error)
+                review.update(decision="escalated", escalation_reason=f"自动合入失败：{merge_error}")
+            details = round_details(current, evidence)
             if review.get("decision") == "auto_rework":
-                ok, _ = self._update_execution(task_id, "auto_rework_cli_task", review["rework_instruction"], **round_details)
+                ok, _ = self._update_execution(task_id, "auto_rework_cli_task", review["rework_instruction"], **details)
                 return ok
             if complete_zero_diff:
                 pending_cleanup = self._pending_cleanup(task, Path(spec["repo_root"]))
-                ok, _ = self._update_execution(task_id, "complete_cli_task", pending_cleanup=pending_cleanup, **round_details)
+                ok, _ = self._update_execution(task_id, "complete_cli_task", pending_cleanup=pending_cleanup, **details)
                 if ok:
                     self._try_cleanup(pending_cleanup)
                 return False
-            merge_error = None
-            if reviewed_snapshot is not None and review.get("decision") == "auto_approved":
-                repo_root = Path(spec["repo_root"])
-                if merged:
-                    pending_cleanup = self._pending_cleanup(task, repo_root)
-                    ok, saved = self._update_execution(
-                        task_id, "finalize_ai_auto_approval", operation, diff_preview=changes["diff_preview"],
-                        merge_info=merge_result, pending_cleanup=pending_cleanup, **round_details)
-                    if ok:
-                        self._try_cleanup(pending_cleanup)
-                        self._notify_hook("on_after_merge", task, saved, merge_result)
-                    return False
-                merge_error = str(merge_result)
-                review.update(decision="escalated", escalation_reason=f"自动合入失败：{merge_error}")
             if reviewed_snapshot is None:
                 self._update_execution(
-                    task_id, "fail_cli_task", f"review_snapshot_failed: {error or '无法生成工作区快照'}", **round_details)
+                    task_id, "fail_cli_task", f"review_snapshot_failed: {error or '无法生成工作区快照'}", **details)
                 return False
             missing_gates = []
             if (gate_blocks or violations) and (spec.get("auto_review") or verify_configured):
@@ -1420,14 +1549,14 @@ class CliTaskDispatcher:
                 task_id, "set_cli_waiting_approval", operation, diff_preview=changes["diff_preview"],
                 escalation_reason=review.get("escalation_reason"), merge_error=merge_error,
                 missing_gates=missing_gates, review_gate_blocks=gate_blocks if not violations else [],
-                **round_details)
+                **details)
             if ok:
                 self._notify_hook("on_waiting_approval", task, saved)
             return False
 
         if reviewed_snapshot is not None and review.get("decision") == "auto_approved":
             return self._merge_with_combined_verification(
-                task, policy, reviewed_snapshot, changes["changed_files"], finish,
+                task, policy, reviewed_snapshot, changes["changed_files"], finish, auto_payload=auto_payload,
             )
         with self._lifecycle_lock:
             return finish()
@@ -1533,6 +1662,9 @@ class CliTaskDispatcher:
             with self._lifecycle_lock:
                 current = self.engine.get_task(task_id)
                 if not current or current["status"] not in {TaskStatus.QUEUED, TaskStatus.RUNNING}:
+                    return
+                if current.get("pending_merge"):
+                    _LOG.exception("CLI task %s stopped with a pending merge", task_id)
                     return
                 if self._verification_cancelled(task_id):
                     return

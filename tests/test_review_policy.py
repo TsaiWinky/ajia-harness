@@ -706,7 +706,7 @@ def test_squash_refuses_dirty_target_without_touching_it(running_review_task, di
     assert _git_output(repo, "ls-files", "--stage") == index
     task = engine.get_task(tid)
     assert _git_output(repo, "rev-parse", "HEAD") == task["base_commit"]
-    assert task["status"] == "waiting_for_approval" and wt.exists()
+    assert task["status"] == "waiting_for_approval" and task["pending_merge"] is None and wt.exists()
 
 
 @pytest.mark.parametrize("overlap", [False, True])

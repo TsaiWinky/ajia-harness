@@ -568,6 +568,7 @@ class WorktreeManager:
     def preflight_commit(
         cls, task: dict[str, Any], changes: dict[str, Any], *, timeout_sec: float = 20,
         cancelled: Callable[[], bool] = lambda: False, on_run: Callable[[], None] = lambda: None,
+        merge_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Run the target's commit hooks against the task's squash in a disposable worktree."""
         worktree = task.get("worktree_path")
@@ -590,6 +591,7 @@ class WorktreeManager:
         live_head, live_tree = snapshot
         subject = resolve_commit_subject(task.get("label"), task["task_id"])
         assert subject is not None
+        commit_message = cls._squash_message(subject, merge_id)
         results: list[dict[str, Any]] = []
 
         def outcome(action: str, reason: str = "") -> dict[str, Any]:
@@ -633,7 +635,7 @@ class WorktreeManager:
                 env["GIT_INDEX_FILE"] = checked(("rev-parse", "--path-format=absolute", "--git-path", "index"))
                 for name in _COMMIT_HOOKS:
                     if name == "prepare-commit-msg":
-                        message.write_text(subject + "\n", encoding="utf-8")
+                        message.write_text(commit_message + "\n", encoding="utf-8")
                     if name not in executable:
                         continue
                     args: tuple[str, ...] = ()
@@ -656,9 +658,11 @@ class WorktreeManager:
                     return outcome("auto_rework", f"提交预检无法读取暂存树\n{detail}")
                 if tree["output_tail"] != live_tree:
                     return outcome("auto_rework", "提交钩子修改了暂存内容，提交树与任务快照不一致")
-                if not message.is_file() or message.read_text(encoding="utf-8").partition("\n")[0].strip() != subject:
-                    return outcome("auto_rework", "提交钩子修改了 Squash 提交主题")
+                cls._check_squash_message(message.read_text(encoding="utf-8") if message.is_file() else "",
+                                          subject, merge_id)
                 return outcome("pass")
+            except _MergeRejected as exc:
+                return outcome("auto_rework", str(exc))
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 return outcome("escalate", f"无法完成隔离提交预检：{exc}")
             finally:
@@ -1022,7 +1026,7 @@ class WorktreeManager:
         ancestor = cls._git(repo_root, "merge-base", "--is-ancestor", effective_base, target_head)
         if ancestor.returncode:
             raise _MergeRejected("目标分支历史已改写，请重新验证和审查")
-        if git(repo_root, "status", "--porcelain", "--untracked-files=no").strip():
+        if not cls._tracked_checkout_clean(repo_root):
             raise _MergeRejected("目标仓存在未提交改动，拒绝合入")
 
         task_files, _ = cls._parse_name_status(git(worktree_path, "diff", *diff_args, effective_base, live_tree))
@@ -1057,10 +1061,12 @@ class WorktreeManager:
         return result.stdout
 
     @classmethod
-    def _squash_source(cls, worktree_path: Path, inputs: _MergeInputs, subject: str) -> str:
+    def _squash_source(
+        cls, worktree_path: Path, inputs: _MergeInputs, subject: str, merge_id: str | None = None,
+    ) -> str:
         return cls._merge_git(
             worktree_path, *_COMMIT_IDENTITY, "commit-tree", inputs.task_tree, "-p", inputs.effective_base,
-            "-m", subject, commit=True,
+            "-m", cls._squash_message(subject, merge_id), commit=True,
         ).strip()
 
     @classmethod
@@ -1081,8 +1087,28 @@ class WorktreeManager:
             raise _MergeRejected(_SNAPSHOT_ERROR)
         return staged_tree
 
+    @staticmethod
+    def _merge_trailer(merge_id: str) -> str:
+        if not merge_id or merge_id.strip() != merge_id or any(c in merge_id for c in "\r\n\0"):
+            raise ValueError("Invalid merge ID")
+        return f"Ajia-Merge-Id: {merge_id}"
+
     @classmethod
-    def _commit_squash(cls, repo_root: Path, target_head: str, staged_tree: str, subject: str) -> str:
+    def _squash_message(cls, subject: str, merge_id: str | None) -> str:
+        return subject if merge_id is None else f"{subject}\n\n{cls._merge_trailer(merge_id)}"
+
+    @classmethod
+    def _check_squash_message(cls, message: str, subject: str, merge_id: str | None) -> None:
+        first_line, _, body = message.partition("\n")
+        if first_line != subject or (merge_id is not None and body and not body.startswith("\n")):
+            raise _MergeRejected("提交钩子修改了 Squash 提交主题，请重新验证和审查")
+        if merge_id is not None and cls._merge_trailer(merge_id) not in body.split("\n"):
+            raise _MergeRejected("提交钩子修改了 Ajia-Merge-Id trailer，请重新验证和审查")
+
+    @classmethod
+    def _commit_squash(
+        cls, repo_root: Path, target_head: str, staged_tree: str, subject: str, merge_id: str | None,
+    ) -> str:
         """Use Git's commit machinery and hooks while keeping the target ref untouched."""
         scratch = Path(tempfile.mkdtemp(prefix="ajia-squash-commit-")) / "worktree"
         git = cls._merge_git
@@ -1103,12 +1129,11 @@ class WorktreeManager:
                 "GIT_WORK_TREE": str(repo_root.resolve()),
                 "GIT_INDEX_FILE": git(repo_root, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip("\n"),
             }
-            git(repo_root, *_COMMIT_IDENTITY, "commit", "-m", subject, env=env)
+            git(repo_root, *_COMMIT_IDENTITY, "commit", "-m", cls._squash_message(subject, merge_id), env=env)
             commit = git(scratch, "rev-parse", "--verify", "HEAD").strip()
             if git(scratch, "rev-parse", f"{commit}^{{tree}}").strip() != staged_tree:
                 raise _MergeRejected("提交内容与已审查快照不一致，请重新验证和审查")
-            if git(scratch, "show", "-s", "--format=%B", commit).partition("\n")[0] != subject:
-                raise _MergeRejected("提交钩子修改了 Squash 提交主题，请重新验证和审查")
+            cls._check_squash_message(git(scratch, "show", "-s", "--format=%B", commit), subject, merge_id)
             if git(scratch, "rev-list", "--parents", "-1", commit).split()[1:] != [target_head]:
                 raise _MergeRejected("Squash 提交的基线已变化，请重新验证和审查")
             return commit
@@ -1121,6 +1146,103 @@ class WorktreeManager:
         if branch.returncode not in (0, 1):
             raise RuntimeError(branch.stderr.strip())
         return branch.stdout.strip() if branch.returncode == 0 else "HEAD"
+
+    @classmethod
+    def _tracked_checkout_clean(cls, repo_root: Path) -> bool:
+        return not cls._git_output(repo_root, "--no-optional-locks", "status", "--porcelain",
+                                   "--untracked-files=no", "--ignore-submodules=none").strip()
+
+    @classmethod
+    def _has_untracked_squash_additions(cls, repo_root: Path, head: str, staged_tree: str) -> bool:
+        git = cls._git_output
+        added = git(repo_root, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z",
+                    head, staged_tree, "--").split("\0")[:-1]
+        return bool(added and git(repo_root, "--literal-pathspecs", "ls-files", "--others", "-z", "--", *added))
+
+    @classmethod
+    def find_merged_commit(
+        cls, repo_root: Path, *, merge_id: str, orig_target_head: str, base_branch: str | None = None,
+        target_ref: str | None = None, worktree_branch: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Find a published squash on the base branch or the current checkout."""
+        trailer = cls._merge_trailer(merge_id)
+        with cls._repo_lock(repo_root):
+            git = cls._git_output
+            original = git(repo_root, "rev-parse", "--verify", f"{orig_target_head}^{{commit}}").strip()
+            refs = [target_ref or cls._target_ref(repo_root), "HEAD"]
+            if base_branch:
+                refs.append(f"refs/heads/{base_branch}")
+            scanned = set()
+            for ref in dict.fromkeys(refs):
+                tip = cls._git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+                if tip.returncode == 1:
+                    continue
+                if tip.returncode:
+                    raise RuntimeError(f"Could not resolve {ref}: {tip.stderr.strip()}")
+                oid = tip.stdout.strip()
+                if oid in scanned:
+                    continue
+                scanned.add(oid)
+                matches = git(repo_root, "log", "--format=%H", "--fixed-strings", f"--grep={trailer}", f"{original}..{oid}")
+                for commit in matches.splitlines():
+                    body = git(repo_root, "show", "-s", "--format=%B", commit).partition("\n")[2]
+                    if trailer in body.split("\n"):
+                        return {"merged_branch": worktree_branch or ref.removeprefix("refs/heads/"),
+                                "merge_commit": git(repo_root, "rev-parse", "--short", commit).strip(),
+                                "merge_commit_full": commit}
+            if not scanned:
+                raise RuntimeError("No target ref is available for merge reconciliation")
+            return None
+
+    @classmethod
+    def recover_squash_checkout(
+        cls, repo_root: Path, *, merge_id: str, orig_target_head: str, published: bool,
+        target_ref: str | None = None, staged_tree: str | None = None,
+    ) -> None:
+        """Roll back a known index tree or leave ambiguous staging and local edits in place."""
+        git = cls._git_output
+        with cls._repo_lock(repo_root):
+            git_dir = Path(git(repo_root, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+            if not published:
+                if any((git_dir / name).exists() for name in (
+                    "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+                )):
+                    raise RuntimeError("目标仓有未结束的 Git 操作，无法安全清除合入意图")
+                if cls._tracked_checkout_clean(repo_root):
+                    if staged_tree is not None and cls._has_untracked_squash_additions(repo_root, orig_target_head, staged_tree):
+                        raise RuntimeError("目标仓存在归属不明的未跟踪文件，保留合入意图")
+                else:
+                    index_matches = staged_tree is not None and cls._git(
+                        repo_root, "--no-optional-locks", "diff", "--cached", "--quiet", "--no-ext-diff",
+                        "--ignore-submodules=none", staged_tree, "--",
+                    ).returncode == 0
+                    if not index_matches or cls._target_ref(repo_root) != target_ref:
+                        raise RuntimeError("目标仓改动归属不明，保留暂存内容和合入意图")
+                    head = git(repo_root, "rev-parse", "--verify", "HEAD").strip()
+                    if cls._git(repo_root, "merge-base", "--is-ancestor", orig_target_head, head).returncode:
+                        raise RuntimeError("目标分支历史已变化，无法安全回滚未完成的 Squash")
+                    checkout_root = Path(git(repo_root, "rev-parse", "--show-toplevel").rstrip("\n"))
+                    paths = git(checkout_root, "diff", "--name-only", "--no-renames", "-z",
+                                staged_tree, head, "--").split("\0")[:-1]
+                    missing = [path for path in paths if not os.path.lexists(checkout_root / path)]
+                    # read-tree can recreate a missing file that both trees track.
+                    if missing and git(checkout_root, "--literal-pathspecs", "diff", "--name-only", "--no-renames",
+                                       "--diff-filter=MT", "-z", staged_tree, head, "--", *missing):
+                        raise RuntimeError("目标工作区缺少回滚涉及的已跟踪文件，保留删除现场和合入意图")
+                    checkout_matches = not paths or cls._git(
+                        checkout_root, "--literal-pathspecs", "--no-optional-locks", "diff", "--quiet",
+                        "--no-ext-diff", "--ignore-submodules=none", head, "--", *paths,
+                    ).returncode == 0
+                    # Leave an already-restored working copy alone. Otherwise Git protects local edits.
+                    git(repo_root, "read-tree", "-m", "-i" if checkout_matches else "-u", staged_tree, head)
+
+            message = git_dir / "SQUASH_MSG"
+            try:
+                lines = message.read_text(encoding="utf-8", errors="replace").splitlines()
+            except FileNotFoundError:
+                return
+            if f"    {cls._merge_trailer(merge_id)}" in lines:
+                message.unlink(missing_ok=True)
 
     @classmethod
     def _restore_target_checkout(
@@ -1207,6 +1329,8 @@ class WorktreeManager:
         changed_files: list[str] | None, *, allowed_paths: list[str] | None, forbidden_paths: list[str] | None,
         commit_subject: str | None = None, trusted: bool = False, cleanup: bool = True,
         expected_target_head: str | None = None, expected_combined_tree: str | None = None,
+        merge_id: str | None = None,
+        before_staging: Callable[[str, str, str], None] | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         return cls.merge_and_cleanup(
             repo_root, Path(task["worktree_path"]), task["worktree_branch"], task["task_id"], task.get("label"),
@@ -1214,6 +1338,7 @@ class WorktreeManager:
             expected_changed_files=changed_files, allowed_paths=allowed_paths, forbidden_paths=forbidden_paths,
             commit_subject=commit_subject, trusted=trusted, cleanup=cleanup,
             expected_target_head=expected_target_head, expected_combined_tree=expected_combined_tree,
+            merge_id=merge_id, before_staging=before_staging,
         )
 
     @classmethod
@@ -1236,6 +1361,8 @@ class WorktreeManager:
         cleanup: bool = True,
         expected_target_head: str | None = None,
         expected_combined_tree: str | None = None,
+        merge_id: str | None = None,
+        before_staging: Callable[[str, str, str], None] | None = None,
     ) -> tuple[bool, dict[str, Any] | str]:
         merge_error = f"Merge failed (worktree preserved at {worktree_path})"
         git = cls._merge_git
@@ -1259,22 +1386,40 @@ class WorktreeManager:
                     base_commit=base_commit, base_branch=base_branch,
                     expected_changed_files=expected_changed_files, trusted=trusted,
                 )
-                ephemeral_sha = cls._squash_source(worktree_path, inputs, subject)
+                ephemeral_sha = cls._squash_source(worktree_path, inputs, subject, merge_id)
+                planned_tree = expected_combined_tree
+                if before_staging is not None:
+                    if planned_tree is None:
+                        planned_tree = (git(repo_root, "merge-tree", "--write-tree", orig_target_head, ephemeral_sha).strip()
+                                        if inputs.target_advanced else inputs.task_tree)
+                    if cls._has_untracked_squash_additions(repo_root, orig_target_head, planned_tree):
+                        raise RuntimeError("目标仓存在与 Squash 冲突的未跟踪或忽略文件，拒绝合入")
             except _MergeRejected as exc:
                 return False, str(exc)
             except _GIT_ERRORS as exc:
                 return False, f"{merge_error}: {exc}"
 
+            if before_staging is not None:
+                assert planned_tree is not None
+                before_staging(target_ref, orig_target_head, planned_tree)
+
             failure = staged_tree = None
             try:
+                if before_staging is not None:
+                    current_head = git(repo_root, "rev-parse", "--verify", "HEAD").strip()
+                    if current_head != orig_target_head or cls._target_ref(repo_root) != target_ref:
+                        return False, target_moved(orig_target_head, current_head)
+                    if not cls._tracked_checkout_clean(repo_root):
+                        raise _MergeRejected("目标仓存在未提交改动，拒绝合入")
                 staged_tree = cls._stage_squash(
                     repo_root, ephemeral_sha, inputs, allowed_paths=allowed_paths, forbidden_paths=forbidden_paths,
                 )
-                if expected_combined_tree is not None and staged_tree != expected_combined_tree:
+                if planned_tree is not None and staged_tree != planned_tree:
                     raise _MergeRejected("暂存树与已验证的组合树不一致，请重新验证和审查")
-                merge_oid = cls._commit_squash(repo_root, orig_target_head, staged_tree, subject)
+                merge_oid = cls._commit_squash(repo_root, orig_target_head, staged_tree, subject, merge_id)
                 head_sha = git(repo_root, "rev-parse", "--short", merge_oid).strip()
-                cls._clear_squash_messages(repo_root)
+                if merge_id is None:
+                    cls._clear_squash_messages(repo_root)
                 if cls._target_ref(repo_root) != target_ref:
                     raise _MergeRejected("目标仓已切换分支，请重新验证和审查")
                 try:
@@ -1284,6 +1429,9 @@ class WorktreeManager:
                     # A reference hook can time out after the ref transaction commits.
                     if git(repo_root, "rev-parse", "--verify", target_ref).strip() != merge_oid:
                         raise
+                if merge_id is not None:
+                    cls.recover_squash_checkout(repo_root, merge_id=merge_id, orig_target_head=orig_target_head,
+                                                published=True)
             except _MergeRejected as exc:
                 failure = str(exc)
             except _GIT_ERRORS as exc:
@@ -1293,8 +1441,10 @@ class WorktreeManager:
                 current_head = orig_target_head
                 try:
                     current_head = git(repo_root, "rev-parse", "--verify", target_ref).strip()
-                    cls._restore_target_checkout(repo_root, target_ref, orig_target_head, staged_tree)
-                    cls._clear_squash_messages(repo_root)
+                    # Journaled merges defer rollback to reconciliation, which checks for publication first.
+                    if before_staging is None:
+                        cls._restore_target_checkout(repo_root, target_ref, orig_target_head, staged_tree)
+                        cls._clear_squash_messages(repo_root)
                 except _GIT_ERRORS as exc:
                     failure = f"{failure}\n目标仓回滚失败：{exc}"
                 else:

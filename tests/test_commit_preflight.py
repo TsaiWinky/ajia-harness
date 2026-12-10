@@ -205,6 +205,8 @@ printf '\nprepared\n' >> "$1"
 ''')
     install_hook(h.hooks, "commit-msg", '''
 subject=$(head -n1 "$1")
+test -z "$(sed -n '2p' "$1")"
+grep -Eq '^Ajia-Merge-Id: task_[0-9a-f]+:(auto:r[0-9]+|apr_[0-9a-f]+)$' "$1"
 grep -qx prepared "$1"
 if ! git show :CHANGELOG.md | grep -Fxq "## $subject"; then
   printf 'CHANGELOG heading must use: %s\n' "$subject" >&2
@@ -274,7 +276,9 @@ fi
         ok, task = h.dispatcher.resolve_approval(tid, approval["approval_id"], "approve", "localhost_web_ui", True)
         assert ok, task
     assert post.read_text() == "post\n"
-    assert git(h.target, "log", "-1", "--format=%B") == "fix: calibrate\n\nprepared"
+    key = f"auto:r{passed['round']}" if auto_review else approval["approval_id"]
+    assert git(h.target, "log", "-1", "--format=%s") == "fix: calibrate"
+    assert git(h.target, "log", "-1", "--format=%B") == f"fix: calibrate\n\nAjia-Merge-Id: {tid}:{key}\n\nprepared"
     assert git(h.target, "rev-list", "--count", "HEAD") == "2"
     assert git(h.main, "log", "-1", "--format=%s") == "base"
     assert "ajia-commit-preflight-" not in git(h.target, "worktree", "list", "--porcelain")

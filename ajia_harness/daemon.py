@@ -1467,6 +1467,7 @@ def _serve_daemon(args: argparse.Namespace, state_path: Path) -> int:
         state.server = server
         listener.callback(server.server_close)
 
+        dispatcher.reconcile_pending_merges()
         recovered = engine.recover_orphaned_cli_tasks()
         dispatcher.retry_pending_cleanups()
         if recovered:
