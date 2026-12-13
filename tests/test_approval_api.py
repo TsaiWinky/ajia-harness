@@ -1527,3 +1527,373 @@ def test_approval_api_include_diff_zero_and_source_allowlist(api):
     assert code_ok == 200
     assert state.dispatcher.resolve_approval.call_args.kwargs["source"] == "mcp_app_ui"
     assert state.dispatcher.resolve_approval.call_args.kwargs["trusted"] is True
+
+
+def test_ui_preferences_storage_and_daemon_endpoints(api, tmp_path):
+    from ajia_harness import ui_preferences
+
+    state, assets, request = api
+    (assets / "mcp_app.html").write_text("<html><head></head><body>ok</body></html>", encoding="utf-8")
+    task = approval_task(state)
+    tid = task["task_id"]
+    aid = task["approval"]["approval_id"]
+
+    # Default preferences are empty and read tolerates missing/corrupt/symlink files
+    code, _, raw = request("GET", "/api/ui-preferences", headers={})
+    assert code == 200 and json.loads(raw) == {"ok": True, "ui_preferences": {}}
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    assert ui_preferences.read_ui_preferences(corrupt) == {}
+    corrupt.write_text(json.dumps({"locale": "fr"}), encoding="utf-8")
+    assert ui_preferences.read_ui_preferences(corrupt) == {}
+    target_real = tmp_path / "real.json"
+    target_real.write_text(json.dumps({"locale": "en"}), encoding="utf-8")
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(target_real)
+    assert ui_preferences.read_ui_preferences(sym) == {}
+
+    # Reject invalid preference payloads
+    for bad in (b"{}", b'{"locale":"fr"}', b'{"locale":123}', b'["en"]'):
+        bad_code, _, bad_raw = request("POST", "/api/ui-preferences", bad, headers={})
+        assert bad_code == 400 and json.loads(bad_raw)["ok"] is False
+
+    # Saving works without approval token and persists across DaemonState reloads
+    code, _, raw = request("POST", "/api/ui-preferences", b'{"locale":"en"}', headers={})
+    assert code == 200 and json.loads(raw) == {"ok": True, "ui_preferences": {"locale": "en"}}
+    assert json.loads(state.ui_preferences_path.read_text(encoding="utf-8")) == {"locale": "en"}
+
+    restarted = daemon.DaemonState(state.engine, state.dispatcher, Mock(), "127.0.0.1", 18923)
+    assert restarted.get_ui_preferences() == {"locale": "en"}
+
+    # Dashboard, Brief, Approval(include_diff=0), Task(include_ui_preferences=1), and HTML bootstraps carry it
+    assert json.loads(request("GET", "/api/ui-preferences", headers={})[2])["ui_preferences"] == {"locale": "en"}
+    assert json.loads(request("GET", "/api/tasks", headers={})[2])["ui_preferences"] == {"locale": "en"}
+    assert json.loads(request("GET", f"/api/brief?task_id={tid}", headers={})[2])["ui_preferences"] == {"locale": "en"}
+    assert json.loads(request("GET", f"/api/approve?task_id={tid}&approval_id={aid}&include_diff=0", headers={})[2])[
+        "ui_preferences"
+    ] == {"locale": "en"}
+    assert json.loads(request("GET", f"/tasks/{tid}?include_worktree=1&include_ui_preferences=1", headers={})[2])[
+        "ui_preferences"
+    ] == {"locale": "en"}
+    assert "ui_preferences" not in json.loads(request("GET", f"/tasks/{tid}", headers={})[2])
+
+    for route in ("/", f"/?task_id={tid}", f"/?task_id=missing", f"/approve?task_id={tid}&approval_id={aid}"):
+        html_code, _, html_raw = request("GET", route, headers={})
+        assert html_code == 200
+        page = html_raw.decode("utf-8")
+        boot = json.loads(
+            page.split('<script id="ajia-web-bootstrap" type="application/json">', 1)[1].split("</script>", 1)[0]
+        )
+        assert boot["ui_preferences"] == {"locale": "en"}
+
+
+@pytest.mark.parametrize("mode", ["a", "b"])
+def test_mcp_app_ui_preferences_roundtrip(api, tmp_path, monkeypatch, mode):
+    state, _, request = api
+    data_dir = tmp_path / f"data_{mode}"
+    monkeypatch.setenv("AJIA_HARNESS_DATA_DIR", str(data_dir))
+    task = approval_task(state) if mode == "b" else None
+
+    if mode == "b":
+        def fake_http(method, url, payload=None, **kwargs):
+            parsed = urlsplit(url)
+            route = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            code, _, raw = request(method, route, body)
+            return code, json.loads(raw)
+
+        monkeypatch.setattr(server, "_http_json", fake_http)
+
+    async def exercise():
+        c2s_w, c2s_r = anyio.create_memory_object_stream(16)
+        s2c_w, s2c_r = anyio.create_memory_object_stream(16)
+
+        @asynccontextmanager
+        async def streams():
+            yield c2s_r, s2c_w
+
+        monkeypatch.setattr(server, "stdio_server", streams)
+        monkeypatch.setattr(server.signal, "signal", lambda *_: None)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(server.run_server, mode, state.base_url, tmp_path / f"logs_{mode}", True)
+            async with c2s_w, s2c_r, ClientSession(s2c_r, c2s_w) as session:
+                await session.initialize()
+                invalid = await session.call_tool("app_set_ui_preferences", {"locale": "de"})
+                assert invalid.is_error is True
+
+                saved = await session.call_tool("app_set_ui_preferences", {"locale": "en"})
+                assert saved.is_error is False
+                assert saved.structured_content["ok"] is True
+                assert saved.structured_content["ui_preferences"] == {"locale": "en"}
+
+                opened = await session.call_tool("open_harness_ui", {})
+                assert opened.structured_content["ui_preferences"] == {"locale": "en"}
+
+                listed = await session.call_tool("app_list_tasks", {})
+                assert listed.structured_content["ui_preferences"] == {"locale": "en"}
+
+                if mode == "b":
+                    assert task is not None
+                    brief = await session.call_tool("app_get_task_brief", {"task_id": task["task_id"]})
+                    assert brief.structured_content["ui_preferences"] == {"locale": "en"}
+                    brief_apr = await session.call_tool(
+                        "app_get_task_brief",
+                        {"task_id": task["task_id"], "approval_id": task["approval"]["approval_id"]},
+                    )
+                    assert brief_apr.structured_content["ui_preferences"] == {"locale": "en"}
+
+                switched = await session.call_tool("app_set_ui_preferences", {"locale": "zh"})
+                assert switched.is_error is False
+                assert switched.structured_content["ui_preferences"] == {"locale": "zh"}
+                assert (await session.call_tool("app_list_tasks", {})).structured_content["ui_preferences"] == {
+                    "locale": "zh"
+                }
+
+    anyio.run(exercise)
+    if mode == "a":
+        prefs_file = data_dir / "runtime" / "ui_preferences.json"
+        assert json.loads(prefs_file.read_text(encoding="utf-8")) == {"locale": "zh"}
+    else:
+        assert state.get_ui_preferences() == {"locale": "zh"}
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_retained_approval_cannot_change_a_terminal_task(api, monkeypatch, terminal):
+    state, _, request = api
+    rec = approval_task(state)
+    tid, approval = rec["task_id"], rec["approval"]
+    stop = state.engine.cancel_task if terminal == "cancelled" else state.engine.fail_task
+    assert stop(tid)[0]
+    saved = state.engine.get_task(tid)
+    for route in ("/api/brief", "/api/approve", "/api/approve?include_diff=0"):
+        path = route + ("&" if "?" in route else "?") + "task_id=" + tid
+        payload = json.loads(request("GET", path)[2])
+        assert payload["approval"]["is_pending"] is False
+    listed, = json.loads(request("GET", "/api/tasks")[2])["tasks"]
+    assert listed["status"] == terminal and listed["approval"]["is_pending"] is False
+    assert server._compact_task(saved)["approval"]["is_pending"] is False
+    monkeypatch.setattr(daemon.time, "time", lambda: approval["expires_at"] + 30)
+    assert not state.engine.validate_pending_approval(tid, approval["approval_id"], trusted=True)[0]
+    assert state.engine.get_task(tid) == saved
+
+
+def test_expiration_boundary_is_shared_by_console_and_engine(api, monkeypatch):
+    state, _, request = api
+    task = approval_task(state)
+    tid, approval = task["task_id"], task["approval"]
+    monkeypatch.setattr(daemon.time, "time", lambda: approval["expires_at"])
+    payload = json.loads(request("GET", "/api/brief?task_id=" + tid)[2])
+    assert not payload["approval"]["is_pending"]
+    assert not state.engine.validate_pending_approval(tid, approval["approval_id"], trusted=True)[0]
+    assert state.engine.get_task(tid)["error"] == "approval_expired"
+
+
+def test_dashboard_skips_event_serialization_but_preserves_total(api, monkeypatch):
+    from ajia_harness import task_engine
+
+    state, _, request = api
+    task = approval_task(state)
+    original = task_engine.asdict
+
+    def no_events(obj):
+        assert not isinstance(obj, task_engine.TaskEvent)
+        return original(obj)
+
+    monkeypatch.setattr(task_engine, "asdict", no_events)
+    entry, = json.loads(request("GET", "/api/tasks")[2])["tasks"]
+    assert entry["events"] == [] and entry["events_total"] == len(task["events"]) > 0
+    assert server._compact_task(entry, include_events=False) == entry
+
+
+@pytest.mark.parametrize("field,value", [
+    ("auto_review", "false"), ("auto_review", 1), ("prompt", ["oops"]), ("role", ["coder"]),
+    ("depends_on", "task_a"), ("depends_on", [" "]), ("depends_on", [None]),
+])
+def test_bad_dispatch_values_never_queue_a_task(api, field, value):
+    state, _, request = api
+    raw = json.dumps({"prompt": "do work", field: value}).encode()
+    code, _, body = request("POST", "/cli-tasks", raw)
+    assert code == 400 and field in json.loads(body)["error"]
+    assert state.engine.list_tasks() == []
+    state.dispatcher.poll_and_dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [
+    {"instruction": 42}, {"timeout_sec": "invalid"}, {"timeout_sec": False}, {"source": []},
+])
+def test_invalid_resume_request_is_non_mutating(api, tmp_path, invalid):
+    state, _, request = api
+    engine = state.engine
+    tid = engine.start_cli_task("try", str(tmp_path))["task_id"]
+    engine.mark_cli_running(tid, worktree_path=str(tmp_path))
+    engine.fail_cli_task(tid, "timeout")
+    before = engine.get_task(tid)
+    state.dispatcher.resume_cli_task.side_effect = engine.resume_cli_task
+    code, _, raw = request("POST", f"/tasks/{tid}/resume", json.dumps(invalid).encode())
+    assert code == 400 and next(iter(invalid)) in json.loads(raw)["error"]
+    assert engine.get_task(tid) == before
+    state.dispatcher.poll_and_dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [
+    b"[]", b"[", b'{"label":{}}', b'{"duration_sec":null}', b'{"total_steps":true}',
+    b'{"fail_at_step":"crash"}', b'{"require_approval":"false"}',
+])
+def test_invalid_mock_task_options_return_400_without_creating_task(api, body):
+    state, _, request = api
+    code, _, raw = request("POST", "/tasks", body)
+    assert code == 400 and json.loads(raw)["error"]
+    assert not state.engine.list_tasks()
+
+
+@pytest.mark.parametrize("action, body", [
+    ("steer", {"instruction": []}), ("steer", {"instruction": "   "}), ("fail", {"error": {}}),
+    ("approve", {"decision": "rework", "steer_note": 1}), ("rework", {"source": [], "feedback": "review"}),
+])
+def test_malformed_actions_cannot_corrupt_task_history(api, action, body):
+    state, _, request = api
+    task = approval_task(state)
+    tid = task["task_id"]
+    code, _, raw = request("POST", f"/tasks/{tid}/{action}", json.dumps(body).encode())
+    assert code == 400 and json.loads(raw)["error"]
+    assert task == state.engine.get_task(tid)
+    state.dispatcher.resolve_approval.assert_not_called()
+
+
+def test_commit_error_restores_task_and_returns_retryable_response(api, monkeypatch):
+    state, _, request = api
+    task = approval_task(state)
+    tid = task["task_id"]
+    monkeypatch.setattr(state.engine, "_write_snapshot", Mock(side_effect=OSError("private path")))
+    for url in (f"/tasks/{tid}/fail", "/tasks", "/tasks/prune"):
+        code, headers, raw = request("POST", url, b"{}")
+        assert code == 503 and headers["Cache-Control"] == "no-store"
+        assert not json.loads(raw)["ok"] and b"private path" not in raw
+        assert state.engine.list_tasks() == [task]
+
+
+@pytest.mark.parametrize("policy", [
+    {"allow_deletions": "false"}, {"enabled": "false"}, {"require_tests_passed": 0},
+    {"max_auto_rework": "2"}, {"max_diff_lines": -1}, {"verify_timeout_sec": 0}, {"allowed_paths": "src"},
+])
+def test_malformed_review_policy_never_enables_a_gate_or_starts_a_worker(api, policy):
+    state, _, request = api
+    args = {"prompt": "test", "sandbox": "workspace-write", "review_policy": policy}
+    code, _, raw = request("POST", "/cli-tasks", json.dumps(args).encode())
+    assert code == 400 and next(iter(policy)) in json.loads(raw)["error"]
+    assert not state.engine.list_tasks()
+    state.dispatcher.poll_and_dispatch.assert_not_called()
+
+
+def test_approval_excludes_simultaneous_reject_rework_and_rollback(api, tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    state, _, _ = api
+    task = approval_task(state)
+    tid, aid = task["task_id"], task["approval"]["approval_id"]
+    dispatcher = daemon.CliTaskDispatcher(state.engine, worktree_root=tmp_path / "trees")
+    verifying, release = threading.Event(), threading.Event()
+
+    def hold_verification(*args):
+        verifying.set()
+        assert release.wait(5)
+        return False, "verification failed"
+
+    monkeypatch.setattr(dispatcher, "_approve_cli_task", hold_verification)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(dispatcher.resolve_approval, tid, aid, "approve", "test", True)
+            try:
+                assert verifying.wait(3)
+                for decision in ("approve", "reject", "rework", "continue_review"):
+                    ok, error = dispatcher.resolve_approval(tid, aid, decision, "test", True, "please update")
+                    assert not ok and "正在验证" in error
+                ok, error = dispatcher.rollback_round(tid, 1)
+                assert not ok and "正在验证" in error
+                assert task == state.engine.get_task(tid)
+            finally:
+                release.set()
+            assert pending.result() == (False, "verification failed")
+        assert dispatcher.resolve_approval(tid, aid, "reject", "test", True)[0]
+    finally:
+        dispatcher.shutdown(wait=True)
+
+
+def test_local_login_keeps_return_target_escaped_and_does_not_echo_invalid_token(api):
+    state, _, request = api
+    state.set_ui_preferences({"locale": "en"})
+    form = urlencode({"task_id": 'a"<test>', "approval_id": "b&2", "approval_token": "错误令牌"}).encode()
+    code, headers, body = request("POST", "/approval-login", form, headers={})
+    assert code == 403 and "Set-Cookie" not in headers
+    page = body.decode()
+    assert 'lang="en"' in page and 'role="alert"' in page
+    assert "错误令牌" not in page and state.approval_token not in page
+    assert 'value="a&quot;&lt;test&gt;"' in page and 'value="b&amp;2"' in page
+
+
+def test_prune_preserves_failed_cleanup_across_restart_and_retries_on_request(api, tmp_path, monkeypatch):
+    state, _, request = api
+    engine = state.engine
+    tid = engine.start_cli_task("work", str(tmp_path))["task_id"]
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    engine.mark_cli_running(tid, worktree_path=str(tree))
+    engine.fail_cli_task(tid, "timeout")
+    other = engine.start_task()["task_id"]
+    engine.fail_task(other)
+    active = engine.start_task()["task_id"]
+
+    def fail_first(*args):
+        # Do not prune newly finished tasks or let a resume race cleanup.
+        assert engine.fail_task(active)[0]
+        assert not engine.resume_cli_task(tid)[0]
+        raise OSError("worktree busy")
+
+    cleanup = Mock(side_effect=fail_first)
+    monkeypatch.setattr(daemon.WorktreeManager, "cleanup", cleanup)
+    code, _, raw = request("POST", "/tasks/prune")
+    assert code == 200 and [t["task_id"] for t in json.loads(raw)["pruned"]] == [other]
+    state.engine = restored = TaskEngine("test", state_file=engine.state_file)
+    task = restored.get_task(tid)
+    assert task["pending_cleanup"]["prune"] and task["events"][-1]["event_type"] == "cleanup_failed"
+    assert restored.get_task(active) and not restored.list_pending_cleanups()
+    assert not restored.update_cli_rollback(tid, Mock(side_effect=AssertionError()))[0]
+
+    # A cleanup that silently leaves the path behind is also incomplete.
+    cleanup.side_effect = None
+    _, _, raw = request("POST", "/tasks/prune")
+    assert [t["task_id"] for t in json.loads(raw)["pruned"]] == [active]
+    assert restored.get_task(tid)["pending_cleanup"]
+    cleanup.side_effect = lambda repo, path, branch: path.rmdir()
+    _, _, raw = request("POST", "/tasks/prune")
+    assert [t["task_id"] for t in json.loads(raw)["pruned"]] == [tid]
+    assert cleanup.call_count == 3 and not tree.exists() and not restored.list_tasks()
+
+
+def test_prune_does_not_touch_worktree_without_committed_intent(api, tmp_path, monkeypatch):
+    state, _, request = api
+    engine = state.engine
+    tid = engine.start_cli_task("work", str(tmp_path))["task_id"]
+    engine.mark_cli_running(tid, worktree_path=str(tmp_path / "tree"))
+    engine.cancel_task(tid)
+    before = engine.get_task(tid)
+    cleanup = Mock()
+    monkeypatch.setattr(daemon.WorktreeManager, "cleanup", cleanup)
+    monkeypatch.setattr(engine, "_write_snapshot", Mock(side_effect=OSError("disk full")))
+    assert request("POST", "/tasks/prune")[0] == 503
+    cleanup.assert_not_called()
+    assert engine.get_task(tid) == before
+
+
+def test_cleanup_rejects_repository_or_parent_as_a_worktree(tmp_path):
+    parent = tmp_path / "workspace"
+    repo = parent / "project"
+    repo.mkdir(parents=True)
+    marker = repo / "keep.txt"
+    marker.write_text("keep")
+    for wrong_path in (repo, parent):
+        with pytest.raises(ValueError, match="repository"):
+            daemon.WorktreeManager.cleanup(repo, wrong_path, None)
+        assert marker.read_text() == "keep"

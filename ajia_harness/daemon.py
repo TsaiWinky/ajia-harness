@@ -37,6 +37,8 @@ from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 from .platform_support import lock_exclusive, open_without_following
 from .review_policy import configured_verify_commands, load_trusted_prechecks, precheck_path_matches
+from .ui_payload import approval_is_pending, approval_timing, compact_task, task_counts
+from .ui_preferences import PREFERENCES_FILENAME, read_ui_preferences, write_ui_preferences
 
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
@@ -106,11 +108,14 @@ def _approval_timeout_budget(task: dict[str, Any]) -> int | None:
 
 
 def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
-    prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
+    prompt = body.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt is required")
+    for field in ("repo_root", "label"):
+        if body.get(field) is not None and not isinstance(body[field], str):
+            raise ValueError(f"{field} must be a string")
     ok, spec = resolve_cli_spec(
-        prompt=prompt,
+        prompt=prompt.strip(),
         repo_root=str(body.get("repo_root") or BASE_DIR),
         role=body.get("role"),
         agent=body.get("agent"),
@@ -137,6 +142,8 @@ def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
     max_runtime = body.get("max_runtime_sec")
     if max_runtime is None:
         max_runtime = max(int(spec["timeout_sec"]) + 60, 900)
+    elif isinstance(max_runtime, bool) or int(max_runtime) <= 0:
+        raise ValueError("max_runtime_sec must be positive")
     return {**spec, "label": str(label), "max_runtime_sec": int(max_runtime), "depends_on": body.get("depends_on")}
 
 
@@ -191,12 +198,26 @@ class DaemonState:
             else (env_token.strip() if isinstance(env_token, str) and env_token.strip() else secrets.token_urlsafe(24))
         )
         self._auth_lock = threading.Lock()
+        self._ui_prefs_lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._tickets: dict[str, float] = {}
         path = engine.state_file
+        self.ui_preferences_path = (
+            path.parent / PREFERENCES_FILENAME
+            if isinstance(path, Path)
+            else self.data_dir / "runtime" / PREFERENCES_FILENAME
+        )
         self.origin_host_scope = hashlib.sha256(os.fsencode(path.resolve())).hexdigest() if isinstance(path, Path) else None
         self.delivery_tokens = {channel: secrets.token_urlsafe(32) for channel in ("hook", "sidecar")}
         self._notice_ticket_key = secrets.token_bytes(32)
+
+    def get_ui_preferences(self) -> dict[str, str]:
+        with self._ui_prefs_lock:
+            return read_ui_preferences(self.ui_preferences_path)
+
+    def set_ui_preferences(self, updates: Any) -> dict[str, str]:
+        with self._ui_prefs_lock:
+            return write_ui_preferences(updates, self.ui_preferences_path)
 
     def authorized_delivery(self, channel: str, candidate: str | None) -> bool:
         expected = self.delivery_tokens.get(channel)
@@ -222,7 +243,7 @@ class DaemonState:
     def is_valid_token(self, candidate: str | None) -> bool:
         if not isinstance(candidate, str) or not candidate.strip():
             return False
-        return secrets.compare_digest(candidate.strip(), self.approval_token)
+        return secrets.compare_digest(candidate.strip().encode(), self.approval_token.encode())
 
     def create_session(self) -> str:
         now = time.time()
@@ -308,12 +329,57 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return "/approve?" + urlencode(params)
             return "/?" + urlencode(params)
 
+        def _approval_login(self, task_id: str, approval_id: str, *, invalid: bool = False) -> None:
+            english = state.get_ui_preferences().get("locale") == "en"
+            title = "Local approval sign-in" if english else "登录本机审批"
+            label = "Approval token" if english else "审批令牌"
+            submit = "Sign in" if english else "登录"
+            back = "Back to dashboard" if english else "返回控制塔"
+            hint = (
+                "Paste the token from <code>runtime/approval.token</code> or open a signed link from"
+                if english else "粘贴 <code>runtime/approval.token</code> 中的令牌，或运行以下命令获取登录链接。"
+            )
+            error = ""
+            if invalid:
+                reason = "Invalid approval token. Try again." if english else "审批令牌无效，请重新输入。"
+                error = f'<p role="alert" id="login-error">{reason}</p>'
+            fields = self._approval_form_fields(task_id, approval_id)
+            page = f"""<!doctype html>
+<html lang="{'en' if english else 'zh-CN'}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · Ajia Harness</title>
+<style>
+*{{box-sizing:border-box}} :root{{color-scheme:light dark;--border:light-dark(#dce0e9,#353d50)}}
+body{{margin:0;display:grid;min-height:100dvh;place-items:center;padding:16px;font:15px/1.6 system-ui,sans-serif;
+color:light-dark(#192238,#f0f3fa);background:light-dark(#f5f7fb,#10131b)}}
+main{{padding:clamp(20px,5vw,36px);background:light-dark(white,#191e29);border:1px solid var(--border);
+border-radius:16px;box-shadow:0 8px 32px #1c29440d;width:min(444px,100%);overflow-wrap:anywhere}}
+h1{{font-size:24px;margin:16px 0 4px;letter-spacing:-.5px}}p{{color:light-dark(#485570,#bbc5d8);margin:0 0 10px}}
+strong,a{{color:light-dark(#394dbd,#acbaff)}}a{{display:block;text-align:center;font-size:14px;text-underline-offset:4px}}
+code{{font-size:13px}}main>code{{display:block;padding:10px 12px;border-radius:8px;background:light-dark(#eef1f7,#222836)}}
+form{{margin:24px 0 14px}}label{{font-weight:600}}input,button{{display:block;width:100%;border-radius:8px;
+border:1px solid var(--border);font:inherit;padding:9px 12px}}input{{margin:6px 0 14px;background:transparent}}
+button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}button:hover{{background:#394bc3}}
+:focus-visible{{outline:2px solid light-dark(#394dbd,#acbaff);outline-offset:2px}}
+[role=alert]{{color:light-dark(#a92b3a,#ffabb2);font-size:14px}}
+</style></head><body><main><strong>Ajia Harness</strong><h1>{title}</h1>
+<p>{hint}</p><code>python3 ctl.py dashboard-url</code>
+<form method="POST" action="/approval-login">{fields}
+<label for="approval_token">{label}</label>
+<input id="approval_token" name="approval_token" type="password" required autocomplete="off"
+       {'aria-invalid="true" aria-describedby="login-error"' if invalid else ''}>
+{error}<button type="submit">{submit}</button></form><a href="/">{back}</a></main></body></html>"""
+            self._send_html(HTTPStatus.FORBIDDEN if invalid else HTTPStatus.OK, page)
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0:
                 return {}
             raw = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw) if raw else {}
+            body = json.loads(raw) if raw else {}
+            if not isinstance(body, dict):
+                raise ValueError("JSON body must be an object")
+            return body
 
         def _handle_outbox(self, action: str) -> None:
             engine = state.engine
@@ -329,8 +395,6 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 body = self._read_json()
-                if not isinstance(body, dict):
-                    raise ValueError("Expected a JSON object")
                 if mcp_receipt and not isinstance(body.get("notice_receipt_ticket"), str):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Trusted Hook receipt ticket required"}, no_store=True)
                     return
@@ -457,19 +521,16 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
 
         def _approval_payload(self, rec: dict[str, Any], *, include_diff: bool = True) -> dict[str, Any]:
             apr = rec["approval"]
-            now = time.time()
             has_diff = bool(apr.get("diff_preview") or apr.get("changed_files"))
             if include_diff:
                 return {
                     "task": rec,
-                    "approval": {**apr, "remaining_sec": max(0, int(apr["expires_at"] - now)),
-                                 "is_pending": apr["status"] == "pending" and apr["expires_at"] > now},
+                    "approval": {**apr, **approval_timing(rec)},
                     "parsed_diff": parse_unified_diff(apr.get("diff_preview") or "", apr.get("changed_files")),
                 }
             slim_apr = {k: v for k, v in apr.items() if k != "diff_preview"}
             slim_apr.update({
-                "remaining_sec": max(0, int(apr["expires_at"] - now)),
-                "is_pending": apr["status"] == "pending" and apr["expires_at"] > now,
+                **approval_timing(rec),
                 "has_diff": has_diff,
                 "diff_preview_chars": len(apr.get("diff_preview") or ""),
             })
@@ -481,43 +542,12 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                 "approval": slim_apr,
                 "parsed_diff": None,
                 "has_diff": has_diff,
+                "ui_preferences": state.get_ui_preferences(),
             }
 
-        @staticmethod
-        def _compact_task_for_ui(rec: dict[str, Any], *, include_events: bool = True, max_events: int = 80) -> dict[str, Any]:
-            out = dict(rec)
-            if "worktree_exists" not in out and (wt_path := out.get("worktree_path")):
-                out["worktree_exists"] = WorktreeManager.has_worktree(wt_path)
-            apr = out.get("approval")
-            if isinstance(apr, dict):
-                now = time.time()
-                slim_apr = {k: v for k, v in apr.items() if k != "diff_preview"}
-                expires_at = apr.get("expires_at")
-                if isinstance(expires_at, (int, float)):
-                    slim_apr["remaining_sec"] = max(0, int(expires_at - now))
-                    slim_apr["is_pending"] = apr.get("status") == "pending" and expires_at > now
-                slim_apr["has_diff"] = bool(apr.get("diff_preview") or apr.get("changed_files") or apr.get("has_diff"))
-                if "diff_preview" in apr:
-                    slim_apr["diff_preview_chars"] = len(apr.get("diff_preview") or "")
-                out["approval"] = slim_apr
-            raw_events = out.get("events")
-            if isinstance(raw_events, list):
-                out["events_total"] = len(raw_events)
-                if not include_events:
-                    out["events"] = []
-                elif len(raw_events) > max_events:
-                    non_raw = [
-                        ev for ev in raw_events
-                        if isinstance(ev, dict) and ev.get("event_type") not in {"cli_event", "reviewer_event"}
-                    ]
-                    out["events"] = non_raw[-max_events:] if non_raw else raw_events[-max_events:]
-            return out
-
         def _dashboard_payload(self, status_filter: str | None = None) -> dict[str, Any]:
-            tasks = state.engine.list_tasks()
-            counts = {status: sum(t["status"] == status for t in tasks) for status in (
-                "queued", "running", "waiting_for_approval", "completed", "failed", "cancelled")}
-            counts["total"] = len(tasks)
+            tasks = state.engine.list_tasks(include_events=False)
+            counts = task_counts(tasks)
             filtered = [t for t in tasks if status_filter is None or t["status"] == status_filter]
             return {
                 "view": "dashboard",
@@ -528,11 +558,12 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "uptime_sec": max(0.0, time.time() - state.started_at),
                 },
                 "counts": counts,
-                "tasks": [self._compact_task_for_ui(t, include_events=False) for t in filtered],
+                "tasks": [compact_task(t, include_events=False) for t in filtered],
+                "ui_preferences": state.get_ui_preferences(),
             }
 
         def _brief_payload(self, rec: dict[str, Any]) -> dict[str, Any]:
-            compact = self._compact_task_for_ui(rec, include_events=True)
+            compact = compact_task(rec, include_events=True)
             apr = compact.get("approval")
             return {
                 "view": "brief",
@@ -541,6 +572,7 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
                 "approval": apr,
                 "has_diff": bool(isinstance(apr, dict) and apr.get("has_diff")),
                 "daemon_url": state.base_url,
+                "ui_preferences": state.get_ui_preferences(),
             }
 
         @staticmethod
@@ -591,23 +623,11 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
             if path == "/approval-login":
                 task_id = qs.get("task_id", [""])[0]
                 approval_id = qs.get("approval_id", [""])[0]
-                page = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Local Approval Login</title>
-<style>body{{font-family:sans-serif;margin:24px;max-width:520px;}}
-input[type=password]{{width:100%;padding:8px;margin:8px 0 12px;box-sizing:border-box;}}
-button{{padding:8px 16px;cursor:pointer;}}</style></head>
-<body>
-<h2>Local Approval Login</h2>
-<p>Paste the token from <code>runtime/approval.token</code> or open a link from <code>python3 ctl.py dashboard-url</code>.</p>
-<form method="POST" action="/approval-login">
-  <input type="hidden" name="task_id" value="{html.escape(task_id)}">
-  <input type="hidden" name="approval_id" value="{html.escape(approval_id)}">
-  <label for="approval_token"><b>Approval Token</b></label>
-  <input id="approval_token" name="approval_token" type="password" required autocomplete="off">
-  <button type="submit">Sign In</button>
-</form>
-</body></html>"""
-                self._send_html(HTTPStatus.OK, page)
+                self._approval_login(task_id, approval_id)
+                return
+
+            if path == "/api/ui-preferences":
+                self._send_json(HTTPStatus.OK, {"ok": True, "ui_preferences": state.get_ui_preferences()}, no_store=True)
                 return
 
             if path == "/api/tasks":
@@ -756,7 +776,10 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     return
                 if qs.get("include_worktree") == ["1"]:
                     rec["worktree_exists"] = WorktreeManager.has_worktree(rec.get("worktree_path"))
-                self._send_json(HTTPStatus.OK, {"task": rec})
+                payload: dict[str, Any] = {"task": rec}
+                if qs.get("include_ui_preferences") == ["1"]:
+                    payload["ui_preferences"] = state.get_ui_preferences()
+                self._send_json(HTTPStatus.OK, payload)
                 return
 
             if path == "/roles":
@@ -777,7 +800,12 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     bootstrap = (
                         self._brief_payload(rec_q)
                         if rec_q
-                        else {"view": "brief", "mode": "b_daemon", "error": f"Task not found: {task_id_q}"}
+                        else {
+                            "view": "brief",
+                            "mode": "b_daemon",
+                            "error": f"Task not found: {task_id_q}",
+                            "ui_preferences": state.get_ui_preferences(),
+                        }
                     )
                 else:
                     bootstrap = self._dashboard_payload()
@@ -813,7 +841,7 @@ button{{padding:8px 16px;cursor:pointer;}}</style></head>
                     pct = int(t["progress"] * 100)
                     apr = t.get("approval")
                     apr_html = ""
-                    if apr and apr.get("status") == "pending":
+                    if approval_is_pending(t):
                         aid = html.escape(apr["approval_id"])
                         url = html.escape(self._approval_url(t["task_id"], apr["approval_id"]))
                         apr_html = f'<a href="{url}">Review Approval ({aid})</a>'
@@ -872,6 +900,9 @@ th,td{{border:1px solid #ccc;padding:8px;text-align:left;}}
                 rendered = self._render_web_app(self._brief_payload(rec))
                 if rendered is not None:
                     self._send_html(HTTPStatus.OK, rendered)
+                    return
+                if not approval_is_pending(rec):
+                    self._send_html(HTTPStatus.OK, '<p>Approval is no longer pending. <a href="/">Back to task list</a></p>')
                     return
                 fields = self._approval_form_fields(task_id, approval_id)
                 subject_input = ""
@@ -961,6 +992,16 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
+            try:
+                self._handle_post()
+            except StateCommitError as exc:
+                state.dlog.log("cli_task_persistence_failed", errno=getattr(exc.__cause__ or exc, "errno", None))
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": "Task state could not be committed"}, no_store=True,
+                )
+
+        def _handle_post(self) -> None:
             if state.stop_event.is_set():
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Daemon is shutting down"}, no_store=True)
                 return
@@ -988,15 +1029,28 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 task_id = form.get("task_id", "")
                 approval_id = form.get("approval_id", "")
                 if not state.is_valid_token(form.get("approval_token")):
-                    login_qs = urlencode({k: v for k, v in (("task_id", task_id), ("approval_id", approval_id)) if v})
-                    retry_url = f"/approval-login?{login_qs}" if login_qs else "/approval-login"
-                    self._send_html(
-                        HTTPStatus.FORBIDDEN,
-                        f'<h3>Invalid approval token</h3><p><a href="{html.escape(retry_url)}">Try again</a></p>',
-                    )
+                    self._approval_login(task_id, approval_id, invalid=True)
                     return
                 sid = state.create_session()
                 self._redirect(self._approval_url(task_id, approval_id), session_id=sid)
+                return
+
+            if path == "/api/ui-preferences":
+                try:
+                    body = self._read_json()
+                    prefs = state.set_ui_preferences(body)
+                except (ValueError, TypeError, UnicodeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, no_store=True)
+                    return
+                except OSError as exc:
+                    state.dlog.log("ui_preferences_persistence_failed", errno=getattr(exc, "errno", None))
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"ok": False, "error": "UI preferences could not be saved"},
+                        no_store=True,
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "ui_preferences": prefs}, no_store=True)
                 return
 
             if path == "/api/approval-ticket":
@@ -1017,8 +1071,6 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "rollback":
                 try:
                     body = self._read_json()
-                    if not isinstance(body, dict):
-                        raise ValueError("JSON body must be an object")
                 except (ValueError, UnicodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -1068,8 +1120,6 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             if path == "/api/approve" or path_task_id is not None:
                 try:
                     body = self._read_json()
-                    if not isinstance(body, dict):
-                        raise ValueError("JSON body must be an object")
                 except (ValueError, UnicodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
@@ -1164,15 +1214,24 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 return
 
             if path == "/tasks":
-                body = self._read_json()
+                try:
+                    body = self._read_json()
+                    if not isinstance(body.get("label", ""), str):
+                        raise ValueError("label must be a string")
+                    if not isinstance(body.get("require_approval", False), bool):
+                        raise ValueError("require_approval must be a boolean")
+                    options = {}
+                    for field in ("duration_sec", "total_steps", "approval_step", "fail_at_step", "max_runtime_sec"):
+                        if field not in body or (field == "fail_at_step" and body[field] is None):
+                            continue
+                        if type(body[field]) is not int:
+                            raise ValueError(f"{field} must be an integer")
+                        options[field] = body[field]
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
                 rec = state.engine.start_task(
-                    label=body.get("label", "mock-job"),
-                    duration_sec=int(body.get("duration_sec", 40)),
-                    total_steps=int(body.get("total_steps", 5)),
-                    require_approval=bool(body.get("require_approval", False)),
-                    approval_step=int(body.get("approval_step", 2)),
-                    fail_at_step=body.get("fail_at_step"),
-                    max_runtime_sec=int(body.get("max_runtime_sec", 180)),
+                    label=body.get("label", "mock-job"), require_approval=body.get("require_approval", False), **options,
                 )
                 state.dlog.log("task_started", task_id=rec["task_id"], label=rec["label"])
                 self._send_json(HTTPStatus.CREATED, {"task": rec, "dashboard_url": state.base_url})
@@ -1181,8 +1240,6 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             if path == "/cli-tasks":
                 try:
                     body = self._read_json()
-                    if not isinstance(body, dict):
-                        raise ValueError("Expected a JSON object")
                     bound = body.get("origin_binding_ticket") is not None
                     if not bound:
                         rec = state.engine.start_cli_task(**_cli_task_options(body))
@@ -1195,10 +1252,6 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                         )
                 except (TypeError, ValueError, OverflowError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, no_store=True)
-                    return
-                except StateCommitError as exc:
-                    state.dlog.log("cli_task_persistence_failed", errno=getattr(exc.__cause__, "errno", None))
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Task state could not be committed"})
                     return
                 if created:
                     state.dispatcher.poll_and_dispatch()
@@ -1283,11 +1336,18 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 return
 
             if len(parts) == 3 and parts[0] == "tasks":
-                task_id, action = parts[1], parts[2]
+                task_id, action = unquote(parts[1]), parts[2]
                 try:
                     body = self._read_json()
-                    if not isinstance(body, dict):
-                        raise ValueError("JSON body must be an object")
+                    if action in {"approve", "rework"}:
+                        if "source" in body and (not isinstance(body["source"], str) or not body["source"].strip()):
+                            raise ValueError("source must be a non-empty string")
+                        if body.get("steer_note") is not None and not isinstance(body["steer_note"], str):
+                            raise ValueError("steer_note must be a string or null")
+                    if action == "steer" or (action == "fail" and "error" in body):
+                        field = "instruction" if action == "steer" else "error"
+                        if not isinstance(body.get(field), str) or not body[field].strip():
+                            raise ValueError(f"{field} must be a non-empty string")
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
@@ -1297,12 +1357,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                         return
-                    try:
-                        ok, res = state.dispatcher.cancel_and_cleanup(unquote(task_id), reason=reason)
-                    except StateCommitError as exc:
-                        state.dlog.log("cli_task_persistence_failed", errno=getattr(exc.__cause__ or exc, "errno", None))
-                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Task state could not be committed"})
-                        return
+                    ok, res = state.dispatcher.cancel_and_cleanup(task_id, reason=reason)
                 elif action == "steer":
                     ok, res = state.engine.steer_task(task_id, instruction=body.get("instruction", ""))
                 elif action == "advance":

@@ -200,6 +200,7 @@ export interface ApprovalHistoryEntry {
 }
 
 export interface TaskRecord {
+  last_event_seq?: number;
   task_id: string;
   label: string;
   kind?: string;
@@ -214,6 +215,7 @@ export interface TaskRecord {
   final_message?: string | null;
   worktree_path?: string | null;
   worktree_exists?: boolean;
+  pending_cleanup?: { prune?: boolean } | null;
   worktree_branch?: string | null;
   thread_id?: string | null;
   rework_count?: number;
@@ -288,12 +290,23 @@ export interface DaemonInfo {
   uptime_sec?: number;
 }
 
+export interface UiPreferences {
+  locale?: "zh" | "en" | null;
+}
+
+export interface UiPreferencesPayload {
+  ok?: boolean;
+  ui_preferences?: UiPreferences;
+  error?: string;
+}
+
 export interface DashboardPayload {
   view?: "dashboard";
   mode?: string;
   daemon?: DaemonInfo | null;
   counts?: TaskCounts;
   tasks?: TaskRecord[];
+  ui_preferences?: UiPreferences;
   daemon_conflict?: boolean;
   daemon_unreachable?: boolean;
   daemon_url?: string | null;
@@ -308,6 +321,7 @@ export interface BriefPayload {
   task?: TaskRecord;
   approval?: ApprovalRecord | null;
   has_diff?: boolean;
+  ui_preferences?: UiPreferences;
   approval_url?: string | null;
   daemon_url?: string | null;
   daemon_conflict?: boolean;
@@ -316,6 +330,7 @@ export interface BriefPayload {
 }
 
 export interface DiffPayload {
+  mode?: string;
   task_id: string;
   round?: number;
   round_unavailable?: boolean;
@@ -329,7 +344,16 @@ export interface DiffPayload {
   error?: string;
 }
 
+export interface PrunePayload {
+  ok?: boolean;
+  pruned_count?: number;
+  error?: string;
+  signInRequired?: boolean;
+}
+
 export interface ResolveApprovalPayload {
+  signInRequired?: boolean;
+  mode?: string;
   ok?: boolean;
   task?: TaskRecord;
   error?: string;

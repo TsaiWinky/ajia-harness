@@ -9,11 +9,12 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import { HostBridge } from "./host";
-import { getLocale, initLocale, message, t, translateTaskError } from "./i18n";
+import { getLocale, initLocale, message, parseLocale, syncServerLocale, t, translateTaskError, type Locale } from "./i18n";
 import { el, formatDuration } from "./markdown";
-import { HttpDaemonRpc, McpAppRpc, type HarnessRpc } from "./rpc";
-import type { BriefPayload, DashboardPayload } from "./types";
+import { HttpDaemonRpc, isRecord, McpAppRpc, type HarnessRpc } from "./rpc";
+import type { BriefPayload, DashboardPayload, TaskRecord } from "./types";
 import {
+  approvalRemaining,
   createBriefViewState,
   renderBriefView,
   renderInlineTaskStatus,
@@ -118,9 +119,76 @@ let displayTimer: number | null = null;
 let refreshRequest: symbol | null = null;
 let loadingLabel: (() => string) | null = null;
 
+type LocaleReadToken = { canSync: boolean; gen: number };
+let localeMutationGen = 0;
+let savingLocale = false;
+let queuedLocale: Locale | null = null;
+let localeSyncFailed = false;
+let lastConfirmedServerLocale: Locale | undefined;
+
+function captureLocaleReadToken(): LocaleReadToken {
+  return {
+    canSync: !savingLocale && queuedLocale === null && !localeSyncFailed,
+    gen: localeMutationGen,
+  };
+}
+
+function applyPayloadLocale(raw: Record<string, unknown>, token?: LocaleReadToken): boolean {
+  const prefs = raw.ui_preferences;
+  if (!prefs || typeof prefs !== "object") return false;
+  const incoming = parseLocale((prefs as Record<string, unknown>).locale);
+  if (!incoming) return false;
+  if (savingLocale || queuedLocale !== null || localeSyncFailed) return false;
+  if (token && (!token.canSync || token.gen !== localeMutationGen)) return false;
+  if (incoming === lastConfirmedServerLocale && getLocale() === incoming) return false;
+  lastConfirmedServerLocale = incoming;
+  const prev = getLocale();
+  return syncServerLocale(incoming) !== prev;
+}
+
+function persistLocale(next: Locale): void {
+  localeMutationGen += 1;
+  localeSyncFailed = false;
+  queuedLocale = next;
+  if (savingLocale) return;
+  void flushLocaleSaves();
+}
+
+async function flushLocaleSaves(): Promise<void> {
+  savingLocale = true;
+  try {
+    while (queuedLocale !== null) {
+      const target = queuedLocale;
+      queuedLocale = null;
+      const gen = localeMutationGen;
+      try {
+        const res = await rpc.setUiPreferences({ locale: target });
+        if (res.ok === false || res.error) {
+          if (localeMutationGen === gen) localeSyncFailed = true;
+        } else {
+          const confirmed = parseLocale(res.ui_preferences?.locale) ?? target;
+          if (localeMutationGen === gen) {
+            lastConfirmedServerLocale = confirmed;
+            localeSyncFailed = false;
+            syncServerLocale(confirmed);
+          }
+        }
+      } catch {
+        if (localeMutationGen === gen) localeSyncFailed = true;
+      } finally {
+        localeMutationGen += 1;
+      }
+    }
+  } finally {
+    savingLocale = false;
+  }
+}
+
 function showLoading(label: () => string): void {
   loadingLabel = label;
-  root.replaceChildren(el("div", "loading-shell", label()));
+  const loader = el("div", "loading-shell", label());
+  loader.setAttribute("role", "status");
+  root.replaceChildren(loader);
   syncDocumentTitle();
 }
 
@@ -180,6 +248,22 @@ function scheduleDashboardFallback() {
     dashboardFallbackTimer = null;
     if (canLoadDashboardFallback()) void refreshDashboard(false);
   }, 150);
+}
+
+let listPosition: { id: string; top: number } | null = null;
+
+function openTask(taskId: string, approvalId?: string | null) {
+  if (mode === "dashboard") {
+    listPosition = { id: taskId, top: window.scrollY };
+    dashboardState.confirmPrune = false;
+    dashboardState.cancel.armed = null;
+  }
+  switchView("brief");
+  briefState = createBriefViewState(taskId, null, false);
+  syncWebUrl(buildWebBriefUrl(taskId, approvalId));
+  showLoading(message("loadingBrief", { taskId }));
+  window.scrollTo?.(0, 0);
+  void refreshBrief(true, approvalId);
 }
 
 function switchView(next: ViewMode) {
@@ -281,24 +365,34 @@ function syncTimers() {
     }, hasActive ? 3000 : 5000);
   } else if (mode === "brief" && briefState?.payload?.task) {
     const task = briefState.payload.task;
-    if (task.status === "running" || task.status === "queued") {
+    if (task.status === "running" || task.status === "queued" || task.status === "waiting_for_approval" || briefState.syncError) {
       pollTimer = window.setInterval(() => {
         if (!document.hidden && mode === "brief") {
           void refreshBrief(true);
         }
-      }, 3000);
+      }, task.status === "waiting_for_approval" ? 12000 : 3000);
     }
   }
   const hasClock = Boolean(root.querySelector("[data-phase-started-at]"));
   const countdown = document.getElementById("brief-countdown");
   if (hasClock || countdown) {
+    let lastTick = Date.now();
     displayTimer = window.setInterval(() => {
       if (hasClock) updatePhaseClocks(root);
       if (!countdown || mode !== "brief" || !briefState?.payload) return;
       const approval = briefState.payload.approval ?? briefState.payload.task?.approval;
-      if (!approval?.is_pending || typeof approval.remaining_sec !== "number") return;
-      approval.remaining_sec = Math.max(0, approval.remaining_sec - 1);
+      if (!approval?.is_pending) return;
+      const remaining = approvalRemaining(approval);
+      if (remaining === undefined) return;
+      const now = Date.now();
+      const seconds = Math.max(1, Math.floor((now - lastTick) / 1000));
+      lastTick = now;
+      approval.remaining_sec = approval.expires_at == null ? Math.max(0, remaining - seconds) : remaining;
       countdown.textContent = t("countdown", { time: formatDuration(approval.remaining_sec) });
+      if (!approval.remaining_sec && !briefState.submitting) {
+        render();
+        void refreshBrief(true);
+      }
     }, 1000);
   }
 }
@@ -326,6 +420,7 @@ function render() {
     renderBriefView(root, state, {
       rpc,
       host,
+      onOpenRetry: (id) => { if (isCurrent()) openTask(id); },
       onBackToDashboard: () => {
         switchView("dashboard");
         syncWebUrl("/");
@@ -338,81 +433,161 @@ function render() {
       onRerender: () => {
         if (isCurrent()) render();
       },
+      onLocaleChange: (next) => {
+        persistLocale(next);
+        if (isCurrent()) render();
+      },
     });
   } else if (mode === "dashboard") {
     renderDashboardView(root, dashboardState, {
       rpc,
-      onOpenTask: (taskId, approvalId) => {
-        switchView("brief");
-        briefState = createBriefViewState(taskId, null, false);
-        syncWebUrl(buildWebBriefUrl(taskId, approvalId));
-        showLoading(message("loadingBrief", { taskId }));
-        void refreshBrief(true, approvalId);
-      },
+      onOpenTask: openTask,
       onRefresh: (afterDecision) => refreshDashboard(false, afterDecision),
-      onRerender: render,
+      onRerender: () => { if (mode === "dashboard") render(); },
+      onLocaleChange: (next) => {
+        persistLocale(next);
+        render();
+      },
     });
+    if (listPosition && dashboardState.payload) {
+      const { id, top } = listPosition;
+      listPosition = null;
+      window.scrollTo?.(0, top);
+      const card = Array.from(root.querySelectorAll<HTMLElement>("[data-dashboard-focus]"))
+        .find((node) => node.dataset.taskId === id);
+      card?.focus({ preventScroll: true });
+    }
   }
   syncDocumentTitle();
   syncTimers();
 }
 
+function validTask(task: unknown): task is TaskRecord {
+  if (!isRecord(task) || typeof task.task_id !== "string" || !task.task_id.trim() || typeof task.status !== "string") return false;
+  const textFields = ["title", "label", "final_message", "error", "merge_error"];
+  const lists = ["events", "rounds", "steering_messages", "approval_history"];
+  return textFields.every((key) => task[key] == null || typeof task[key] === "string") &&
+    lists.every((key) => task[key] == null || Array.isArray(task[key])) &&
+    (task.cli_spec == null || isRecord(task.cli_spec)) &&
+    (task.live_activity == null || (isRecord(task.live_activity) &&
+      (task.live_activity.recent == null || Array.isArray(task.live_activity.recent))));
+}
+
+function dashboardPayload(data: DashboardPayload): DashboardPayload {
+  if (Array.isArray(data.tasks) && data.tasks.every(validTask)) return data;
+  if (data.error || data.daemon_conflict || data.daemon_unreachable) return { ...data, tasks: [] };
+  return { error: t("invalidResponse") };
+}
+
+function sameTaskList(previous: DashboardPayload | null, next: DashboardPayload): boolean {
+  const tasks = previous?.tasks;
+  if (!tasks || !next.tasks || previous.error || next.error || previous.daemon_conflict || next.daemon_conflict ||
+      previous.daemon_unreachable || next.daemon_unreachable || tasks.length !== next.tasks.length) return false;
+  return next.tasks.every((task, i) => {
+    const old = tasks[i];
+    return task.last_event_seq != null && old.task_id === task.task_id && old.last_event_seq === task.last_event_seq &&
+      old.label === task.label && old.live_activity?.phase === task.live_activity?.phase &&
+      old.live_activity?.current_action === task.live_activity?.current_action &&
+      old.pending_cleanup?.prune === task.pending_cleanup?.prune &&
+      old.status === task.status && old.updated_at === task.updated_at && old.worktree_exists === task.worktree_exists &&
+      old.approval?.is_pending === task.approval?.is_pending && old.approval?.approval_id === task.approval?.approval_id;
+  });
+}
+
 async function refreshDashboard(silent: boolean, afterDecision = false): Promise<void> {
   if (mode !== "dashboard" || (!afterDecision && refreshRequest)) return;
   const request = refreshRequest = Symbol();
+  const localeToken = captureLocaleReadToken();
+  let repaint = true;
   if (!silent && !dashboardState.payload) {
     showLoading(message("loadingDashboard"));
   }
   try {
     const data = await rpc.listTasks();
-    if (refreshRequest === request) dashboardState.payload = data;
+    if (refreshRequest === request) {
+      const localeChanged = applyPayloadLocale(data as unknown as Record<string, unknown>, localeToken);
+      const next = dashboardPayload(data);
+      repaint = !silent || localeChanged || !sameTaskList(dashboardState.payload, next);
+      dashboardState.payload = next;
+    }
   } catch (err) {
     if (refreshRequest === request) dashboardState.payload = { error: String(err) };
   } finally {
     if (refreshRequest === request) {
       refreshRequest = null;
-      render();
+      if (repaint) render();
     }
   }
 }
 
 async function refreshBrief(silent: boolean, approvalId?: string | null, afterDecision = false): Promise<void> {
-  if (mode !== "brief" || !briefState || (!afterDecision && (refreshRequest || briefState.submittingPhase))) return;
+  if (mode !== "brief" || !briefState || (!afterDecision && (refreshRequest || briefState.submitting))) return;
   const cur = briefState;
+  let repaint = true;
   // A decision needs a fresh brief even if a pre-decision refresh is still in flight.
   const request = refreshRequest = Symbol();
+  const localeToken = captureLocaleReadToken();
   if (!silent && !cur.payload) {
     showLoading(message("refreshingBrief"));
   }
   try {
     const data = await rpc.getTaskBrief(cur.taskId, approvalId);
-    if (refreshRequest !== request || cur.submittingPhase) return;
-    if (cur.diffState && (cur.diffState.round === undefined || !silent)) {
-      cur.diffState.cache.clear();
-      cur.diffState.errors.clear();
+    if (refreshRequest !== request || (cur.submitting && !afterDecision)) return;
+    const localeChanged = applyPayloadLocale(data as unknown as Record<string, unknown>, localeToken);
+    if (!validTask(data.task) || data.task.task_id !== cur.taskId || data.error || data.daemon_conflict || data.daemon_unreachable) {
+      const error = data.error || t("invalidResponse");
+      if (cur.payload?.task && !data.daemon_conflict) cur.syncError = error;
+      else cur.payload = { ...data, task: undefined, error };
+      return;
     }
+    const previous = cur.payload?.approval ?? cur.payload?.task?.approval;
+    const activeApproval = data.approval ?? data.task.approval;
+    if (previous && previous.approval_id !== activeApproval?.approval_id) {
+      cur.rejectApprovalId = null;
+      cur.skipReviewApprovalId = null;
+      cur.reworkOpen = false;
+      cur.steerDraft = "";
+      if (cur.feedback?.tone === "warn") cur.feedback = null;
+    }
+    // Leave an unchanged form or diff in place. In particular, a poll must not interrupt IME input.
+    const unchanged = silent && !localeChanged && !cur.syncError && cur.payload?.task &&
+      data.task.last_event_seq != null && cur.payload.task.last_event_seq === data.task.last_event_seq &&
+      cur.payload.task.status === data.task.status && cur.payload.task.worktree_exists === data.task.worktree_exists &&
+      cur.payload.task.pending_cleanup?.prune === data.task.pending_cleanup?.prune &&
+      previous?.approval_id === activeApproval?.approval_id && previous?.is_pending === activeApproval?.is_pending &&
+      (previous?.remaining_sec === 0) === (activeApproval?.remaining_sec === 0) && !cur.payload.load_brief;
+    cur.syncError = null;
     cur.payload = data;
-    if (standaloneWeb && data.task?.task_id) {
-      const activeApproval = data.approval ?? data.task.approval;
-      const pendingAid = activeApproval?.is_pending ? activeApproval.approval_id : null;
+    if (unchanged && (data.task.status === "waiting_for_approval" || cur.activeTab === "diff")) {
+      repaint = false;
+      return;
+    }
+    if (cur.diffState && !silent) {
+      // In-flight responses still belong to the old cache, including when the file path is unchanged.
+      cur.diffState = { ...cur.diffState, cache: new Map(), loading: new Set(), errors: new Map() };
+    }
+    if (standaloneWeb) {
+      const pendingAid = data.task.status === "waiting_for_approval" && activeApproval?.is_pending ? activeApproval.approval_id : null;
       syncWebUrl(buildWebBriefUrl(data.task.task_id, pendingAid), true);
     }
   } catch (err) {
-    if (refreshRequest !== request || cur.submittingPhase) return;
-    if (cur.payload) cur.feedback = { tone: "danger", text: () => translateTaskError(String(err)) };
+    if (refreshRequest !== request || (cur.submitting && !afterDecision)) return;
+    if (cur.payload?.task) cur.syncError = String(err);
     else cur.payload = { error: String(err) };
   } finally {
     if (refreshRequest === request) {
       refreshRequest = null;
-      if (!cur.submittingPhase) render();
+      if (repaint && !cur.submittingPhase) render();
     }
   }
 }
 
 function handleStructuredPayload(raw: Record<string, unknown>): boolean {
+  applyPayloadLocale(raw);
   const view = raw.view;
   if (view === "inline" || view === "brief") {
-    const bp = raw as unknown as BriefPayload;
+    const bp: BriefPayload = raw.task != null && !validTask(raw.task)
+      ? { error: t("invalidResponse") } : raw as unknown as BriefPayload;
     const tid = bp.task?.task_id || toolTaskId || "";
     toolTaskId = tid || null;
     const goalExpanded = briefState?.taskId === tid && briefState.goalExpanded;
@@ -428,7 +603,7 @@ function handleStructuredPayload(raw: Record<string, unknown>): boolean {
   if (view === "dashboard" ||
     (mode !== "waiting" && !toolTaskId && (Array.isArray(raw.tasks) || raw.daemon_unreachable || raw.daemon_conflict))) {
     switchView("dashboard");
-    dashboardState.payload = raw as unknown as DashboardPayload;
+    dashboardState.payload = dashboardPayload(raw as unknown as DashboardPayload);
     render();
     return true;
   }
@@ -497,7 +672,7 @@ function wireMcpHost(mcpApp: App) {
   const toolResult = McpUiToolResultNotificationSchema.shape;
   mcpApp.setNotificationHandler(toolResult.method.value, { params: toolResult.params.passthrough() }, (result) => {
     const callId = readToolCallId(result);
-    let payload = result.structuredContent;
+    let payload = isRecord(result.structuredContent) ? result.structuredContent : undefined;
     const textBlock = Array.isArray(result.content)
       ? result.content.find(
           (item): item is { type: "text"; text: string } => item.type === "text"
@@ -506,7 +681,7 @@ function wireMcpHost(mcpApp: App) {
     if (!payload && textBlock?.text) {
       try {
         const parsed = JSON.parse(textBlock.text);
-        if (parsed && typeof parsed === "object") payload = parsed;
+        if (isRecord(parsed)) payload = parsed;
       } catch {
         // plain text summary
       }
@@ -563,6 +738,7 @@ function wireMcpHost(mcpApp: App) {
 
   mcpApp.onteardown = async () => {
     connected = false;
+    refreshRequest = null;
     stopTimers();
     clearDashboardFallback();
     return {};
@@ -600,16 +776,17 @@ document.addEventListener?.("visibilitychange", () => {
     void refreshDashboard(true);
   } else if (mode === "brief") {
     const status = briefState?.payload?.task?.status;
-    if (status === "running" || status === "queued") void refreshBrief(true);
+    if (status === "running" || status === "queued" || status === "waiting_for_approval" || briefState?.syncError) void refreshBrief(true);
   }
 });
 
 async function boot() {
   initLocale();
+  const bootstrap = !app ? readWebBootstrap() : null;
+  if (bootstrap) applyPayloadLocale(bootstrap);
   showLoading(message("connecting"));
   if (!app) {
     connected = true;
-    const bootstrap = readWebBootstrap();
     if (bootstrap && handleStructuredPayload(bootstrap)) {
       return;
     }

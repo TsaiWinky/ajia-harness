@@ -1695,6 +1695,7 @@ def test_p0_cli_only_tools_and_coordinator_rework(tmp_path):
         "app_watch_task",
         "app_list_tasks", "app_get_task_brief", "app_get_task_diff", "app_resolve_approval",
         "app_prune_tasks", "app_retry_task", "app_resume_task", "app_rollback_round", "app_cancel_task",
+        "app_set_ui_preferences",
     }
     schema = next(t.input_schema for t in server.build_tools(cli_only=True) if t.name == "rework_cli_task")
     assert schema["required"] == ["task_id", "feedback"]

@@ -1,8 +1,11 @@
-import { getLocale, message, reviewSummaryLabels, t, translateActivitySummary, translateReviewSummary, translateTaskError } from "../i18n";
+import { getLocale, message, reviewSummaryLabels, t, translateActivitySummary, translateReviewSummary, translateTaskError, type Locale } from "../i18n";
 import * as icons from "../icons";
-import { el, formatDateTime, formatFullDateTime, renderLocaleToggle, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
+import { cleanPrompt, el, formatDateTime, formatFullDateTime, renderLocaleToggle, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
 import type { HarnessRpc } from "../rpc";
 import type { DashboardPayload, TaskCounts, TaskRecord } from "../types";
+import { renderDiffStatSummary } from "./diff";
+import { renderNotice, signInNotice, type Notice } from "./notice";
+import { renderRecovery } from "./recovery";
 import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
   formatActivitySummary, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
@@ -15,8 +18,9 @@ export interface DashboardViewState {
   autoRefresh: boolean;
   showFinished: boolean;
   busy: boolean;
+  confirmPrune: boolean;
   cancel: CancelTaskState;
-  notice: { tone: "ok" | "danger" | "warn"; text: () => string } | null;
+  notice: Notice | null;
 }
 
 export function createDashboardViewState(payload: DashboardPayload | null): DashboardViewState {
@@ -27,6 +31,7 @@ export function createDashboardViewState(payload: DashboardPayload | null): Dash
     autoRefresh: true,
     showFinished: true,
     busy: false,
+    confirmPrune: false,
     cancel: { armed: null, pending: new Set() },
     notice: null,
   };
@@ -37,9 +42,10 @@ export interface DashboardCallbacks {
   onOpenTask: (taskId: string, approvalId?: string | null) => void;
   onRefresh: (afterDecision?: boolean) => Promise<void>;
   onRerender: () => void;
+  onLocaleChange: (next: Locale) => void;
 }
 
-const TASK_SELECTION_FIELDS = ["card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt", "history-main"];
+const TASK_SELECTION_FIELDS = ["task-open", "card-title", "task-title-chevron", "task-title-row", "task-id", "task-excerpt", "history-main"];
 const TASK_CARD_CONTROLS = "button, a, input, textarea, select, label, [role='button']";
 const HISTORY_DATE_LABELS = ["today", "yesterday", "earlier"] as const;
 const STATUS_FILTERS = [
@@ -87,14 +93,14 @@ function getTaskPreview(task: DashboardTask) {
   const currentAction = liveCli ? task.live_activity?.current_action : null;
   const latest = task.live_activity?.recent?.at(-1);
   const actionSummary = latest && latest.summary === currentAction ? formatActivitySummary(latest, task.worktree_path) : currentAction;
-  const prompt = task.cli_spec?.prompt;
+  const prompt = task.cli_spec?.prompt && cleanPrompt(task.cli_spec.prompt);
   const promptSummary = prompt && prompt.trim() !== reason?.text ? prompt : "";
   const summary = actionSummary || resolveExplicitEscalationReason(task, task.approval) ||
     task.error || task.final_message || promptSummary;
   const excerpt = reason && summary.trim() === reason.text
     ? [task.final_message, promptSummary].find((text) => text?.trim() && text.trim() !== reason.text)
     : summary;
-  const historySummary = !running && task.status !== "waiting_for_approval" && excerpt
+  const historySummary = task.pending_cleanup?.prune ? t("cleanupPending") : !running && task.status !== "waiting_for_approval" && excerpt
     ? cleanHistoryExcerpt(excerpt, task) : "";
   return { running, liveCli, reason, currentAction, excerpt, historySummary };
 }
@@ -171,11 +177,6 @@ function renderTaskCard(
   const layout = history ? "history-row" : "card is-focus";
   const card = el("article", `${layout} task-card card-clickable tone-${tone}`);
   card.dataset.taskId = task.task_id;
-  card.dataset.dashboardFocus = `task-${task.task_id}`;
-  card.setAttribute("role", "link");
-  card.setAttribute("tabindex", "0");
-  const destination = task.status === "waiting_for_approval" ? t("openBrief") : t("openTask");
-  card.setAttribute("aria-label", t("taskDestination", { destination, title: titleText }));
   card.addEventListener("click", (event) => {
     if ((event.target as Element | null)?.closest?.(TASK_CARD_CONTROLS)) return;
     if (ignoreClick(event)) return;
@@ -208,8 +209,16 @@ function renderTaskCard(
     const badge = main.appendChild(el("span", `ctype ${type}`, type));
     if (commit?.scope) badge.title = `${type}(${commit.scope})`;
   }
-  const heading = main.appendChild(el("h3", "card-title", commit?.subject ?? titleText));
+  const heading = main.appendChild(el("h3", "card-title"));
   heading.title = titleText;
+  // Keep recovery and cancellation controls outside the link in the accessibility tree.
+  const link = heading.appendChild(el("span", "task-open", commit?.subject ?? titleText));
+  link.dataset.dashboardFocus = `task-${task.task_id}`;
+  link.dataset.taskId = task.task_id;
+  link.setAttribute("role", "link");
+  link.tabIndex = 0;
+  const destination = task.status === "waiting_for_approval" ? t("openBrief") : t("openTask");
+  link.setAttribute("aria-label", t("taskDestination", { destination, title: titleText }));
   const time = el("span", "task-meta-time mono", formatDateTime(task.created_at));
   time.title = formatFullDateTime(task.created_at);
 
@@ -224,7 +233,8 @@ function renderTaskCard(
     return card;
   }
 
-  main.appendChild(el("span", "task-title-chevron")).appendChild(icons.chevronRight());
+  const chevron = main.appendChild(el("span", "task-title-chevron"));
+  chevron.appendChild(icons.chevronRight());
   const subrow = card.appendChild(el("div", "task-card-subrow"));
   subrow.appendChild(el("span", `pill status-pill ${tone}${running ? " is-live" : ""}`,
     liveCli ? taskPhaseLabel(task) : taskStatusLabel(task.status)));
@@ -253,8 +263,22 @@ function renderTaskCard(
     if (currentAction && excerpt !== currentAction) summary.title = translateActivitySummary(currentAction);
   }
 
-  if (running) {
-    const action = card.appendChild(el("div", "task-card-actions cancel-task-action"));
+  const footer = card.appendChild(el("div", "task-footer"));
+  const repo = task.cli_spec?.repo_root?.replaceAll("\\", "/").split("/").filter(Boolean).at(-1);
+  if (repo) {
+    const project = footer.appendChild(el("span", "project-label icon-label"));
+    project.title = task.cli_spec!.repo_root!;
+    project.append(icons.folder(), el("span", "", repo));
+  }
+  if (!running) {
+    const changed = task.approval?.changed_files?.length;
+    if (changed) footer.appendChild(el("span", "file-count", changed === 1 ? t("oneFile") : t("files", { count: changed })));
+    const stat = renderDiffStatSummary(task.approval?.diff_stat?.trim() ?? "");
+    if (stat) footer.appendChild(stat);
+    const link = footer.appendChild(el("span", "review-link icon-label", t("reviewBrief")));
+    link.appendChild(icons.chevronRight());
+  } else {
+    const action = footer.appendChild(el("div", "task-card-actions cancel-task-action"));
     const stop = action.appendChild(renderCancelTask(task, state.cancel, {
       ...cb,
       onFeedback: (tone, text) => { state.notice = { tone, text }; },
@@ -298,66 +322,19 @@ function renderHistoryRows(
 }
 
 function appendRecoveryActions(card: HTMLElement, task: DashboardTask, cb: DashboardCallbacks, state: DashboardViewState) {
-  if ((task.status === "failed" || task.status === "cancelled") && task.kind === "cli_exec") {
-    const actions = card.appendChild(el("div", "task-card-actions"));
-    const retryBtn = el("button", "btn btn-xs dashboard-action", t("retryTask"));
-    retryBtn.type = "button";
-    retryBtn.dataset.dashboardFocus = `retry-${task.task_id}`;
-    retryBtn.appendChild(icons.rotateCcw());
-    retryBtn.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      const { error } = await cb.rpc.retryTask(task.task_id);
-      state.notice = error
-        ? { tone: "danger", text: () => translateTaskError(error) }
-        : { tone: "ok", text: message("retriedTask", { taskId: task.task_id }) };
-      await cb.onRefresh();
-    });
-    actions.appendChild(retryBtn);
-
-    if (task.worktree_path || task.thread_id) {
-      const resumeBtn = el("button", "btn btn-xs dashboard-action", t("resumeTask"));
-      resumeBtn.type = "button";
-      resumeBtn.dataset.dashboardFocus = `resume-${task.task_id}`;
-      resumeBtn.appendChild(icons.play());
-      resumeBtn.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        const { error } = await cb.rpc.resumeTask(task.task_id);
-        state.notice = error
-          ? { tone: "danger", text: () => translateTaskError(error) }
-          : { tone: "ok", text: message("resumedTask", { taskId: task.task_id }) };
-        await cb.onRefresh();
-      });
-      actions.appendChild(resumeBtn);
-    }
-  }
+  if ((task.status !== "failed" && task.status !== "cancelled") || task.kind !== "cli_exec") return;
+  renderRecovery(card.appendChild(el("div", "task-card-actions")), task, {
+    ...cb, onFeedback: (feedback) => { state.notice = feedback; },
+  }, { compact: true, disabled: state.busy });
 }
 
 function renderGroupHeader(section: HTMLElement, label: string, count: number, tone: string): HTMLElement {
   const head = section.appendChild(el("div", `group-header tone-${tone}`));
+  const glyph = tone === "warn" ? icons.inbox : tone === "info" ? icons.activity : icons.history;
+  head.appendChild(el("span", "group-icon")).appendChild(glyph());
   const title = head.appendChild(el("h2", "section-label", label));
   title.appendChild(el("span", "group-count", ` · ${count}`));
   return head;
-}
-
-function appendNotice(root: HTMLElement, state: DashboardViewState, refresh: HTMLButtonElement) {
-  const notice = state.notice;
-  if (!notice) return;
-  const toast = root.appendChild(el("div", `toast-banner tone-${notice.tone}`));
-  const feedback = toast.appendChild(el("div", "toast-message"));
-  feedback.setAttribute("role", notice.tone === "danger" ? "alert" : "status");
-  feedback.appendChild(notice.tone === "ok" ? icons.checkCircle() : icons.alertTriangle());
-  feedback.appendChild(el("span", "", notice.text()));
-  const dismiss = toast.appendChild(el("button", "btn btn-sm dashboard-action toast-dismiss"));
-  dismiss.type = "button";
-  dismiss.dataset.dashboardFocus = "dismiss-notice";
-  dismiss.title = t("dismissNotice");
-  dismiss.setAttribute("aria-label", t("dismissNotice"));
-  dismiss.appendChild(icons.close());
-  dismiss.addEventListener("click", () => {
-    state.notice = null;
-    if (document.activeElement === dismiss) refresh.focus({ preventScroll: true });
-    toast.remove();
-  });
 }
 
 export function renderDashboardView(
@@ -384,6 +361,7 @@ export function renderDashboardView(
   logo.alt = "Ajia Harness";
   const brand = left.appendChild(el("div", "dashboard-brand"));
   brand.appendChild(el("h1", "top-title", "Ajia Harness"));
+  brand.appendChild(el("span", "brand-context", t("controlTower")));
   const online = Boolean(payload && !payload.daemon_conflict && !payload.daemon_unreachable && !payload.error);
   const daemonLabel = payload?.daemon_conflict ? t("daemonConflict") : online ? t("daemonOnline") : t("daemonOffline");
   const daemon = brand.appendChild(el("span", `daemon-pill ${online ? "is-online" : "is-offline"}`, daemonLabel));
@@ -394,23 +372,19 @@ export function renderDashboardView(
   const right = header.appendChild(el("div", "top-bar-right"));
   const pruneBtn = el("button", "btn btn-sm dashboard-action prune-action", t("prune"));
   pruneBtn.type = "button";
+  pruneBtn.id = "dashboard-prune";
   pruneBtn.dataset.dashboardFocus = "prune";
   pruneBtn.appendChild(icons.trash());
-  pruneBtn.disabled = state.busy || Boolean(payload?.daemon_unreachable || payload?.daemon_conflict);
-  pruneBtn.addEventListener("click", async () => {
-    state.busy = true;
+  pruneBtn.title = t("prune");
+  pruneBtn.setAttribute("aria-label", t("prune"));
+  pruneBtn.disabled = state.busy || !online;
+  if (!online) state.confirmPrune = false;
+  pruneBtn.setAttribute("aria-expanded", String(state.confirmPrune));
+  pruneBtn.addEventListener("click", () => {
+    if (state.busy || !online) return;
+    state.confirmPrune = !state.confirmPrune;
     cb.onRerender();
-    try {
-      const res = await cb.rpc.pruneTasks();
-      const { error, pruned_count: count = 0 } = res;
-      state.notice = error
-        ? { tone: "danger", text: () => t("pruneError", { error: translateTaskError(error) }) }
-        : { tone: "ok", text: count === 1 ? message("prunedOneTask") : message("prunedTasks", { count }) };
-      await cb.onRefresh();
-    } finally {
-      state.busy = false;
-      cb.onRerender();
-    }
+    if (state.confirmPrune) document.getElementById("keep-history")?.focus();
   });
   right.appendChild(pruneBtn);
 
@@ -434,8 +408,52 @@ export function renderDashboardView(
   refreshBtn.appendChild(icons.refresh());
   refreshBtn.addEventListener("click", () => void cb.onRefresh());
   right.appendChild(refreshBtn);
-  const localeToggle = right.appendChild(renderLocaleToggle(cb.onRerender));
+  const localeToggle = right.appendChild(renderLocaleToggle(cb.onLocaleChange));
   localeToggle.dataset.dashboardFocus = "locale";
+
+  if (state.confirmPrune) {
+    const prompt = root.appendChild(el("section", "card prune-prompt tone-danger"));
+    prompt.setAttribute("role", "alert");
+    prompt.appendChild(icons.alertTriangle());
+    prompt.appendChild(el("span", "", t("pruneWarning")));
+    const actions = prompt.appendChild(el("div", "action-row"));
+    const keep = actions.appendChild(el("button", "btn btn-sm", t("keepHistory")));
+    keep.id = "keep-history";
+    keep.dataset.dashboardFocus = "keep-history";
+    const cancel = () => {
+      state.confirmPrune = false;
+      cb.onRerender();
+      document.getElementById("dashboard-prune")?.focus({ preventScroll: true });
+    };
+    keep.addEventListener("click", cancel);
+    prompt.addEventListener("keydown", (event) => { if (event.key === "Escape") cancel(); });
+    const confirm = actions.appendChild(el("button", "btn btn-sm btn-danger is-armed", t("confirmPrune")));
+    confirm.dataset.dashboardFocus = "confirm-prune";
+    confirm.addEventListener("click", async () => {
+      if (state.busy || !state.confirmPrune) return;
+      state.confirmPrune = false;
+      state.busy = true;
+      cb.onRerender();
+      try {
+        const res = await cb.rpc.pruneTasks();
+        const count = res.pruned_count ?? 0;
+        if (!res.ok || res.error) {
+          state.notice = res.signInRequired ? signInNotice() : { tone: "danger", text: () => t("pruneError", { error: res.error ? translateTaskError(res.error) : t("unknownError") }) };
+          return;
+        }
+        state.notice = { tone: "ok", text: count === 1 ? message("prunedOneTask") : message("prunedTasks", { count }) };
+        await cb.onRefresh(true);
+        if (state.payload?.tasks?.some((task) => task.pending_cleanup?.prune)) {
+          state.notice = { tone: "warn", text: message("pruneIncomplete") };
+        }
+      } catch (err) {
+        state.notice = { tone: "danger", text: () => t("pruneError", { error: translateTaskError(String(err)) }) };
+      } finally {
+        state.busy = false;
+        cb.onRerender();
+      }
+    });
+  }
 
   if (payload?.daemon_conflict) {
     const card = root.appendChild(el("section", "card"));
@@ -461,7 +479,7 @@ export function renderDashboardView(
   } else {
     renderTaskFilters(root, state, cb);
   }
-  appendNotice(root, state, refreshBtn);
+  renderNotice(root, state.notice, refreshBtn, () => { state.notice = null; });
 
   if (focusKey) {
     const target = Array.from(root.querySelectorAll<HTMLElement>("[data-dashboard-focus]"))
@@ -496,6 +514,7 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
   bindSearchShortcut();
   const updateSearch = () => {
     state.searchQuery = searchInput.value;
+    if (state.searchQuery.trim()) state.showFinished = true;
     cb.onRerender();
   };
   searchInput.addEventListener("input", (event) => {
@@ -543,6 +562,7 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     btn.setAttribute("aria-pressed", String(state.filter === key));
     btn.addEventListener("click", () => {
       state.filter = key;
+      if (key !== "all") state.showFinished = true;
       cb.onRerender();
     });
   }
@@ -552,16 +572,38 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
     (state.filter === "running" ? isInProgress(task.status) : task.status === state.filter))
     .map((task) => ({ task, preview: getTaskPreview(task) }))
     .filter(({ task, preview }) => !query || [task.title, task.label, task.task_id, preview.excerpt,
-      preview.historySummary, preview.currentAction, preview.reason?.text,
+      preview.historySummary, preview.currentAction, preview.reason?.text, task.cli_spec?.repo_root,
       preview.currentAction && preview.excerpt ? translateActivitySummary(preview.excerpt) : ""
     ].some((field) => field?.toLowerCase().includes(query)));
 
   if (!visible.length) {
     const filtered = tasks.length > 0 && (state.filter !== "all" || Boolean(query));
     const empty = root.appendChild(el("div", "card empty-box dashboard-empty"));
-    const message = filtered ? t("noMatchingTasks") : t("noTasks");
-    empty.appendChild(el("div", "", message)).setAttribute("role", "status");
-    if (filtered) {
+    const hint = filtered ? t("noMatchingTasks") : t("noTasks");
+    empty.appendChild(el("div", "", hint)).setAttribute("role", "status");
+    const visual = empty.appendChild(el("div", "empty-visual"));
+    visual.setAttribute("aria-hidden", "true");
+    visual.appendChild(filtered ? icons.search() : icons.branch());
+    if (!filtered) {
+      empty.appendChild(el("h2", "empty-heading", t("emptyHeading")));
+      const example = empty.appendChild(el("div", "example-prompt"));
+      const heading = example.appendChild(el("div", "row-between"));
+      heading.appendChild(el("strong", "", t("exampleHeading")));
+      const copy = heading.appendChild(el("button", "btn btn-xs icon-label"));
+      copy.type = "button";
+      copy.dataset.dashboardFocus = "copy-example";
+      copy.append(icons.copy(), document.createTextNode(t("copyExample")));
+      const prompt = example.appendChild(el("p", "", t("examplePrompt")));
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(prompt.textContent!);
+          state.notice = { tone: "ok", text: message("exampleCopied") };
+        } catch {
+          state.notice = { tone: "warn", text: message("exampleCopyFallback") };
+        }
+        cb.onRerender();
+      });
+    } else {
       const clear = empty.appendChild(el("button", "btn btn-sm", t("clearFilters")));
       clear.type = "button";
       clear.dataset.dashboardFocus = "clear-filters";
@@ -579,19 +621,23 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
   const active = visible.filter(({ preview }) => preview.running);
   const finished = visible.filter(({ task, preview }) => task.status !== "waiting_for_approval" && !preview.running);
 
+  const board = root.appendChild(el("div", "dashboard-board"));
+  const work = waiting.length || active.length ? board.appendChild(el("div", "current-work")) : null;
+  if (work && finished.length && state.showFinished) board.classList.add("with-history");
   for (const [label, tone, records] of [[t("awaitingYourReview"), "warn", waiting], [t("runningFilter"), "info", active]] as const) {
     if (!records.length) continue;
-    const sec = root.appendChild(el("section", "group-section"));
+    const sec = work!.appendChild(el("section", `group-section group-${tone}`));
     renderGroupHeader(sec, label, records.length, tone);
     const grid = sec.appendChild(el("div", "task-grid"));
     for (const { task, preview } of records) grid.appendChild(renderTaskCard(task, preview, cb, state));
   }
 
   if (finished.length) {
-    const sec = root.appendChild(el("section", "group-section"));
+    const sec = board.appendChild(el("section", "group-section history-section"));
     const head = renderGroupHeader(sec, t("history"), finished.length, "muted");
     const toggle = head.appendChild(el("button", "btn btn-sm dashboard-action", state.showFinished ? t("collapse") : t("expand")));
     toggle.type = "button";
+    toggle.appendChild(icons.chevronDown());
     toggle.dataset.dashboardFocus = "history-toggle";
     toggle.setAttribute("aria-controls", "dashboard-history");
     toggle.setAttribute("aria-expanded", String(state.showFinished));

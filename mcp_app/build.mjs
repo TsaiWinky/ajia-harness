@@ -83,9 +83,9 @@ ${legalNotice}
   <style>${cssText}</style>
 </head>
 <body>
-  <div id="app-root" class="app-root">
+  <main id="app-root" class="app-root">
     <div class="loading-shell">正在连接 Ajia Harness...</div>
-  </div>
+  </main>
   <script>${jsBundle}</script>
 </body>
 </html>

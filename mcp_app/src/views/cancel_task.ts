@@ -37,7 +37,7 @@ export function renderCancelTask(
   });
   button.addEventListener("click", async (event) => {
     event.stopPropagation();
-    if (state.pending.has(taskId)) return;
+    if (event.detail > 1 || state.pending.has(taskId)) return;
     if (state.armed !== scope) {
       state.armed = scope;
       cb.onRerender();

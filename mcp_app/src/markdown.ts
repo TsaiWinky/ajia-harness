@@ -1,4 +1,4 @@
-import { getLocale, t, toggleLocale } from "./i18n";
+import { getLocale, t, toggleLocale, type Locale } from "./i18n";
 
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -11,14 +11,13 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-export function renderLocaleToggle(onRerender: () => void): HTMLButtonElement {
+export function renderLocaleToggle(onLocaleChange: (next: Locale) => void): HTMLButtonElement {
   const button = el("button", "btn btn-sm dashboard-action locale-toggle", getLocale() === "zh" ? "EN" : "中");
   button.type = "button";
   button.title = t("switchLanguage");
-  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-label", `${button.textContent} · ${button.title}`);
   button.addEventListener("click", () => {
-    toggleLocale();
-    onRerender();
+    onLocaleChange(toggleLocale());
   });
   return button;
 }

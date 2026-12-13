@@ -178,19 +178,18 @@ def rollback_request_error(
 
 def prune_terminal_tasks(engine: TaskEngine, dispatcher: CliTaskDispatcher) -> list[dict[str, Any]]:
     dispatcher.retry_pending_cleanups()
-    # The engine retains completed tasks whose cleanup still needs a retry.
-    pruned = engine.prune_terminal_tasks()
-    for task in pruned:
-        if task["kind"] != "cli_exec" or (task.get("approval") or {}).get("merge_info"):
-            continue
-        repo_root = (task.get("cli_spec") or {}).get("repo_root")
-        path, branch = task.get("worktree_path"), task.get("worktree_branch")
-        if repo_root and (path or branch):
-            try:
-                WorktreeManager.cleanup(Path(repo_root), Path(path) if path else None, branch)
-            except Exception:
-                _LOG.warning("Could not clean up pruned task %s", task["task_id"], exc_info=True)
-    return pruned
+
+    def cleanup(item: dict[str, Any]) -> None:
+        root = Path(item["repo_root"])
+        path = Path(item["worktree_path"]) if item["worktree_path"] else None
+        branch = item["worktree_branch"]
+        WorktreeManager.cleanup(root, path, branch)
+        if path and (path.exists() or path.is_symlink()):
+            raise OSError(f"Could not remove worktree: {path}")
+        if branch and root.exists() and WorktreeManager._git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+            raise OSError(f"Could not remove task branch: {branch}")
+
+    return engine.prune_terminal_tasks(cleanup=cleanup)
 
 
 def _task_review_policy(spec: dict[str, Any]) -> dict[str, Any]:
@@ -591,12 +590,14 @@ class CliTaskDispatcher:
         with self._lifecycle_lock:
             task = self.engine.get_task(task_id)
             cli_approve = task and task["kind"] == "cli_exec" and norm in {"approve", "approved"}
-            if cli_approve:
-                with self._lock:
-                    if task_id in self._approving:
-                        return False, "该审批正在验证或合入，请等待结果"
+            # Verification releases the lifecycle lock while it runs. A second
+            # pane must not discard or rewrite that worktree in the meantime.
+            with self._lock:
+                if task_id in self._approving:
+                    return False, "该审批正在验证或合入，请等待结果"
+                if cli_approve:
                     self._approving.add(task_id)
-            else:
+            if not cli_approve:
                 ok, result = self._resolve_approval(
                     task_id, approval_id, norm, source, trusted, steer_note, commit_subject,
                 )
@@ -994,6 +995,9 @@ class CliTaskDispatcher:
             return ok, result
 
         with self._lifecycle_lock:
+            with self._lock:
+                if task_id in self._approving:
+                    return False, "该审批正在验证或合入，请等待结果"
             reconciled = self.reconcile_pending_merge(task_id)
             if reconciled is not None:
                 ok, saved = reconciled

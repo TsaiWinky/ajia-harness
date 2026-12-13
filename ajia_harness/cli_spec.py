@@ -128,6 +128,13 @@ def resolve_cli_spec(
     acceptance_criteria: list[str] | None = None,
 ) -> tuple[bool, dict[str, Any] | str]:
     """Resolve role defaults + explicit overrides into a normalized cli_spec."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        return False, "prompt must be a non-empty string"
+    if auto_review is not None and type(auto_review) is not bool:
+        return False, "Invalid auto_review: expected a boolean"
+    for name, value in (("role", role), ("agent", agent), ("sandbox", sandbox), ("model", model), ("effort", effort)):
+        if value is not None and not isinstance(value, str):
+            return False, f"{name} must be a string"
     try:
         handoff = handoff_options(handoff_mode, acceptance_criteria)
     except ValueError as exc:
@@ -191,8 +198,19 @@ def resolve_cli_spec(
     if review_policy is not None and not isinstance(review_policy, dict):
         return False, "Invalid review_policy: must be an object"
     if isinstance(review_policy, dict):
-        if "auto_merge" in review_policy and type(review_policy["auto_merge"]) is not bool:
-            return False, "Invalid review_policy.auto_merge: expected a boolean"
+        for field in ("auto_merge", "enabled", "allow_deletions", "require_tests_passed"):
+            if field in review_policy and type(review_policy[field]) is not bool:
+                return False, f"Invalid review_policy.{field}: expected a boolean"
+        for field in ("max_changed_files", "max_diff_lines", "max_auto_rework", "verify_timeout_sec"):
+            if field in review_policy:
+                value = review_policy[field]
+                if type(value) is not int or value < 0 or (field == "verify_timeout_sec" and value == 0):
+                    return False, f"Invalid review_policy.{field}: invalid integer limit"
+        for field in ("allowed_paths", "forbidden_paths", "protected_paths"):
+            paths = review_policy.get(field)
+            if paths is not None and (not isinstance(paths, list) or
+                                      any(not isinstance(path, str) or not path.strip() for path in paths)):
+                return False, f"Invalid review_policy.{field}: expected a list of non-empty path patterns"
         if "prechecks" in review_policy or "repo_prechecks" in review_policy:
             return False, "Invalid review_policy: prechecks and repo_prechecks can only be configured in trusted agents.json"
         if "hooks" in review_policy or "repo_hooks" in review_policy:

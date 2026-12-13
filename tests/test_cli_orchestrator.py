@@ -853,6 +853,7 @@ def test_prune_keeps_active_tasks_and_cleans_worktrees(
             engine.set_cli_waiting_approval(tid, "edit", [], "", "")
         elif status == TaskStatus.COMPLETED:
             engine.complete_cli_task(tid)
+            assert engine.get_task(tid)["worktree_path"] == str(wt_path)
         elif status == TaskStatus.FAILED:
             engine.fail_cli_task(tid, "approval_expired")
         elif status == TaskStatus.CANCELLED:

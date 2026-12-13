@@ -370,6 +370,10 @@ export function renderLazyDiffPanel(
         } else {
           diffState.errors.set(selectedFile, res.error);
         }
+      } else if ((res.task_id && res.task_id !== diffState.taskId) ||
+          (res.file_path && selectedFile && res.file_path !== selectedFile) ||
+          (res.parsed_diff && !Array.isArray(res.parsed_diff.files))) {
+        diffState.errors.set(selectedFile, t("invalidResponse"));
       } else if (diffState.round !== undefined && res.round !== diffState.round) {
         // Older servers can ignore the round parameter and return the current patch.
         diffState.cache.set(selectedFile, { task_id: diffState.taskId, round_unavailable: true });
@@ -431,7 +435,8 @@ export function renderLazyDiffPanel(
     fileBar.appendChild(allChip);
 
     for (const fp of paths) {
-      const shortName = fp.split("/").pop() || fp;
+      const base = fp.split("/").pop() || fp;
+      const shortName = paths.some((p) => p !== fp && p.split("/").pop() === base) ? fp : base;
       const chip = el("button", `chip-btn icon-label ${diffState.selectedFile === fp ? "active" : ""}`);
       chip.append(icons.fileText(), el("span", "", shortName));
       chip.type = "button";
@@ -508,9 +513,9 @@ export function renderLazyDiffPanel(
 
   const parsed = currentPayload?.parsed_diff;
   const files = parsed?.files || [];
-  if (currentPayload?.truncated) {
+  if (currentPayload?.truncated || parsed?.truncated) {
     let message = t("diffTruncated");
-    if (currentPayload.archive_status === "partial") {
+    if (currentPayload?.archive_status === "partial") {
       message = t("diffArchiveTruncated");
     } else if (selectedFile === null && paths.length > 1) {
       message += t("diffSwitchFiles");
@@ -533,7 +538,7 @@ export function renderLazyDiffPanel(
     titleWrap.appendChild(icons.fileText());
     titleWrap.appendChild(el("span", `file-badge ${file.status}`, statusBadgeLetter(file.status)));
     const path = file.old_path ? `${file.old_path} → ${file.path}` : file.path;
-    titleWrap.appendChild(el("h3", "diff-file-path mono", path));
+    titleWrap.appendChild(el("h2", "diff-file-path mono", path));
 
     const headRight = head.appendChild(el("div", "diff-file-controls"));
     if (file.additions > 0 || file.deletions > 0) {

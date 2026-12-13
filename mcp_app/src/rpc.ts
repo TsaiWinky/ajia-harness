@@ -1,14 +1,20 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
-import { t } from "./i18n";
+import { t, type Locale } from "./i18n";
 import type {
   ApprovalDecision,
   BriefPayload,
   DashboardPayload,
   DiffPayload,
+  PrunePayload,
   ResolveApprovalPayload,
+  UiPreferencesPayload,
 } from "./types";
 
 const MAX_IN_FLIGHT = 3;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
 
 export interface ResolveApprovalParams {
   task_id: string;
@@ -40,10 +46,11 @@ export interface HarnessRpc {
   ): Promise<DiffPayload>;
   resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload>;
   rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload>;
-  pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }>;
+  pruneTasks(): Promise<PrunePayload>;
   cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload>;
   retryTask(taskId: string): Promise<ResolveApprovalPayload>;
   resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload>;
+  setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload>;
 }
 
 export class McpAppRpc implements HarnessRpc {
@@ -71,7 +78,7 @@ export class McpAppRpc implements HarnessRpc {
     if (next) next();
   }
 
-  private async call<T extends Record<string, unknown>>(
+  private async call<T extends object>(
     name: string,
     args: Record<string, unknown> = {}
   ): Promise<T> {
@@ -79,8 +86,8 @@ export class McpAppRpc implements HarnessRpc {
     try {
       const res = await this.app.callServerTool({ name, arguments: args });
       let data: Record<string, unknown> | null = null;
-      if (res.structuredContent && typeof res.structuredContent === "object") {
-        data = res.structuredContent as Record<string, unknown>;
+      if (isRecord(res.structuredContent)) {
+        data = res.structuredContent;
       } else if (Array.isArray(res.content)) {
         const textBlock = res.content.find(
           (item): item is { type: "text"; text: string } =>
@@ -88,13 +95,14 @@ export class McpAppRpc implements HarnessRpc {
         );
         if (textBlock?.text) {
           try {
-            data = JSON.parse(textBlock.text) as Record<string, unknown>;
+            const parsed = JSON.parse(textBlock.text);
+            if (isRecord(parsed)) data = parsed;
           } catch {
             data = { error: textBlock.text };
           }
         }
       }
-      if (!data) data = {};
+      if (!data) data = { error: t("invalidResponse") };
       if (res.isError && !data.error) {
         data.error = `Tool ${name} returned an error`;
       }
@@ -149,7 +157,7 @@ export class McpAppRpc implements HarnessRpc {
     return this.call<ResolveApprovalPayload>("app_rollback_round", { ...params, protocol_version: 2 });
   }
 
-  pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }> {
+  pruneTasks(): Promise<PrunePayload> {
     return this.call("app_prune_tasks", {});
   }
 
@@ -168,6 +176,12 @@ export class McpAppRpc implements HarnessRpc {
     return this.call<ResolveApprovalPayload>("app_resume_task", {
       task_id: taskId,
       instruction: instruction ?? null,
+    });
+  }
+
+  setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload> {
+    return this.call<UiPreferencesPayload>("app_set_ui_preferences", {
+      locale: prefs.locale,
     });
   }
 }
@@ -190,25 +204,23 @@ export class HttpDaemonRpc implements HarnessRpc {
     if (init.body !== undefined && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
+    // Bound stalled reads. Writes (especially merge verification) have their own server budgets.
+    const controller = !init.method || init.method === "GET" ? new AbortController() : null;
+    const timeout = controller ? window.setTimeout(() => controller.abort(), 30_000) : null;
     try {
       const res = await fetch(this.url(path), {
+        signal: controller?.signal,
         credentials: "same-origin",
         ...init,
         headers,
       });
-      let data: Record<string, unknown> = {};
-      try {
-        const parsed = await res.json();
-        if (parsed && typeof parsed === "object") {
-          data = parsed as Record<string, unknown>;
-        }
-      } catch {
-        // Non-JSON error body
+      const parsed: unknown = await res.json().catch(() => null);
+      const data = isRecord(parsed) ? parsed : {};
+      const ok = res.ok && data.ok !== false && !data.error && Object.keys(data).length > 0;
+      if (!ok && typeof data.error !== "string") {
+        data.error = res.ok ? t("invalidResponse") : `HTTP ${res.status}`;
       }
-      if (!res.ok && !data.error) {
-        data.error = `HTTP ${res.status}`;
-      }
-      return { ok: res.ok, status: res.status, data };
+      return { ok, status: res.status, data };
     } catch (err) {
       return {
         ok: false,
@@ -219,6 +231,8 @@ export class HttpDaemonRpc implements HarnessRpc {
           error: t("daemonConnectionFailed", { error: String(err) }),
         },
       };
+    } finally {
+      if (timeout !== null) window.clearTimeout(timeout);
     }
   }
 
@@ -288,7 +302,7 @@ export class HttpDaemonRpc implements HarnessRpc {
   }
 
   async resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload> {
-    const { ok, data } = await this.requestJson("/api/approve", {
+    const { ok, data, status } = await this.requestJson("/api/approve", {
       method: "POST",
       body: JSON.stringify({
         task_id: params.task_id,
@@ -303,12 +317,13 @@ export class HttpDaemonRpc implements HarnessRpc {
     return {
       mode: "b_daemon",
       ...(data as unknown as ResolveApprovalPayload),
-      ok: ok && data.ok !== false,
+      signInRequired: status === 403,
+      ok: ok && data.ok === true,
     };
   }
 
   async rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload> {
-    const { ok, data } = await this.requestJson(
+    const { ok, data, status } = await this.requestJson(
       `/api/tasks/${encodeURIComponent(params.task_id)}/rollback`,
       {
         method: "POST",
@@ -325,12 +340,13 @@ export class HttpDaemonRpc implements HarnessRpc {
     return {
       mode: "b_daemon",
       ...(data as unknown as ResolveApprovalPayload),
-      ok: ok && data.ok !== false,
+      signInRequired: status === 403,
+      ok: ok && data.ok === true,
     };
   }
 
-  async pruneTasks(): Promise<{ ok?: boolean; pruned_count?: number; error?: string }> {
-    const { ok, data } = await this.requestJson("/tasks/prune", {
+  async pruneTasks(): Promise<PrunePayload> {
+    const { ok, data, status } = await this.requestJson("/tasks/prune", {
       method: "POST",
       body: "{}",
     });
@@ -340,7 +356,8 @@ export class HttpDaemonRpc implements HarnessRpc {
         ? data.pruned_count
         : 0;
     return {
-      ok,
+      ok: ok && (Array.isArray(data.pruned) || typeof data.pruned_count === "number"),
+      signInRequired: status === 403,
       pruned_count: prunedCount,
       ...(ok ? {} : { error: typeof data.error === "string" ? data.error : t("pruneFailed") }),
     };
@@ -381,6 +398,17 @@ export class HttpDaemonRpc implements HarnessRpc {
       mode: "b_daemon",
       ...(data as unknown as ResolveApprovalPayload),
       ok,
+    };
+  }
+
+  async setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload> {
+    const { ok, data } = await this.requestJson("/api/ui-preferences", {
+      method: "POST",
+      body: JSON.stringify({ locale: prefs.locale }),
+    });
+    return {
+      ...(data as unknown as UiPreferencesPayload),
+      ok: ok && data.ok === true,
     };
   }
 }

@@ -50,6 +50,7 @@ TOOL_HINTS = {
     "app_retry_task": (False, False, False, True),
     "app_resume_task": (False, False, False, True),
     "app_cancel_task": (False, True, False, False),
+    "app_set_ui_preferences": (False, False, True, False),
     "cancel_cli_task": (False, True, True, False),
     "app_prune_tasks": (False, True, True, False),
     "app_resolve_approval": (False, True, False, True),
@@ -383,6 +384,7 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
                     "app_retry_task",
                     "app_resume_task",
                     "app_cancel_task",
+                    "app_set_ui_preferences",
                 }
                 assert {
                     "start_cli_task",

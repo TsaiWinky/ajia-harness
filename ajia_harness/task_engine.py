@@ -243,9 +243,9 @@ class TaskRecord:
         self.status = status
         self.set_phase("coding" if status == TaskStatus.RUNNING else status.value, time.time())
 
-    def to_dict(self, after_seq: int = 0) -> dict[str, Any]:
+    def to_dict(self, after_seq: int = 0, *, include_events: bool = True) -> dict[str, Any]:
         """Serialize task record; strictly read-only."""
-        events = [asdict(e) for e in self.events if e.seq > after_seq]
+        events = [asdict(e) for e in self.events if e.seq > after_seq] if include_events else []
         result = {
             "task_id": self.task_id,
             "label": self.label,
@@ -285,6 +285,8 @@ class TaskRecord:
             "live_activity": copy.deepcopy(self.live_activity),
             "usage": copy.deepcopy(self.usage),
         }
+        if not include_events:
+            result["events_total"] = len(self.events)
         if self.active_cli_round and self.active_cli_round.get("usage"):
             result["active_round_usage"] = copy.deepcopy(self.active_cli_round["usage"])
         if self.active_cli_round and self.active_cli_round.get("prechecks") is not None:
@@ -340,6 +342,7 @@ class TaskEngine:
         self.approval_ttl_sec = approval_ttl_sec
         self.cli_approval_ttl_sec = cli_approval_ttl_sec
         self._lock = threading.RLock()
+        self._prune_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._tasks: dict[str, TaskRecord] = {}
         self._pruned_dependency_statuses: dict[str, TaskStatus] = {}
@@ -733,7 +736,11 @@ class TaskEngine:
             if sandbox == "workspace-write":
                 resolve_commit_subject(label, task_id)
             max_runtime_sec = max(timeout_sec + 60, min(int(max_runtime_sec), 3600))
-            deps = [str(d) for d in (depends_on or []) if str(d).strip()]
+            if depends_on is not None and (not isinstance(depends_on, list) or any(
+                not isinstance(dep, str) or not dep.strip() for dep in depends_on
+            )):
+                raise ValueError("depends_on must be a list of non-empty task IDs")
+            deps = list(dict.fromkeys(dep.strip() for dep in (depends_on or [])))
             cli_spec = {
                 **handoff_options(handoff_mode, acceptance_criteria),
                 "agent": agent,
@@ -824,7 +831,15 @@ class TaskEngine:
                 return False, f"Cannot resume task {task_id} in status {rec.status.value}"
             if not rec.cli_spec:
                 return False, f"Task {task_id} has no CLI spec"
-            if rec.worktree_path and not Path(rec.worktree_path).exists():
+            if rec.pending_cleanup:
+                return False, "Worktree cleanup is pending"
+            if instruction is not None and not isinstance(instruction, str):
+                return False, "instruction must be a string or null"
+            if timeout_sec is not None and (type(timeout_sec) is not int or timeout_sec <= 0):
+                return False, "timeout_sec must be a positive integer"
+            if not isinstance(source, str) or not source.strip():
+                return False, "source must be a non-empty string"
+            if rec.worktree_path and not Path(rec.worktree_path).is_dir():
                 return False, f"Worktree no longer exists on disk: {rec.worktree_path}"
             if not rec.worktree_path and not rec.thread_id:
                 return False, f"Task {task_id} has neither a preserved worktree nor a thread_id to resume"
@@ -1496,7 +1511,10 @@ class TaskEngine:
             if rec.status in TERMINAL_STATUSES:
                 return False, f"Task {task_id} already terminal ({rec.status.value})"
             rec.pid = None
-            rec.worktree_path = None
+            # Do not lose the only path to an unmerged worktree. A deferred
+            # cleanup already carries its own durable copy of the path.
+            if pending_cleanup or not WorktreeManager.has_worktree(rec.worktree_path):
+                rec.worktree_path = None
             rec.pending_cleanup = dict(pending_cleanup) if pending_cleanup else None
             if final_message:
                 rec.final_message = final_message
@@ -1542,7 +1560,8 @@ class TaskEngine:
 
     def _cli_rollback_record(self, task_id: str) -> TaskRecord | None:
         rec = self._tasks.get(task_id)
-        if rec and rec.kind == "cli_exec" and rec.status in CLI_ROLLBACK_STATUSES and not rec.pending_merge:
+        if (rec and rec.kind == "cli_exec" and rec.status in CLI_ROLLBACK_STATUSES
+                and not rec.pending_merge and not rec.pending_cleanup):
             return rec
         return None
 
@@ -1563,7 +1582,7 @@ class TaskEngine:
                         if (data["target_round"], data["mode"], data.get("steer_note")) != (target_round, mode, steer_note):
                             return False, "同一 request_id 的回退参数不一致"
                         return True, rec.to_dict()
-            if rec.status not in CLI_ROLLBACK_STATUSES:
+            if rec.status not in CLI_ROLLBACK_STATUSES or rec.pending_cleanup:
                 return False, "任务未处于可回退状态"
             if expected_event_seq is not None and expected_event_seq != (rec.events[-1].seq if rec.events else 0):
                 return False, ROLLBACK_VERSION_CONFLICT
@@ -1795,14 +1814,14 @@ class TaskEngine:
                     return True, {"task": rec.to_dict(after_seq=after_seq), "timed_out": True}
                 self._cond.wait(timeout=remaining)
 
-    def list_tasks(self, status: str | None = None) -> list[dict[str, Any]]:
+    def list_tasks(self, status: str | None = None, *, include_events: bool = True) -> list[dict[str, Any]]:
         """Strictly read-only list."""
         with self._lock:
             out = []
             for rec in sorted(self._tasks.values(), key=lambda r: r.created_at, reverse=True):
                 if status and rec.status.value != status:
                     continue
-                out.append(rec.to_dict(after_seq=0))
+                out.append(rec.to_dict(include_events=include_events))
             return out
 
     def record_pending_merge(self, task_id: str, intent: dict[str, Any]) -> tuple[bool, str | None]:
@@ -1853,7 +1872,9 @@ class TaskEngine:
 
     def list_pending_cleanups(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(rec.pending_cleanup) for rec in self._tasks.values() if rec.pending_cleanup]
+            # Explicit prune failures are retried only by another prune request.
+            return [dict(rec.pending_cleanup) for rec in self._tasks.values()
+                    if rec.pending_cleanup and not rec.pending_cleanup.get("prune")]
 
     def clear_pending_cleanup(self, task_id: str) -> bool:
         with self._lock:
@@ -1872,23 +1893,63 @@ class TaskEngine:
             previous = next((e for e in reversed(rec.events) if e.event_type == "cleanup_failed"), None)
             if previous and previous.data.get("error") == error:
                 return False
-            self._emit(rec, "cleanup_failed", f"任务已完成，资源清理待重试：{error}", {"error": error})
+            self._emit(rec, "cleanup_failed", f"资源清理待重试：{error}", {"error": error})
             self._save_state()
             return True
 
-    def prune_terminal_tasks(self) -> list[dict[str, Any]]:
-        """Remove finished tasks, returning their snapshots for resource cleanup."""
+    def _prune_candidates(self) -> set[str]:
+        now = self._delivery_clock()
+        self._binding_tickets = {
+            key: ticket for key, ticket in self._binding_tickets.items() if ticket.expires_at > now
+        }
+        retained = {ticket.task_id for ticket in self._binding_tickets.values() if ticket.task_id}
+        retained.update(entry.task_id for entry in self._outbox.values() if entry.state != "acked")
+        return {rec.task_id for rec in self._tasks.values()
+                if rec.status in TERMINAL_STATUSES and not rec.pending_merge and rec.task_id not in retained}
+
+    def prune_terminal_tasks(
+        self, *, cleanup: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Keep failed cleanup requests durable without holding the task lock during Git operations."""
+        with self._prune_lock:
+            pending = []
+            with self._lock:
+                targets = self._prune_candidates()
+                for tid in list(targets):
+                    rec = self._tasks[tid]
+                    if rec.pending_cleanup:
+                        if cleanup is None or not rec.pending_cleanup.get("prune"):
+                            targets.remove(tid)
+                            continue
+                    elif (cleanup and rec.kind == "cli_exec" and (rec.worktree_path or rec.worktree_branch)
+                          and (rec.cli_spec or {}).get("repo_root") and not (rec.approval and rec.approval.merge_info)):
+                        rec.pending_cleanup = {
+                            "prune": True, "task_id": tid, "repo_root": rec.cli_spec["repo_root"],
+                            "worktree_path": rec.worktree_path, "worktree_branch": rec.worktree_branch,
+                        }
+                    if rec.pending_cleanup:
+                        pending.append(dict(rec.pending_cleanup))
+                if pending:
+                    # A crash after unlinking and before dropping the record must be retryable.
+                    self._save_state()
+
+            for item in pending:
+                assert cleanup is not None
+                try:
+                    cleanup(item)
+                except Exception as exc:
+                    targets.remove(item["task_id"])
+                    self.record_cleanup_failure(item["task_id"], str(exc))
+            return self._finish_prune(targets)
+
+    def _finish_prune(self, targets: set[str]) -> list[dict[str, Any]]:
         with self._lock:
-            now = self._delivery_clock()
-            self._binding_tickets = {
-                key: ticket for key, ticket in self._binding_tickets.items() if ticket.expires_at > now
-            }
-            retained = {ticket.task_id for ticket in self._binding_tickets.values() if ticket.task_id}
-            retained.update(entry.task_id for entry in self._outbox.values() if entry.state != "acked")
+            # Tasks that finished while Git was running belong to the next prune.
+            targets.intersection_update(self._prune_candidates())
             pruned = []
             referenced, summaries = set(), set()
             for rec in self._tasks.values():
-                if rec.status in TERMINAL_STATUSES and not rec.pending_cleanup and rec.task_id not in retained:
+                if rec.task_id in targets:
                     pruned.append(rec)
                 else:
                     referenced.update(rec.depends_on)
@@ -1901,7 +1962,7 @@ class TaskEngine:
             for rec in pruned:
                 if rec.status == TaskStatus.COMPLETED and rec.task_id in summaries:
                     handoffs[rec.task_id] = source_summary(rec, WorktreeManager.resolve_commit_id)
-            snapshots = [rec.to_dict() for rec in pruned]
+            snapshots = [dict(rec.to_dict(), pending_cleanup=None) for rec in pruned]
             for rec in pruned:
                 del self._tasks[rec.task_id]
                 self._pruned_dependency_statuses[rec.task_id] = rec.status
@@ -2038,9 +2099,11 @@ class TaskEngine:
             return False, f"Approval ID mismatch for task {task_id}: expected {rec.approval.approval_id}, got {approval_id}"
         if rec.approval.status != "pending":
             return False, f"Duplicate/already-resolved approval {eff_aid} (status={rec.approval.status})"
+        if rec.status != TaskStatus.WAITING_FOR_APPROVAL:
+            return False, f"Task {task_id} is not waiting_for_approval (status={rec.status.value})"
         now = time.time()
         # A persisted intent authorized before expiry can be finalized after expiry.
-        if now > rec.approval.expires_at and not rec.pending_merge:
+        if now >= rec.approval.expires_at and not rec.pending_merge:
             rec.approval.status = "expired"
             self._record_approval_resolution(rec, now)
             rec.set_status(TaskStatus.FAILED)
@@ -2048,8 +2111,6 @@ class TaskEngine:
             self._emit(rec, "approval_expired", f"Approval {eff_aid} expired", notice=True)
             self._save_state()
             return False, f"Approval {eff_aid} expired"
-        if rec.status != TaskStatus.WAITING_FOR_APPROVAL:
-            return False, f"Task {task_id} is not waiting_for_approval (status={rec.status.value})"
         return True, rec
 
     def validate_pending_approval(
@@ -2312,7 +2373,7 @@ class TaskEngine:
 
         # Handle approval expiration while waiting
         if rec.status == TaskStatus.WAITING_FOR_APPROVAL:
-            if rec.approval and rec.approval.status == "pending" and now > rec.approval.expires_at:
+            if rec.approval and rec.approval.status == "pending" and now >= rec.approval.expires_at:
                 rec.approval.status = "expired"
                 self._record_approval_resolution(rec, now)
                 rec.set_status(TaskStatus.FAILED)

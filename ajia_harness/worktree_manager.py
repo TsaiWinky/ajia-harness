@@ -1467,6 +1467,9 @@ class WorktreeManager:
             if _TASK_ID.fullmatch(candidate):
                 task_id = candidate
         with cls._repo_lock(repo_root):
+            if (worktree_path is not None and not worktree_path.is_symlink()
+                    and repo_root.resolve().is_relative_to(worktree_path.resolve())):
+                raise ValueError("Cannot remove the repository or its parent as a task worktree")
             if worktree_path is not None and worktree_path.is_symlink():
                 worktree_path.unlink()
             if worktree_path is not None and repo_root.exists():

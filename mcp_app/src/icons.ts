@@ -22,6 +22,10 @@ function lineIcon(d: string): SVGSVGElement {
 
 const circle = "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0Z";
 
+export const history = () => lineIcon("M2.2 6a6 6 0 1 1 .4 5M2 2.5V6h3.5M8 4.7v3.6l2.4 1.4");
+export const folder = () => lineIcon("M1.5 4a1.4 1.4 0 0 1 1.4-1.4h3L7.5 4.4h5.6a1.4 1.4 0 0 1 1.4 1.4v6a1.4 1.4 0 0 1-1.4 1.4H2.9a1.4 1.4 0 0 1-1.4-1.4ZM2 6.8h12");
+export const inbox = () => lineIcon("M1.5 9 4 3h8l2.5 6v3.2a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1ZM2 9h3.5a2.5 2.5 0 0 0 5 0H14");
+export const branch = () => lineIcon("M4 5v6M12 5v1a2 2 0 0 1-2 2H6a2 2 0 0 0-2 2M6 3.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm0 9a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm8-9a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z");
 export const trash = () => lineIcon("M2.5 4.5h11m-7.5 0V2.5h4v2M4 4.5l.65 9h6.7l.65-9M7 7v3.5M9 7v3.5");
 export const copy = () => lineIcon("M6.5 5.5H12a1.5 1.5 0 0 1 1.5 1.5v5.5A1.5 1.5 0 0 1 12 14H6.5A1.5 1.5 0 0 1 5 12.5V7a1.5 1.5 0 0 1 1.5-1.5ZM2.5 10V3.5A1.5 1.5 0 0 1 4 2h6.5");
 export const refresh = () => lineIcon("M13.5 6A5.8 5.8 0 0 0 3 4.8L2 6m0-3v3h3m-2.5 4a5.8 5.8 0 0 0 10.5 1.2l1-1.2m0 3v-3h-3");
@@ -48,7 +52,7 @@ export const play = () => lineIcon("M5 2.75 13 8l-8 5.25Z");
 export const close = x;
 
 export function parseCommitTitle(raw: string): { type: string; scope: string | null; subject: string } | null {
-  const match = /^(feat|fix|polish|refactor|chore|docs|test)(?:\(([^()\r\n]+)\))?!?:[ \t]+(\S[^\r\n]*)$/.exec(raw.trim());
+  const match = /^(feat|fix|polish|refactor|chore|docs|test|review|research)(?:\(([^()\r\n]+)\))?!?:[ \t]+(\S[^\r\n]*)$/.exec(raw.trim());
   if (!match) return null;
   const [, type, rawScope, subject] = match;
   const scope = rawScope?.trim() ?? null;

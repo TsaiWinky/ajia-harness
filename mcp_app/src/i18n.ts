@@ -17,6 +17,9 @@ const messages = {
   copyFailed: ["复制失败", "Copy failed"],
   all: ["全部", "All"],
   retry: ["重试", "Retry"],
+  retryHint: ["创建新任务，从头执行相同指令", "Start a new task with the same instructions"],
+  resumeHint: ["在保留的工作区或会话中继续", "Continue in the saved worktree or session"],
+  invalidResponse: ["服务返回了无效数据，请刷新后重试。", "Invalid server response. Refresh and try again."],
   retryTask: ["重新执行", "Retry"],
   resumeTask: ["继续执行", "Resume"],
   cancelTask: ["停止并取消", "Stop & Cancel"],
@@ -110,6 +113,21 @@ const messages = {
   daemonOnline: ["服务在线", "Online"],
   daemonOffline: ["服务离线", "Offline"],
   prune: ["清除历史", "Prune"],
+  confirmPrune: ["确认清除", "Confirm prune"],
+  pruneWarning: ["将清除所有可清理的历史任务和关联工作树，包括当前筛选之外的任务。此操作无法撤销。", "Remove all eligible finished tasks and their worktrees, including tasks outside this filter. This cannot be undone."],
+  keepHistory: ["保留历史", "Keep history"],
+  cleanupPending: ["工作树清理待重试", "Worktree cleanup pending"],
+  pruneIncomplete: ["部分工作树尚未清理，对应记录已保留。请稍后重试清除历史。", "Some worktrees remain. Their records were kept. Try pruning again later."],
+  signInRequired: ["请在新标签页登录，然后返回这里重试。", "Open the sign-in page in a new tab, then return here and retry."],
+  signIn: ["登录", "Sign in"],
+  emptyHeading: ["等待第一项任务", "Ready for your first task"],
+  exampleHeading: ["只读审查示例", "Read-only review example"],
+  copyExample: ["复制指令", "Copy prompt"],
+  examplePrompt: ["请用 Ajia Harness 派发 reviewer，审查当前工作区的改动，列出风险和缺少的测试。", "Use Ajia Harness to have a reviewer inspect my workspace changes and list risks and missing tests."],
+  exampleCopied: ["已复制示例，可粘贴到对话中。", "Prompt copied. Paste it into your chat."],
+  exampleCopyFallback: ["无法访问剪贴板，请手动复制示例。", "Clipboard unavailable. Select and copy the example manually."],
+  reviewBrief: ["查看简报", "Review"],
+  modelTimeout: ["执行超时", "Execution timed out"],
   pruneError: ["清理失败：{error}", "Prune failed: {error}"],
   prunedTasks: ["已清理 {count} 个终态任务与工作树。", "Pruned {count} finished tasks and their worktrees."],
   prunedOneTask: ["已清理 1 个终态任务与工作树。", "Pruned 1 finished task and its worktree."],
@@ -195,6 +213,9 @@ const messages = {
   rounds: ["执行轮次", "Execution rounds"],
   currentRound: ["· 当前", "· Current"],
   currentRoundAria: ["R{round}，当前轮次", "R{round}, current round"],
+  historicalRound: ["正在查看 R{round} 的历史快照。审批仅适用于当前轮次。", "Viewing the R{round} snapshot. Only the current round can be approved."],
+  returnToCurrent: ["返回 R{round} 审批", "Review R{round}"],
+  staleBrief: ["状态同步失败，当前显示上次记录。{error}", "Could not refresh. Showing the last known state. {error}"],
   followRound: ["跟随当前轮次", "Follow current round"],
   roundCodeChanges: ["R{round} · 代码变更", "R{round} · Code Changes"],
   executionRunning: ["正在执行中...", "Running…"],
@@ -371,6 +392,13 @@ type MessageArgs<K extends MessageKey> = [Placeholders<(typeof messages)[K][numb
 
 let locale: Locale = "zh";
 let userLocale: Locale | undefined;
+let serverLocale: Locale | undefined;
+
+export function parseLocale(value: unknown): Locale | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "zh" || normalized === "en" ? normalized : undefined;
+}
 
 function applyLocale(next: Locale): Locale {
   locale = next;
@@ -383,6 +411,7 @@ function applyLocale(next: Locale): Locale {
 export function initLocale(hostLocale?: string): Locale {
   // An explicit choice still wins for this session if storage is blocked.
   if (userLocale) return applyLocale(userLocale);
+  if (serverLocale) return applyLocale(serverLocale);
 
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
@@ -395,6 +424,17 @@ export function initLocale(hostLocale?: string): Locale {
   if (/^zh\b/i.test(hostLocale ?? "")) return applyLocale("zh");
   const browserLocale = typeof navigator === "undefined" ? "" : navigator.language ?? "";
   return applyLocale(/^en\b/i.test(browserLocale) ? "en" : "zh");
+}
+
+export function syncServerLocale(next: Locale): Locale {
+  serverLocale = next;
+  userLocale = undefined;
+  try {
+    localStorage.setItem(STORAGE_KEY, next);
+  } catch {
+    // Keep the in-memory selection when persistence is unavailable.
+  }
+  return applyLocale(next);
 }
 
 export function getLocale(): Locale {
@@ -456,6 +496,8 @@ export function translateTaskError(text: string, context: "brief" | "history" = 
   switch (text.trim()) {
     case "approval_rejected": return t(context === "history" ? "historyRejected" : "approvalRejected");
     case "approval_expired": return t("approvalExpired");
+    case "cli_timeout": return t("modelTimeout");
+    case "explicit_cancel":
     case "cancelled_by_user": return t(context === "history" ? "historyCancelled" : "taskCancelledByUser");
   }
   for (const key of ["reviewedSnapshotDrift", "staleHostVerification", "missingHostVerification",

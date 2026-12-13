@@ -16,6 +16,7 @@ function mcpHarness(bundle, task, {
   resolveApproval = () => ({ ok: true }),
   recoverTask = () => ({ ok: true }),
   cancelTask = () => ({ ok: true }),
+  setUiPreferences = args => ({ ok: true, ui_preferences: { locale: args?.locale } }),
   openSource = () => ({}),
 } = {}) {
   const app = harness();
@@ -92,6 +93,7 @@ function mcpHarness(bundle, task, {
     app_retry_task: args => recoverTask('app_retry_task', args),
     app_resume_task: args => recoverTask('app_resume_task', args),
     app_cancel_task: cancelTask,
+    app_set_ui_preferences: setUiPreferences,
   };
   const receive = message => window.message({ source: window.parent, data: { jsonrpc: '2.0', ...message } });
   const notify = (method, params) => receive({ method: `ui/notifications/${method}`, params });
@@ -2982,11 +2984,14 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     const task = tasks[index];
     assert.equal(card.tag, 'article');
     assert.ok(card.classList.contains('card-clickable'));
-    assert.equal(card.getAttribute('role'), 'link');
-    assert.equal(card.getAttribute('tabindex'), '0');
+    const [link] = byClass(card, 'task-open');
+    assert.equal(card.getAttribute('role'), undefined);
+    assert.equal(link.getAttribute('role'), 'link');
+    assert.equal(link.tabIndex, 0);
+    assert.equal(link.parent.tag, 'h3');
     assert.equal(card.title, undefined);
     assert.equal(card.getAttribute('title'), undefined);
-    assert.equal(card.getAttribute('aria-label'),
+    assert.equal(link.getAttribute('aria-label'),
       (task === waiting ? '进入决策简报：' : '查看任务详情：') + (task.title || task.label));
     assert.equal(byClass(card, 'task-title-btn').length, 0);
     const history = index >= 3;
@@ -3074,7 +3079,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
       assert.ok(target, part);
       fireBubblingEvent(target, 'click', { button: 0 });
     } else {
-      card.focus();
+      byClass(card, 'task-open')[0].focus();
       const event = fireBubblingEvent(app.document.activeElement, 'keydown', { key });
       assert.equal(event.defaultPrevented, true);
     }
@@ -3104,7 +3109,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     if (trigger === 'click') {
       fireBubblingEvent(byClass(card, 'task-excerpt')[0], 'click', { button: 0 });
     } else {
-      card.focus();
+      byClass(card, 'task-open')[0].focus();
       const event = fireBubblingEvent(app.document.activeElement, 'keydown', { key: trigger });
       assert.equal(event.defaultPrevented, true);
     }
@@ -3169,8 +3174,8 @@ test('Dashboard groups visible history by local day and supplies role badges for
   assert.deepEqual(rows().map(row => byClass(row, 'ctype')[0].className), [
     'ctype review', 'ctype review', 'ctype feat', 'ctype research', 'ctype task', 'ctype research', 'ctype review',
   ]);
-  assert.ok(rows().every(row => row.getAttribute('tabindex') === '0'));
-  assert.equal(byClass(rows()[0], 'card-title')[0].textContent, tasks[1].label);
+  assert.ok(rows().every(row => byClass(row, 'task-open')[0].tabIndex === 0));
+  assert.equal(byClass(rows()[0], 'card-title')[0].textContent, '今日复核');
 
   const [input] = byClass(app.root, 'search-input');
   input.value = '今日';
@@ -3458,7 +3463,7 @@ function mockDashboardSelection({ root, document, window }) {
         get,
         set(value) {
           set.call(this, value);
-          if (!['card-title', 'task-id'].some(name => this.classList.contains(name))) return;
+          if (!['task-open', 'task-id'].some(name => this.classList.contains(name))) return;
           const text = document.createTextNode(value);
           set.call(this, '');
           this.appendChild(text);
@@ -3501,7 +3506,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
 
   const taskCard = () => byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id);
   const pointNode = (field) => {
-    const [element] = byClass(taskCard(), field);
+    const [element] = byClass(taskCard(), field === 'card-title' ? 'task-open' : field);
     return ['task-title-row', 'task-title-chevron', 'history-main'].includes(field) ? element : element.firstChild;
   };
   const cases = [
@@ -3513,7 +3518,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
     { field: 'card-title', endField: 'history-main', anchor: 4, focus: 2, selected: '标题', status: 'failed' },
   ];
   for (const [index, { field, endField = field, anchor, focus, selected, status }] of cases.entries()) {
-    taskCard().focus();
+    byClass(taskCard(), 'task-open')[0].focus();
     const beforeAnchor = pointNode(field);
     const beforeFocus = pointNode(endField);
     selection.setBaseAndExtent(beforeAnchor, anchor, beforeFocus, focus);
@@ -3528,7 +3533,7 @@ test('Dashboard polling preserves title, title-to-chevron, and task ID selection
 
     const afterAnchor = pointNode(field);
     const afterFocus = pointNode(endField);
-    assert.equal(app.document.activeElement, taskCard());
+    assert.equal(app.document.activeElement, byClass(taskCard(), 'task-open')[0]);
     assert.notEqual(afterAnchor, beforeAnchor);
     assert.notEqual(afterFocus, beforeFocus);
     assert.equal(byClass(taskCard(), 'task-excerpt')[0].textContent, task.final_message);
@@ -4339,6 +4344,8 @@ function webHarness(bundle, {
   pathname = '/',
   search = '',
   bootstrap = null,
+  storage = null,
+  language = undefined,
   fetchHandler = async () => ({ ok: true, status: 200, json: async () => ({}) }),
 } = {}) {
   const app = harness();
@@ -4400,8 +4407,9 @@ function webHarness(bundle, {
   Object.assign(context, {
     URL, AbortController, requestAnimationFrame() {},
     ResizeObserver: class { observe() {} },
-    navigator: { clipboard: { writeText: async text => { copied.push(text); } } },
+    navigator: { clipboard: { writeText: async text => { copied.push(text); } }, language },
     console: { ...console, debug() {} },
+    ...(storage ? { localStorage: storage } : {}),
     fetch: async (url, init = {}) => {
       const body = init.body ? JSON.parse(init.body) : null;
       requests.push({ url, method: init.method || 'GET', body });
@@ -4523,6 +4531,13 @@ test('Standalone web dashboard boots from bootstrap, navigates via history, and 
 
   // Prune works via POST /tasks/prune and refreshes /api/tasks.
   web.button('清除历史').fire('click');
+  await web.flush();
+  assert.equal(web.requests.length, 0);
+  assert.match(web.root.textContent, /包括当前筛选之外的任务/);
+  web.button('保留历史').fire('click');
+  assert.equal(web.requests.length, 0);
+  web.button('清除历史').fire('click');
+  web.button('确认清除').fire('click');
   await web.flush();
   await web.flush();
   assert.equal(web.requests[0].url, '/tasks/prune');
@@ -5057,13 +5072,13 @@ test('Dashboard and Brief switch languages in place, including Diff and folded a
 
   let toggle = localeToggle(app);
   assert.equal(toggle.title, 'Switch to English');
-  assert.equal(toggle.getAttribute('aria-label'), toggle.title);
+  assert.equal(toggle.getAttribute('aria-label'), `${toggle.textContent} · ${toggle.title}`);
   toggle.focus();
   toggle.fire('click');
   toggle = localeToggle(app);
   assert.equal(app.document.activeElement, toggle);
   assert.equal(toggle.title, '切换为中文');
-  assert.equal(toggle.getAttribute('aria-label'), toggle.title);
+  assert.equal(toggle.getAttribute('aria-label'), `${toggle.textContent} · ${toggle.title}`);
   assert.equal(documentLang(app), 'en');
   assert.equal(app.document.title, 'Ajia Harness Control Tower');
   assert.equal(storage.getItem('ajia-harness-locale'), 'en');
@@ -5199,4 +5214,400 @@ test('All English approval stamps use the labels for their resolution', async ()
     assert.deepEqual(labels.slice(0, 2).map(node => node.textContent), [subtitle, verdict]);
     assert.doesNotMatch(stamp.textContent, /\p{Script=Han}/u);
   }
+});
+
+test('MCP App remembers language preference across reopens even when storage is blocked', async () => {
+  const denied = () => { throw new Error('Storage blocked'); };
+  let serverPrefs = {};
+  const savedCalls = [];
+  const first = mcpHarness(bundle, {}, {
+    hostContext: { locale: 'en-US' },
+    storage: { getItem: denied, setItem: denied },
+    getDashboard: () => ({ view: 'dashboard', tasks: [], ui_preferences: { ...serverPrefs } }),
+    setUiPreferences: args => {
+      savedCalls.push({ ...args });
+      serverPrefs = { locale: args.locale };
+      return { ok: true, ui_preferences: { ...serverPrefs } };
+    },
+  });
+  await first.flush();
+  await first.afterFallbackDelay();
+  assert.equal(documentLang(first), 'en');
+
+  localeToggle(first).fire('click');
+  assert.equal(documentLang(first), 'zh-CN');
+  await first.flush();
+  assert.deepEqual(savedCalls, [{ locale: 'zh' }]);
+  assert.deepEqual(serverPrefs, { locale: 'zh' });
+
+  // Reopen in a fresh sandboxed iframe with blocked storage and an English host locale.
+  const reopened = mcpHarness(bundle, {}, {
+    hostContext: { locale: 'en-US' },
+    storage: { getItem: denied, setItem: denied },
+    getDashboard: () => ({ view: 'dashboard', tasks: [], ui_preferences: { ...serverPrefs } }),
+  });
+  await reopened.flush();
+  await reopened.afterFallbackDelay();
+  assert.equal(documentLang(reopened), 'zh-CN');
+  assert.equal(localeToggle(reopened).textContent, 'EN');
+
+  // Subsequent host locale changes must not override the persisted server preference.
+  reopened.changeHostContext({ locale: 'en-CA' });
+  await reopened.flush();
+  assert.equal(documentLang(reopened), 'zh-CN');
+});
+
+test('In-flight dashboard refresh does not revert a toggled locale and rapid toggles coalesce', async () => {
+  let resolvePoll;
+  let pollCount = 0;
+  const saveCalls = [];
+  const saveResolvers = [];
+  const app = mcpHarness(bundle, {}, {
+    getDashboard: () => {
+      pollCount += 1;
+      if (pollCount === 1) return { view: 'dashboard', tasks: [], ui_preferences: { locale: 'zh' } };
+      return new Promise(resolve => { resolvePoll = resolve; });
+    },
+    setUiPreferences: args => {
+      saveCalls.push(args.locale);
+      return new Promise(resolve => { saveResolvers.push(() => resolve({ ok: true, ui_preferences: { locale: args.locale } })); });
+    },
+  });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.equal(documentLang(app), 'zh-CN');
+
+  // Trigger a refresh that stays in-flight while the user rapidly toggles language.
+  byClass(app.root, 'refresh-action')[0].fire('click');
+  await app.flush();
+  assert.equal(typeof resolvePoll, 'function');
+
+  localeToggle(app).fire('click'); // zh -> en (starts save #1)
+  localeToggle(app).fire('click'); // en -> zh (queued)
+  localeToggle(app).fire('click'); // zh -> en (replaces queued)
+  assert.equal(documentLang(app), 'en');
+  await app.flush();
+  assert.deepEqual(saveCalls, ['en']);
+
+  // Stale refresh returns old 'zh' while save is still pending: must be ignored.
+  resolvePoll({ view: 'dashboard', tasks: [], ui_preferences: { locale: 'zh' } });
+  await app.flush();
+  assert.equal(documentLang(app), 'en');
+
+  // Finish save #1 and the single coalesced follow-up save #2.
+  saveResolvers.shift()();
+  await app.flush();
+  assert.deepEqual(saveCalls, ['en', 'en']);
+  saveResolvers.shift()();
+  await app.flush();
+  assert.equal(documentLang(app), 'en');
+});
+
+test('Failed preference save keeps manual session locale against stale server polls', async () => {
+  const app = mcpHarness(bundle, {}, {
+    getDashboard: () => ({ view: 'dashboard', tasks: [], ui_preferences: { locale: 'zh' } }),
+    setUiPreferences: () => ({ ok: false, error: 'daemon offline' }),
+  });
+  await app.flush();
+  await app.afterFallbackDelay();
+  assert.equal(documentLang(app), 'zh-CN');
+
+  localeToggle(app).fire('click');
+  await app.flush();
+  assert.equal(documentLang(app), 'en');
+
+  byClass(app.root, 'refresh-action')[0].fire('click');
+  await app.flush();
+  assert.equal(documentLang(app), 'en');
+});
+
+test('Standalone Web UI applies bootstrapped server locale over stale localStorage and posts updates', async () => {
+  const storage = localeStorage('zh');
+  const web = webHarness(bundle, {
+    storage,
+    language: 'zh-CN',
+    bootstrap: { view: 'dashboard', tasks: [], ui_preferences: { locale: 'en' } },
+    fetchHandler: async (url, { method, body }) => {
+      if (url === '/api/ui-preferences' && method === 'POST') {
+        return { ok: true, status: 200, json: async () => ({ ok: true, ui_preferences: { locale: body.locale } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ view: 'dashboard', tasks: [], ui_preferences: { locale: 'zh' } }) };
+    },
+  });
+  await web.flush();
+  assert.equal(documentLang(web), 'en');
+  assert.equal(storage.getItem('ajia-harness-locale'), 'en');
+
+  localeToggle(web).fire('click');
+  await web.flush();
+  assert.equal(documentLang(web), 'zh-CN');
+  assert.equal(storage.getItem('ajia-harness-locale'), 'zh');
+  assert.deepEqual(web.requests, [{ url: '/api/ui-preferences', method: 'POST', body: { locale: 'zh' } }]);
+});
+
+test('Dashboard first-run example only copies the read-only prompt and never sends a chat message', async () => {
+  const copied = [];
+  const app = mcpHarness(bundle, {}, { clipboard: { writeText: async text => copied.push(text) } });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [] });
+  await app.flush();
+  app.button('复制指令').fire('click');
+  await app.flush();
+  assert.equal(copied.length, 1);
+  assert.match(copied[0], /reviewer/);
+  assert.deepEqual(app.outgoing, []);
+  assert.deepEqual(app.messages, []);
+  assert.match(app.root.textContent, /已复制示例/);
+});
+
+test('Dashboard searches collapsed history by repository and skips unchanged polling redraws', async () => {
+  const task = { task_id: 'archived', status: 'completed', last_event_seq: 5, cli_spec: { repo_root: '/repo/dahlia' } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  await app.afterFallbackDelay();
+  app.button('折叠').fire('click');
+  const input = byClass(app.root, 'search-input')[0];
+  input.value = 'DAHLIA';
+  input.fire('input');
+  const row = byClass(app.root, 'history-row')[0];
+  assert.equal(row.dataset.taskId, 'archived');
+  [...app.intervals.values()].find(timer => timer.ms === 5000).fn();
+  await app.flush();
+  assert.equal(byClass(app.root, 'history-row')[0] === row, true);
+});
+
+test('A malformed dashboard response offers a retry and never renders an actionable task', async () => {
+  const app = mcpHarness(bundle, { task_id: 'fresh', status: 'completed' });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [null] });
+  await app.flush();
+  assert.match(app.root.textContent, /无效数据/);
+  assert.equal(byClass(app.root, 'task-card').length, 0);
+  byClass(app.root, 'refresh-action')[0].fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'task-card')[0].dataset.taskId, 'fresh');
+});
+
+test('A cancelled task retaining an old request has no approval actions or timeout stamp', async () => {
+  const task = { task_id: 'retained', kind: 'cli_exec', status: 'cancelled', worktree_path: '/missing',
+    worktree_exists: false, thread_id: 'session', approval: { approval_id: 'old', status: 'pending', is_pending: true } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.equal(byClass(app.root, 'decision-actions').length, 0);
+  assert.equal(byClass(app.root, 'approval-stamp').length, 0);
+  assert.ok(app.button('重新执行'));
+  assert.equal(app.button('继续执行'), undefined);
+});
+
+test('Only the current round can be approved and an armed discard cannot cross approval IDs', async () => {
+  const task = { task_id: 'same-task', kind: 'cli_exec', status: 'waiting_for_approval', last_event_seq: 1, rework_count: 1,
+    rounds: [{ round: 1 }, { round: 2 }],
+    approval: { status: 'pending', is_pending: true, approval_id: 'one', checkpoint_round: 2 } };
+  const replaced = { ...task, approval: { ...task.approval, approval_id: 'two' } };
+  const app = mcpHarness(bundle, task, { getBrief: () => ({ task: replaced }) });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('R1').fire('click');
+  assert.equal(byClass(app.root, 'decision-actions').length, 0);
+  app.button('返回 R2 审批').fire('click');
+  app.button('否定并丢弃').fire('click', { detail: 1 });
+  const confirm = app.button('确认否定并丢弃');
+  confirm.fire('click', { detail: 2 });
+  assert.deepEqual(app.outgoing, []);
+  [...app.intervals.values()].find(timer => timer.ms === 12000).fn();
+  await app.flush();
+  assert.ok(app.button('否定并丢弃'));
+  assert.equal(app.button('确认否定并丢弃'), undefined);
+  confirm.fire('click', { detail: 1 });
+  await app.flush();
+  assert.deepEqual(app.outgoing, ['app_get_task_brief']);
+});
+
+test('An expired server deadline disables decisions even if the browser suspended its timer', async () => {
+  const task = { task_id: 'deadline', status: 'waiting_for_approval',
+    approval: { status: 'pending', is_pending: true, approval_id: 'old', expires_at: Date.now() / 1000 - 3, remaining_sec: 80 } };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  assert.equal(app.button('批准并合并'), undefined);
+  assert.match(app.root.textContent, /审批已过期/);
+});
+
+test('Unchanged polls leave edits in place and a failed poll suspends decisions until resync', async () => {
+  const task = { task_id: 'sync', status: 'waiting_for_approval', last_event_seq: 40,
+    approval: { status: 'pending', is_pending: true, approval_id: 'pending', remaining_sec: 45 } };
+  let result = { task };
+  const app = mcpHarness(bundle, task, { getBrief: () => result });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('打回返工').fire('click');
+  const draft = app.document.getElementById('brief-steer-draft');
+  draft.value = '保留这段中文';
+  draft.fire('input');
+  const poll = async () => {
+    [...app.intervals.values()].find(timer => timer.ms === 12000).fn();
+    await app.flush();
+  };
+  await poll();
+  assert.equal(draft === app.document.getElementById('brief-steer-draft'), true);
+  result = { error: 'connection lost' };
+  await poll();
+  assert.equal(app.button('批准并合并'), undefined);
+  assert.match(app.root.textContent, /状态同步失败/);
+  result = { task };
+  await poll();
+  assert.equal(app.document.getElementById('brief-steer-draft').value, draft.value);
+  assert.ok(app.button('批准并合并'));
+});
+
+test('A retry remains locked through re-render and opens its new task exactly once', async () => {
+  const task = { task_id: 'original', status: 'failed', kind: 'cli_exec', thread_id: 'session' };
+  const fresh = { ...task, task_id: 'new-attempt', status: 'queued' };
+  let finish;
+  const requests = [];
+  const app = mcpHarness(bundle, task, {
+    recoverTask: () => new Promise(resolve => { finish = resolve; }),
+    getBrief: args => { requests.push(args.task_id); return { task: fresh }; },
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  const retry = app.button('重新执行');
+  retry.fire('click');
+  retry.fire('click');
+  await app.flush();
+  assert.equal(app.button('继续执行').disabled, true);
+  assert.deepEqual(app.outgoing, ['app_retry_task']);
+  finish({ ok: true, task: fresh });
+  await app.flush();
+  assert.deepEqual(requests, ['new-attempt']);
+  assert.match(app.root.textContent, /new-attempt/);
+});
+
+test('A live diff survives idle polls, changes after a write and rejects mismatched results', async () => {
+  const task = { task_id: 'live-diff', kind: 'cli_exec', status: 'running', last_event_seq: 1,
+    live_activity: { phase: 'coding', recent: [] } };
+  let current = task;
+  let count = 0;
+  const app = mcpHarness(bundle, task, {
+    getBrief: () => ({ task: current }),
+    getDiff: () => ({
+      task_id: ++count === 1 ? task.task_id : 'wrong',
+      parsed_diff: { files: [{ path: 'example.ts', status: 'modified', hunks: [] }] },
+    }),
+  });
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.document.getElementById('brief-tab-diff').fire('click');
+  await app.flush();
+  const poll = async () => {
+    [...app.intervals.values()].find(timer => timer.ms === 3000).fn();
+    await app.flush();
+  };
+  await poll();
+  assert.equal(count, 1);
+  current = { ...task, last_event_seq: 2, live_activity: { ...task.live_activity, recent: [{ seq: 2, kind: 'edit', summary: 'edit' }] } };
+  await poll();
+  assert.equal(count, 2);
+  assert.match(app.root.textContent, /无效数据/);
+  assert.equal(byClass(app.root, 'diff-file-card').length, 0);
+});
+
+test('A web session error offers a login link and preserves the draft without repeating a write', async () => {
+  const task = { task_id: 'expired-session', status: 'waiting_for_approval',
+    approval: { status: 'pending', is_pending: true, approval_id: 'expired-session' } };
+  const web = webHarness(bundle, {
+    bootstrap: { view: 'brief', task },
+    fetchHandler: async () => ({ ok: false, status: 403, json: async () => ({ error: 'Unauthorized' }) }),
+  });
+  await web.flush();
+  web.button('打回返工').fire('click');
+  const draft = web.document.getElementById('brief-steer-draft');
+  draft.value = '继续完善测试';
+  draft.fire('input');
+  web.button('发送返工指令').fire('click');
+  await web.flush();
+  const [signIn] = byClass(web.root, 'toast-login');
+  assert.equal(signIn.href, '/approval-login');
+  assert.equal(signIn.target, '_blank');
+  assert.equal(web.document.getElementById('brief-steer-draft').value, draft.value);
+  assert.equal(web.requests.filter(r => r.method === 'POST').length, 1);
+});
+
+test('Web transport treats explicit failure, empty payloads and invalid JSON as failed mutations', async () => {
+  const task = { task_id: 'retry-invalid', status: 'failed', kind: 'cli_exec' };
+  for (const json of [async () => ({ ok: false }), async () => ({}), async () => { throw new SyntaxError(); }]) {
+    const web = webHarness(bundle, {
+      bootstrap: { view: 'dashboard', tasks: [task] },
+      fetchHandler: async (_url, init) => ({ ok: true, status: 200, json: init.method === 'POST' ? json : async () => ({ tasks: [task] }) }),
+    });
+    await web.flush();
+    web.button('重新执行').fire('click');
+    await web.flush();
+    assert.equal(byClass(web.root, 'toast-message')[0].getAttribute('role'), 'alert');
+    assert.doesNotMatch(web.root.textContent, /已重新触发任务/);
+  }
+});
+
+test('Navigating back during retry unlocks the history row and does not hijack the next view', async () => {
+  const task = { task_id: 'retry-across-views', status: 'failed', kind: 'cli_exec', last_event_seq: 20 };
+  const newTask = { ...task, task_id: 'fresh-retry', status: 'queued', last_event_seq: 1 };
+  let finish;
+  let tasks = [task];
+  const app = mcpHarness(bundle, task, {
+    getDashboard: () => ({ tasks }),
+    recoverTask: () => new Promise(resolve => { finish = resolve; }),
+  });
+  await app.flush();
+  await app.afterFallbackDelay();
+  byClass(app.root, 'task-card')[0].fire('click', { button: 0 });
+  await app.flush();
+  app.button('重新执行').fire('click');
+  await app.flush();
+  app.button('返回控制塔').fire('click');
+  await app.flush();
+  assert.equal(app.button('重新执行').disabled, true);
+  tasks = [newTask, task];
+  finish({ ok: true, task: newTask });
+  await app.flush();
+  assert.equal(app.button('重新执行').disabled, false);
+  assert.equal(byClass(app.root, 'dashboard-header').length, 1);
+  assert.equal(byClass(app.root, 'task-card').length, 2);
+  assert.match(byClass(app.root, 'toast-message')[0].textContent, /fresh-retry/);
+});
+
+test('The second click of a double-click cannot cancel a task', async () => {
+  const task = { task_id: 'double-click', status: 'running', kind: 'cli_exec' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'brief', task });
+  await app.flush();
+  app.button('停止并取消').fire('click', { detail: 1 });
+  app.button('确认停止').fire('click', { detail: 2 });
+  await app.flush();
+  assert.deepEqual(app.outgoing, []);
+  assert.ok(app.button('确认停止'));
+});
+
+test('An incomplete prune keeps the task visible and does not offer resume for that worktree', async () => {
+  const task = { task_id: 'cleanup-retry', kind: 'cli_exec', status: 'failed', worktree_path: '/tmp/tree' };
+  const web = webHarness(bundle, {
+    bootstrap: { view: 'dashboard', tasks: [task] },
+    fetchHandler: async (_, init) => ({ ok: true, status: 200, json: async () => init.method === 'POST'
+      ? { pruned: [] } : { tasks: [{ ...task, pending_cleanup: { prune: true } }] } }),
+  });
+  await web.flush();
+  assert.ok(web.button('继续执行'));
+  web.button('清除历史').fire('click');
+  web.button('确认清除').fire('click');
+  await web.flush();
+  assert.match(byClass(web.root, 'toast-message')[0].textContent, /记录已保留/);
+  assert.match(byClass(web.root, 'history-row')[0].textContent, /清理待重试/);
+  assert.equal(web.button('继续执行'), undefined);
 });

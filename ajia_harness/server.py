@@ -37,6 +37,8 @@ from .cli_orchestrator import (
     rollback_request_error,
 )
 from .task_engine import CLI_START_ARGUMENTS, StateCommitError, TaskEngine
+from .ui_payload import approval_is_pending, compact_task as _compact_task, task_counts as _task_counts
+from .ui_preferences import read_ui_preferences, write_ui_preferences
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
@@ -120,6 +122,7 @@ APP_ONLY_TOOLS = {
     "app_retry_task",
     "app_resume_task",
     "app_cancel_task",
+    "app_set_ui_preferences",
 }
 
 
@@ -399,50 +402,6 @@ def _text_result(
     if structured is not None:
         kwargs["structured_content"] = structured
     return types.CallToolResult(**kwargs)
-
-
-def _compact_approval(apr: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(apr, dict):
-        return None
-    now = time.time()
-    slim = {k: v for k, v in apr.items() if k != "diff_preview"}
-    expires_at = apr.get("expires_at")
-    if isinstance(expires_at, (int, float)):
-        slim["remaining_sec"] = max(0, int(expires_at - now))
-        slim["is_pending"] = apr.get("status") == "pending" and expires_at > now
-    slim["has_diff"] = bool(apr.get("diff_preview") or apr.get("changed_files") or apr.get("has_diff"))
-    if "diff_preview" in apr:
-        slim["diff_preview_chars"] = len(apr.get("diff_preview") or "")
-    return slim
-
-
-def _compact_task(task: dict[str, Any], *, max_events: int = 80, include_events: bool = True) -> dict[str, Any]:
-    out = dict(task)
-    if "worktree_exists" not in out and (wt_path := out.get("worktree_path")):
-        out["worktree_exists"] = WorktreeManager.has_worktree(wt_path)
-    if "approval" in out and isinstance(out["approval"], dict):
-        out["approval"] = _compact_approval(out["approval"])
-    raw_events = out.get("events")
-    if isinstance(raw_events, list):
-        out["events_total"] = len(raw_events)
-        if not include_events:
-            out["events"] = []
-        elif len(raw_events) > max_events:
-            non_raw = [
-                ev for ev in raw_events
-                if isinstance(ev, dict) and ev.get("event_type") not in {"cli_event", "reviewer_event"}
-            ]
-            out["events"] = non_raw[-max_events:] if non_raw else raw_events[-max_events:]
-    return out
-
-
-def _task_counts(tasks: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {
-        status: sum(1 for t in tasks if t.get("status") == status)
-        for status in ("queued", "running", "waiting_for_approval", "completed", "failed", "cancelled")
-    }
-    counts["total"] = len(tasks)
-    return counts
 
 
 def _resolve_app_html_path() -> Path:
@@ -977,6 +936,25 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             },
             meta=APP_ONLY_META,
         ),
+        types.Tool(
+            name="app_set_ui_preferences",
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+            title="App Set UI Preferences",
+            description="App-only: persist console UI preferences such as display language.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "locale": {"type": "string", "enum": ["zh", "en"]},
+                },
+                "required": ["locale"],
+            },
+            meta=APP_ONLY_META,
+        ),
     ]
     for tool in tools:
         if tool.name in MODEL_SUMMARY_TOOLS:
@@ -1071,7 +1049,7 @@ async def run_server(
                 if name in {"get_cli_task", "wait_cli_task"}:
                     task = body["task"]
                     approval = task.get("approval") or {}
-                    if approval.get("status") == "pending":
+                    if approval_is_pending(task):
                         tid = task["task_id"]
                         if engine is None:
                             query = urlencode({"task_id": tid, "approval_id": approval["approval_id"]})
@@ -1162,7 +1140,7 @@ async def run_server(
 
             async def _fetch_dashboard(status_filter: str | None = None) -> tuple[int, dict[str, Any]]:
                 if engine is not None:
-                    all_tasks = engine.list_tasks()
+                    all_tasks = engine.list_tasks(include_events=False)
                     filtered = [t for t in all_tasks if status_filter is None or t.get("status") == status_filter]
                     return 200, {
                         "view": "dashboard",
@@ -1170,6 +1148,7 @@ async def run_server(
                         "daemon": {"pid": os.getpid(), "base_url": None, "uptime_sec": 0.0},
                         "counts": _task_counts(all_tasks),
                         "tasks": [_compact_task(t, include_events=False) for t in filtered],
+                        "ui_preferences": read_ui_preferences(),
                     }
                 qs = f"?status={quote(status_filter, safe='')}" if status_filter else ""
                 code_d, body_d = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/api/tasks{qs}")
@@ -1181,6 +1160,7 @@ async def run_server(
                     "daemon": body_d.get("daemon"),
                     "counts": body_d.get("counts") or _task_counts(body_d.get("tasks") or []),
                     "tasks": [_compact_task(t, include_events=False) for t in (body_d.get("tasks") or [])],
+                    "ui_preferences": body_d.get("ui_preferences") if isinstance(body_d.get("ui_preferences"), dict) else {},
                 }
 
             async def _fetch_brief(tid: str, aid: str | None = None) -> tuple[int, dict[str, Any]]:
@@ -1190,14 +1170,15 @@ async def run_server(
                         return 404, {"error": f"Task not found: {tid}"}
                     compact_t = _compact_task(rec)
                     apr = compact_t.get("approval")
-                    if aid and (not apr or apr.get("approval_id") != aid):
-                        return 400, {"error": "Approval ID mismatch or missing"}
+                    # A list click can race a decision. Read the latest brief, as in Mode B.
+                    # Writes still require the exact approval ID shown in this brief.
                     return 200, {
                         "view": "brief",
                         "mode": mode_tag,
                         "task": compact_t,
                         "approval": apr,
                         "has_diff": bool(apr and apr.get("has_diff")),
+                        "ui_preferences": read_ui_preferences(),
                     }
                 if aid:
                     q = urlencode({"task_id": tid, "approval_id": aid, "include_diff": "0"})
@@ -1211,11 +1192,12 @@ async def run_server(
                             "approval": compact_t.get("approval"),
                             "has_diff": bool(body_b.get("has_diff") or (compact_t.get("approval") or {}).get("has_diff")),
                             "daemon_url": daemon_url,
+                            "ui_preferences": body_b.get("ui_preferences") if isinstance(body_b.get("ui_preferences"), dict) else {},
                         }
                     if code_b != 400:
                         return code_b, daemon_error_payload("brief", code_b, body_b)
                 code_t, body_t = await anyio.to_thread.run_sync(
-                    _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?include_worktree=1"
+                    _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?include_worktree=1&include_ui_preferences=1"
                 )
                 if code_t >= 400:
                     return code_t, daemon_error_payload("brief", code_t, body_t)
@@ -1228,6 +1210,7 @@ async def run_server(
                     "approval": apr,
                     "has_diff": bool(apr and apr.get("has_diff")),
                     "daemon_url": daemon_url,
+                    "ui_preferences": body_t.get("ui_preferences") if isinstance(body_t.get("ui_preferences"), dict) else {},
                 }
 
             if name == "open_harness_ui":
@@ -1362,7 +1345,8 @@ async def run_server(
                     subject_args["confirm_skip_review"] = confirmed
                 if engine is not None:
                     assert dispatcher is not None
-                    ok_r, res_r = dispatcher.resolve_approval(
+                    ok_r, res_r = await anyio.to_thread.run_sync(partial(
+                        dispatcher.resolve_approval,
                         task_id=tid,
                         approval_id=aid,
                         decision=decision,
@@ -1370,7 +1354,7 @@ async def run_server(
                         trusted=True,
                         steer_note=steer_note,
                         **subject_args,
-                    )
+                    ))
                     if ok_r:
                         dispatcher.poll_and_dispatch()
                         payload_r = {"mode": mode_tag, "ok": True, "task": _compact_task(res_r)}
@@ -1521,6 +1505,28 @@ async def run_server(
                 payload_rs = {"mode": mode_tag, "ok": code_rs < 400, **body_rs}
                 return _text_result(payload_rs, is_error=code_rs >= 400, structured=payload_rs)
 
+            if name == "app_set_ui_preferences":
+                if engine is not None:
+                    try:
+                        prefs = write_ui_preferences({"locale": args.get("locale")})
+                    except (TypeError, ValueError) as exc:
+                        err = {"mode": mode_tag, "ok": False, "error": str(exc)}
+                        return _text_result(err, is_error=True, structured=err)
+                    except OSError:
+                        err = {"mode": mode_tag, "ok": False, "error": "UI preferences could not be saved"}
+                        return _text_result(err, is_error=True, structured=err)
+                    payload_up = {"mode": mode_tag, "ok": True, "ui_preferences": prefs}
+                    return _text_result(payload_up, structured=payload_up)
+                code_up, body_up = await anyio.to_thread.run_sync(
+                    _http_json,
+                    "POST",
+                    f"{daemon_url}/api/ui-preferences",
+                    {"locale": args.get("locale")},
+                )
+                ok_up = code_up < 400 and body_up.get("ok") is not False
+                payload_up = {**body_up, "mode": mode_tag, "ok": ok_up}
+                return _text_result(payload_up, is_error=not ok_up, structured=payload_up)
+
         if mode == "a":
             assert engine is not None and dispatcher is not None
             if name == "list_cli_roles":
@@ -1529,7 +1535,7 @@ async def run_server(
                 if args.get("origin_binding_ticket") is not None:
                     return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
                 ok, spec = resolve_cli_spec(
-                    prompt=str(args["prompt"]),
+                    prompt=args["prompt"],
                     repo_root=str(args.get("repo_root") or BASE_DIR),
                     role=args.get("role"),
                     agent=args.get("agent"),
@@ -1556,25 +1562,10 @@ async def run_server(
                         resolve_commit_subject(label)
                     except ValueError as exc:
                         return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
-                rec = engine.start_cli_task(
-                    prompt=spec["prompt"],
-                    repo_root=spec["repo_root"],
-                    label=str(label),
-                    agent=spec["agent"],
-                    sandbox=spec["sandbox"],
-                    model=spec.get("model"),
-                    effort=spec.get("effort"),
-                    timeout_sec=int(spec["timeout_sec"]),
-                    depends_on=args.get("depends_on"),
-                    role=spec.get("role"),
-                    auto_review=spec.get("auto_review"),
-                    review_policy=spec.get("review_policy"),
-                    allowed_paths=spec.get("allowed_paths"),
-                    forbidden_paths=spec.get("forbidden_paths"),
-                    verify_commands=spec.get("verify_commands"),
-                    handoff_mode=spec.get("handoff_mode"),
-                    acceptance_criteria=spec.get("acceptance_criteria"),
-                )
+                try:
+                    rec = engine.start_cli_task(**spec, label=str(label), depends_on=args.get("depends_on"))
+                except ValueError as exc:
+                    return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
                 dispatcher.poll_and_dispatch()
                 return model_result({"mode": "a_inproc", "task": rec})
             if name == "rework_cli_task":

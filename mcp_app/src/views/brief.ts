@@ -1,7 +1,7 @@
 import type { HostBridge } from "../host";
 import {
   getLocale, message, reviewRiskLabel, reviewVerdictLabel, t, translateActivitySummary,
-  testAuditLabel, testAuditValue, translateReviewSummary, translateTaskError, type MessageKey,
+  testAuditLabel, testAuditValue, translateReviewSummary, translateTaskError, type Locale, type MessageKey,
 } from "../i18n";
 import * as icons from "../icons";
 import {
@@ -33,6 +33,8 @@ import type {
   TaskRecord,
   TaskRound,
 } from "../types";
+import { renderNotice, signInNotice, type Notice } from "./notice";
+import { renderRecovery } from "./recovery";
 import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
   createLazyDiffState, parseDiffStat, renderDiffStatBody, renderDiffStatSummary, renderDiffStatValues,
@@ -148,7 +150,8 @@ export interface BriefViewState {
   showRawEvents: boolean;
   reworkOpen: boolean;
   steerDraft: string;
-  rejectArmed: boolean;
+  rejectApprovalId: string | null;
+  syncError: string | null;
   cancel: CancelTaskState;
   skipReviewApprovalId: string | null;
   rollbackAction: "rework" | "prepare_approval" | null;
@@ -160,7 +163,7 @@ export interface BriefViewState {
   submittingPhase: "resolving" | "settled" | null;
   settledFeedback: { tone: "ok" | "warn"; text: () => string } | null;
   animateResolved: boolean;
-  feedback: { tone: "ok" | "danger" | "warn"; text: () => string } | null;
+  feedback: Notice | null;
   diffState: LazyDiffState | null;
 }
 
@@ -182,7 +185,8 @@ export function createBriefViewState(
     showRawEvents: false,
     reworkOpen: false,
     steerDraft: "",
-    rejectArmed: false,
+    rejectApprovalId: null,
+    syncError: null,
     cancel: { armed: null, pending: new Set() },
     skipReviewApprovalId: null,
     rollbackAction: null,
@@ -514,7 +518,7 @@ function renderPipeline(
   const dispatchAt = stages?.dispatch ?? (active.round === 1 ? task.created_at : active.started_at);
   const coderAt = coderFinishedAt ?? ((executionDone || stopped)
     ? roundEvents.find((event) => event.timestamp != null &&
-        ["precheck_started", "commit_preflight_started", "host_verify_started"].includes(event.event_type))?.timestamp
+        ["precheck_started", "commit_preflight_started", "host_verify_started"].includes(event.event_type ?? ""))?.timestamp
       ?? roundEvents.findLast((event) => event.event_type === "cli_event")?.timestamp
     : undefined);
   const precheckAt = stages?.precheck ?? roundEvents.findLast((event) => event.event_type === "precheck_completed")?.timestamp;
@@ -917,8 +921,10 @@ export interface BriefCallbacks {
   rpc: HarnessRpc;
   host: HostBridge;
   onBackToDashboard: () => void;
+  onOpenRetry: (taskId: string) => void;
   onRefresh: (afterDecision?: boolean) => Promise<void>;
   onRerender: () => void;
+  onLocaleChange: (next: Locale) => void;
 }
 
 function renderRollbackActions(
@@ -943,7 +949,7 @@ function renderRollbackActions(
     try {
       const result = await cb.rpc.rollbackRound(request);
       if (!result.ok || result.error || !result.task) {
-        state.feedback = { tone: "danger", text: () => t("rollbackError", { error: result.error ? translateTaskError(result.error) : t("unknownError") }) };
+        state.feedback = result.signInRequired ? signInNotice() : { tone: "danger", text: () => t("rollbackError", { error: result.error ? translateTaskError(result.error) : t("unknownError") }) };
         return;
       }
       state.rollbackRequest = null;
@@ -951,13 +957,13 @@ function renderRollbackActions(
       state.rollbackDraft = "";
       state.reworkOpen = false;
       state.steerDraft = "";
-      state.rejectArmed = false;
+      state.rejectApprovalId = null;
       state.diffState = null;
       const outcome = mode === "rework"
         ? message("rollbackReworkDone", { round })
         : message("rollbackApprovalDone", { round });
       state.feedback = { tone: "ok", text: outcome };
-      await cb.onRefresh();
+      await cb.onRefresh(true);
     } catch (err) {
       state.feedback = { tone: "danger", text: message("rollbackCallError", { error: String(err) }) };
     } finally {
@@ -1030,25 +1036,6 @@ function iconButton(className: string, label: string, icon: SVGSVGElement): HTML
   return button;
 }
 
-function renderFeedback(root: HTMLElement, state: BriefViewState, refresh: HTMLButtonElement): void {
-  if (!state.feedback) return;
-  const { tone, text } = state.feedback;
-  const toast = root.appendChild(el("div", `toast-banner tone-${tone}`));
-  const message = toast.appendChild(el("div", "toast-message"));
-  message.setAttribute("role", tone === "danger" ? "alert" : "status");
-  message.append(tone === "ok" ? icons.checkCircle() : icons.alertTriangle(), el("span", "", text()));
-  const dismiss = toast.appendChild(el("button", "btn btn-sm dashboard-action toast-dismiss"));
-  dismiss.type = "button";
-  dismiss.title = t("dismissNotice");
-  dismiss.setAttribute("aria-label", t("dismissNotice"));
-  dismiss.appendChild(icons.close());
-  dismiss.addEventListener("click", () => {
-    state.feedback = null;
-    if (document.activeElement === dismiss) refresh.focus({ preventScroll: true });
-    toast.remove();
-  });
-}
-
 function renderPendingApproval(
   root: HTMLElement, task: TaskRecord, approval: ApprovalRecord, review: AiReview | null | undefined,
   state: BriefViewState, cb: BriefCallbacks, zeroDiff: boolean
@@ -1056,6 +1043,7 @@ function renderPendingApproval(
   const reviewBypassed = approval.review_bypassed === true;
   const steps = zeroDiff ? { ...APPROVAL_STEPS, approve: APPROVE_COMPLETION_STEPS } : APPROVAL_STEPS;
   const mergeError = task.merge_error?.trim();
+  const rejectArmed = state.rejectApprovalId === approval.approval_id;
   const skipArmed = state.skipReviewApprovalId === approval.approval_id;
   if (state.submittingPhase === "settled" && state.settledFeedback) {
     const { tone, text } = state.settledFeedback;
@@ -1074,8 +1062,9 @@ function renderPendingApproval(
   titleGroup.appendChild(el("h2", "card-title", t("approvalRequired")));
   const status = titleGroup.appendChild(el("span", "pill status-pill warn", approvalDecisionLabel(approval.status)));
   if (approval.resolution_source) status.title = approval.resolution_source;
-  if (typeof approval.remaining_sec === "number") {
-    const countdown = el("span", "pill countdown-pill warn", t("countdown", { time: formatDuration(approval.remaining_sec) }));
+  const remaining = approvalRemaining(approval);
+  if (remaining !== undefined) {
+    const countdown = el("span", "pill countdown-pill warn", t("countdown", { time: formatDuration(remaining) }));
     countdown.id = "brief-countdown";
     titleGroup.appendChild(countdown);
   }
@@ -1115,17 +1104,24 @@ function renderPendingApproval(
   };
 
   const submitDecision = async (decision: ApprovalDecision, note?: string, fromDrawer = false) => {
-    if (state.submitting) return;
+    const latest = state.payload?.approval ?? state.payload?.task?.approval;
+    if (state.submitting || state.syncError || latest?.approval_id !== approval.approval_id ||
+        !latest.is_pending || state.payload?.task?.status !== "waiting_for_approval") return;
+    if (approvalRemaining(latest) === 0) {
+      cb.onRerender();
+      await cb.onRefresh();
+      return;
+    }
     if (decision === "approve" && reviewBypassed && !skipArmed) {
       state.skipReviewApprovalId = approval.approval_id;
-      state.rejectArmed = false;
+      state.rejectApprovalId = null;
       state.feedback = { tone: "warn", text: message(zeroDiff ? "skipReviewCompleteWarning" : "skipReviewWarning") };
       cb.onRerender();
       return;
     }
-    if (decision === "reject" && !state.rejectArmed) {
+    if (decision === "reject" && !rejectArmed) {
       state.skipReviewApprovalId = null;
-      state.rejectArmed = true;
+      state.rejectApprovalId = approval.approval_id;
       state.feedback = { tone: "warn", text: message("discardWarning") };
       cb.onRerender();
       return;
@@ -1139,11 +1135,10 @@ function renderPendingApproval(
     state.submittingAction = decision;
     state.submittingFromDrawer = fromDrawer;
     state.submittingPhase = "resolving";
-    state.rejectArmed = false;
+    state.rejectApprovalId = null;
     state.skipReviewApprovalId = null;
     state.feedback = null;
     cb.onRerender();
-    let refreshed = false;
     try {
       const cleanNote = (note || "").trim();
       const res = await cb.rpc.resolveApproval({
@@ -1155,7 +1150,7 @@ function renderPendingApproval(
       });
       const settled = res.ok === true && !res.error;
       if (!settled) {
-        state.feedback = { tone: "danger", text: () => t("approvalFailed", { error: res.error ? translateTaskError(res.error) : t("unknownError") }) };
+        state.feedback = res.signInRequired ? signInNotice() : { tone: "danger", text: () => t("approvalFailed", { error: res.error ? translateTaskError(res.error) : t("unknownError") }) };
         if (decision !== "approve") return;
       } else {
         const outcome = message(steps[decision].outcome);
@@ -1166,17 +1161,13 @@ function renderPendingApproval(
         state.feedback = { tone: "ok", text: outcome };
         cb.onRerender();
       }
-      clearSubmission();
       state.animateResolved = settled;
       await cb.onRefresh(true);
-      refreshed = true;
     } catch (err) {
       state.feedback = { tone: "danger", text: message("approvalCallError", { error: String(err) }) };
     } finally {
-      if (!refreshed) {
-        clearSubmission();
-        cb.onRerender();
-      }
+      clearSubmission();
+      cb.onRerender();
     }
   };
 
@@ -1211,15 +1202,22 @@ function renderPendingApproval(
   reworkBtn.setAttribute("aria-expanded", String(state.reworkOpen));
   reworkBtn.addEventListener("click", () => {
     state.reworkOpen = !state.reworkOpen;
-    state.rejectArmed = false;
+    state.rejectApprovalId = null;
     state.skipReviewApprovalId = null;
+    state.feedback = null;
     cb.onRerender();
+    if (state.reworkOpen) document.getElementById("brief-steer-draft")?.focus();
   });
   actions.appendChild(reworkBtn);
 
-  const rejectBtn = decisionButton("reject", `btn btn-danger${state.rejectArmed ? " is-armed" : ""}`,
-    state.rejectArmed ? t("confirmDiscard") : t("discard"), icons.x);
-  rejectBtn.addEventListener("click", () => void submitDecision("reject"));
+  const rejectBtn = decisionButton("reject", `btn btn-danger${rejectArmed ? " is-armed" : ""}`,
+    rejectArmed ? t("confirmDiscard") : t("discard"), icons.x);
+  rejectBtn.addEventListener("keydown", (event) => {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  });
+  rejectBtn.addEventListener("click", (event) => {
+    if (!(event.detail > 1)) void submitDecision("reject");
+  });
   actions.appendChild(rejectBtn);
 
   if (state.reworkOpen) {
@@ -1326,29 +1324,9 @@ function renderFailedTask(root: HTMLElement, task: TaskRecord, state: BriefViewS
 
 function renderRecoveryActions(root: HTMLElement, task: TaskRecord, state: BriefViewState, cb: BriefCallbacks): void {
   if (task.kind !== "cli_exec") return;
-  const actions = root.appendChild(el("div", "action-row"));
-  const retryBtn = iconButton("btn btn-sm", t("retryTask"), icons.rotateCcw());
-  retryBtn.disabled = state.submitting;
-  retryBtn.addEventListener("click", async () => {
-    const { error } = await cb.rpc.retryTask(task.task_id);
-    state.feedback = error
-      ? { tone: "danger", text: () => translateTaskError(error) }
-      : { tone: "ok", text: message("retryQueued") };
-    await cb.onRefresh();
-  });
-  actions.appendChild(retryBtn);
-  if (task.worktree_path || task.thread_id) {
-    const resumeBtn = iconButton("btn btn-sm", t("resumeTask"), icons.play());
-    resumeBtn.disabled = state.submitting;
-    resumeBtn.addEventListener("click", async () => {
-      const { error } = await cb.rpc.resumeTask(task.task_id);
-      state.feedback = error
-        ? { tone: "danger", text: () => translateTaskError(error) }
-        : { tone: "ok", text: message("resumed") };
-      await cb.onRefresh();
-    });
-    actions.appendChild(resumeBtn);
-  }
+  renderRecovery(root.appendChild(el("div", "action-row")), task, {
+    ...cb, onFeedback: (feedback) => { state.feedback = feedback; },
+  }, { disabled: state.submitting || Boolean(state.syncError) });
 }
 
 function renderActivityTab(
@@ -1479,7 +1457,7 @@ function renderChangedFiles(
   if (!files.length) return;
   const stat = parseDiffStat(statText, files);
   const stats = new Map(stat?.entries.map((entry) => [entry.path, entry]));
-  const section = container.appendChild(el("section", "brief-section"));
+  const section = container.appendChild(el("section", "brief-section changed-files"));
   section.appendChild(el("h3", "brief-section-title", t("changedFiles", { count: files.length })));
   const list = section.appendChild(el("ul", "brief-file-list"));
   if (stat) list.setAttribute("style", `--diff-stat-number-width: ${stat.numberWidth}ch`);
@@ -1507,6 +1485,12 @@ function renderChangedFiles(
   }
 }
 
+// Timers can be throttled while a host hides the pane or another tab is active.
+export function approvalRemaining(approval: ApprovalRecord): number | undefined {
+  if (typeof approval.expires_at !== "number") return approval.remaining_sec;
+  return Math.max(0, Math.ceil(approval.expires_at - Date.now() / 1000));
+}
+
 export function renderBriefView(
   root: HTMLElement,
   state: BriefViewState,
@@ -1527,7 +1511,7 @@ export function renderBriefView(
   backBtn.addEventListener("click", cb.onBackToDashboard);
   const headerRight = header.appendChild(el("div", "top-bar-right"));
   const appendLocaleToggle = () => {
-    const toggle = headerRight.appendChild(renderLocaleToggle(cb.onRerender));
+    const toggle = headerRight.appendChild(renderLocaleToggle(cb.onLocaleChange));
     if (focusedLocale) toggle.focus({ preventScroll: true });
   };
 
@@ -1535,6 +1519,11 @@ export function renderBriefView(
     appendLocaleToggle();
     headerLeft.appendChild(el("h1", "top-title title", state.taskId ? t("taskHeading", { taskId: state.taskId }) : t("brief")));
     const alert = root.appendChild(el("div", "alert danger"));
+    alert.setAttribute("role", "alert");
+    if (state.taskId) {
+      const retry = headerRight.appendChild(iconButton("btn btn-sm", t("retry"), icons.refresh()));
+      retry.addEventListener("click", () => void cb.onRefresh());
+    }
     if (payload?.daemon_conflict) {
       alert.setAttribute("role", "alert");
       const message = alert.appendChild(el("div"));
@@ -1551,15 +1540,17 @@ export function renderBriefView(
     return;
   }
 
-  const task: TaskRecord & { last_event_seq?: number } = payload.task;
+  const task = payload.task;
   if (state.rollbackRequest && (state.rollbackRequest.task_id !== task.task_id ||
       state.rollbackRequest.expected_event_seq !== task.last_event_seq)) {
     state.rollbackRequest = null;
     state.rollbackAction = null;
   }
   const approval = payload.approval ?? task.approval ?? null;
-  const isPending = Boolean(approval && approval.is_pending);
-  const resolvedStatus = approval?.status && !isPending ? visibleApprovalStatus(approval) : null;
+  const isPending = task.status === "waiting_for_approval" && approval?.status === "pending" &&
+    approval.is_pending === true && Boolean(approval.approval_id);
+  const retained = approval?.status === "pending" && (task.status === "failed" || task.status === "cancelled") && task.error !== "approval_expired";
+  const resolvedStatus = approval?.status && !isPending && !retained ? visibleApprovalStatus(approval) : null;
   const animateResolved = state.animateResolved;
   const tone = statusTone(task.status);
   const isLive = task.status === "running" || task.status === "queued";
@@ -1589,8 +1580,10 @@ export function renderBriefView(
     }
   };
 
+  const latestEdit = isCurrent && isLive
+    ? task.live_activity?.recent?.findLast((item) => item.kind === "edit")?.seq : undefined;
   const diffScope = JSON.stringify([task.task_id, active.round, isCurrent, isCurrent ? approval?.approval_id : active.snapshot,
-    isCurrent ? [task.status, active.snapshot] : active.checkpoint_ref, roundFiles]);
+    isCurrent ? [task.status, active.snapshot, latestEdit] : active.checkpoint_ref, roundFiles]);
   if (state.diffState?.scope !== diffScope) {
     const previous = state.diffState;
     const next = createLazyDiffState(task.task_id, roundFiles ?? [], diffScope, isCurrent ? undefined : active.round);
@@ -1603,7 +1596,7 @@ export function renderBriefView(
     state.diffState = next;
   }
   const diffState = state.diffState;
-  const files = roundFiles ?? diffState.changedFiles;
+  const files = roundFiles?.length ? roundFiles : diffState.changedFiles;
 
   const titleWrap = header.appendChild(el("div", "title-wrap"));
   const titleRow = titleWrap.appendChild(el("div", "brief-title-row"));
@@ -1717,7 +1710,17 @@ export function renderBriefView(
     panel.tabIndex = 0;
     if (focusedTab) document.getElementById(focusedTab)?.focus({ preventScroll: true });
   }
-  renderFeedback(root, state, refreshBtn);
+  renderNotice(root, state.feedback, refreshBtn, () => { state.feedback = null; });
+  if (task.pending_cleanup?.prune) {
+    panel.appendChild(el("div", "alert warn", t("pruneIncomplete"))).setAttribute("role", "status");
+  }
+  if (state.syncError) {
+    const warning = panel.appendChild(el("div", "alert danger row-between"));
+    warning.setAttribute("role", "alert");
+    warning.appendChild(el("span", "", t("staleBrief", { error: translateTaskError(state.syncError) })));
+    const retry = warning.appendChild(iconButton("btn btn-sm", t("retry"), icons.refresh()));
+    retry.addEventListener("click", () => void cb.onRefresh());
+  }
 
   if (tabs && state.activeTab === "activity") {
     renderActivityTab(panel, task, isLive, state, cb);
@@ -1743,7 +1746,10 @@ export function renderBriefView(
         cb.onRerender();
       }, files));
     }
-    renderLazyDiffPanel(panel.appendChild(el("div", "diff-panel")), diffState, files, cb.rpc, cb.onRerender, {
+    const repaintDiff = () => {
+      if (state.diffState === diffState && state.activeTab === "diff") cb.onRerender();
+    };
+    renderLazyDiffPanel(panel.appendChild(el("div", "diff-panel")), diffState, files, cb.rpc, repaintDiff, {
       host: cb.host, onOpenFile: handleOpenFile, onNotice: setNotice,
     });
     if (focusedDiffControl) document.getElementById(focusedDiffControl)?.focus({ preventScroll: true });
@@ -1752,7 +1758,21 @@ export function renderBriefView(
 
   let recoveryMessage: string | undefined;
   if (approval && isPending) {
-    renderPendingApproval(panel, task, approval, active.ai_review, state, cb, isZeroDiffApproval(current, approval));
+    if (!isCurrent) {
+      const notice = panel.appendChild(el("div", "alert info row-between"));
+      notice.appendChild(el("span", "", t("historicalRound", { round: active.round })));
+      const follow = notice.appendChild(el("button", "btn btn-sm", t("returnToCurrent", { round: currentNum })));
+      follow.addEventListener("click", () => {
+        state.selectedRound = "latest";
+        state.rollbackAction = null;
+        state.rollbackRequest = null;
+        cb.onRerender();
+      });
+    } else if (approvalRemaining(approval) === 0 && !state.submitting) {
+      panel.appendChild(el("div", "alert warn", t("approvalExpired"))).setAttribute("role", "status");
+    } else if (!state.syncError) {
+      renderPendingApproval(panel, task, approval, current.ai_review, state, cb, isZeroDiffApproval(current, approval));
+    }
   } else if (approval && resolvedStatus !== null) {
     const reason = resolveExplicitEscalationReason(task, approval, active.ai_review);
     const error = task.error?.trim();
@@ -1796,7 +1816,12 @@ export function renderBriefView(
       btn.disabled = state.submitting;
       btn.setAttribute("aria-pressed", String(selected));
       btn.addEventListener("click", () => {
-        if (state.selectedRound !== key) state.rollbackRequest = null;
+        if (state.selectedRound !== key) {
+          state.rollbackRequest = null;
+          if (state.skipReviewApprovalId || state.rejectApprovalId) state.feedback = null;
+          state.skipReviewApprovalId = null;
+          state.rejectApprovalId = null;
+        }
         state.selectedRound = key;
         state.rollbackAction = null;
         state.rollbackDraft = "";
@@ -1808,7 +1833,7 @@ export function renderBriefView(
   const roundLedger = renderUsageLedger(active.usage, active.duration_sec);
   if (roundLedger) sumTop.appendChild(roundLedger);
 
-  if (active.checkpoint_ref && task.worktree_path && task.worktree_exists &&
+  if (!state.syncError && !task.pending_cleanup && active.checkpoint_ref && task.worktree_path && task.worktree_exists &&
       ["waiting_for_approval", "failed", "cancelled"].includes(task.status) &&
       (!isCurrent || task.status !== "waiting_for_approval")) {
     summaryCard.appendChild(renderRollbackActions(task, active.round, state, cb));
