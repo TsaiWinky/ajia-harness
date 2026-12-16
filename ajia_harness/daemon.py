@@ -34,7 +34,7 @@ from .cli_orchestrator import (
 )
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
 from .diff_parser import parse_unified_diff
-from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
+from .paths import BASE_DIR, compute_code_fingerprint, get_data_dir, get_log_dir, get_runtime_dir
 from .platform_support import lock_exclusive, open_without_following
 from .review_policy import configured_verify_commands, load_trusted_prechecks, precheck_path_matches
 from .ui_payload import (
@@ -45,6 +45,7 @@ from .ui_preferences import PREFERENCES_FILENAME, read_ui_preferences, write_ui_
 WEB_DIR = BASE_DIR / "web"
 RUNTIME_DIR = get_runtime_dir()
 LOG_DIR = get_log_dir()
+_CODE_FINGERPRINT = compute_code_fingerprint()
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18923
 SESSION_TTL_SEC = 24 * 3600
@@ -71,6 +72,10 @@ class DaemonTaskEngine(TaskEngine):
     def _pid_alive(pid: int | None) -> bool:
         # A restored leader can be gone while children still own the worktree.
         return TaskEngine._pid_alive(pid) or (type(pid) is int and pid > 1 and _process_group_alive(pid))
+
+
+def daemon_code_fingerprint() -> str:
+    return _CODE_FINGERPRINT
 
 
 def redact_sensitive_text(text: str, *secrets_to_hide: str | None) -> str:
@@ -169,6 +174,8 @@ class DaemonState:
         self.started_at = time.time()
         self.stop_event = threading.Event()
         self.server: ThreadingHTTPServer | None = None
+        self.post_lock = threading.Lock()
+        self.posts_in_progress = 0
         env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN")
         self.approval_token = (
             approval_token.strip()
@@ -188,6 +195,10 @@ class DaemonState:
         self.origin_host_scope = hashlib.sha256(os.fsencode(path.resolve())).hexdigest() if isinstance(path, Path) else None
         self.delivery_tokens = {channel: secrets.token_urlsafe(32) for channel in ("hook", "sidecar")}
         self._notice_ticket_key = secrets.token_bytes(32)
+
+    def active_task_count(self) -> int:
+        with self.engine._lock:
+            return sum(task.status in {"queued", "running"} for task in self.engine._tasks.values())
 
     def get_ui_preferences(self) -> dict[str, str]:
         with self._ui_prefs_lock:
@@ -641,6 +652,8 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                         "ok": True,
                         "mode": "b_daemon",
                         "version": APP_VERSION,
+                        "code_fingerprint": daemon_code_fingerprint(),
+                        "active_tasks": state.active_task_count(),
                         "data_dir": str(state.data_dir),
                         "pid": os.getpid(),
                         "uptime_sec": round(time.time() - state.started_at, 2),
@@ -935,6 +948,14 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
 
         def do_POST(self) -> None:
+            shutdown = urlparse(self.path).path == "/shutdown"
+            with state.post_lock:
+                stopping = state.stop_event.is_set()
+                if not stopping and not shutdown:
+                    state.posts_in_progress += 1
+            if stopping:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Daemon is shutting down"}, no_store=True)
+                return
             try:
                 self._handle_post()
             except StateCommitError as exc:
@@ -943,6 +964,10 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {"ok": False, "error": "Task state could not be committed"}, no_store=True,
                 )
+            finally:
+                if not shutdown:
+                    with state.post_lock:
+                        state.posts_in_progress -= 1
 
         def _decision(self, action: str, path_task_id: str | None) -> None:
             rollback = action == "rollback"
@@ -1007,9 +1032,6 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 self._send_json(status, {"ok": False, "error": str(result)})
 
         def _handle_post(self) -> None:
-            if state.stop_event.is_set():
-                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Daemon is shutting down"}, no_store=True)
-                return
             parsed = urlparse(self.path)
             path = parsed.path
             if path.startswith(OUTBOX_PREFIX):
@@ -1233,9 +1255,32 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 return
 
             if path == "/shutdown":
+                try:
+                    body = self._read_json()
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                conflict = None
+                active_tasks = 0
+                with state.post_lock:
+                    if body.get("if_idle") is True:
+                        active_tasks = state.active_task_count()
+                        if active_tasks:
+                            conflict = "Daemon has active tasks"
+                        elif state.posts_in_progress:
+                            conflict = "Daemon has requests in progress"
+                    if conflict is None:
+                        # Stop admitting POSTs before replying so new work cannot race shutdown.
+                        state.stop_event.set()
+                if conflict is not None:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": conflict, "active_tasks": active_tasks})
+                    return
                 state.dlog.log("shutdown_requested_via_http")
-                self._send_json(HTTPStatus.OK, {"ok": True, "message": "Shutting down daemon"})
-                threading.Thread(target=lambda: (time.sleep(0.1), state.stop_event.set(), state.server and state.server.shutdown()), daemon=True).start()
+                try:
+                    self._send_json(HTTPStatus.OK, {"ok": True, "message": "Shutting down daemon"})
+                finally:
+                    if state.server is not None:
+                        threading.Thread(target=state.server.shutdown, daemon=True).start()
                 return
 
             if len(parts) == 3 and parts[0] == "tasks":

@@ -585,6 +585,64 @@ def test_shutdown_requires_authentication(api):
     assert state.stop_event.wait(timeout=2)
 
 
+def test_health_counts_queued_and_running_tasks(api):
+    state, _, request = api
+    queued = state.engine.start_task(label="queued")
+    running = state.engine.start_task(label="running")
+    finished = state.engine.start_task(label="finished")
+    state.engine.advance_task(running["task_id"])
+    state.engine.fail_task(finished["task_id"], error="test")
+    approval_task(state)
+
+    code, _, raw = request("GET", "/health", headers={})
+    assert code == 200
+    health = json.loads(raw)
+    assert health["code_fingerprint"] == daemon.daemon_code_fingerprint() == server._CODE_FINGERPRINT
+    assert health["active_tasks"] == 2
+    assert state.engine.get_task(queued["task_id"])["status"] == "queued"
+    assert state.engine.get_task(running["task_id"])["status"] == "running"
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_shutdown_if_idle_preserves_active_tasks(api, status):
+    state, _, request = api
+    task_id = state.engine.start_task(label=status)["task_id"]
+    if status == "running":
+        state.engine.advance_task(task_id)
+
+    payload = b'{"if_idle":true}'
+    code, _, raw = request("POST", "/shutdown", payload)
+    assert code == 409
+    assert json.loads(raw) == {"ok": False, "error": "Daemon has active tasks", "active_tasks": 1}
+    assert not state.stop_event.is_set()
+    assert state.engine.get_task(task_id)["status"] == status
+
+    state.engine.fail_task(task_id, error="test")
+    approval_task(state)
+    state.server = Mock()
+    shutdown_called = daemon.threading.Event()
+    state.server.shutdown.side_effect = shutdown_called.set
+    cookie = {"Cookie": f"approval_session={state.create_session()}"}
+    code, _, raw = request("POST", "/shutdown", payload, headers=cookie)
+    assert code == 200 and json.loads(raw)["ok"] is True
+    assert state.stop_event.is_set() and shutdown_called.wait(2)
+    assert request("POST", "/tasks", b"{}")[0] == 503
+
+
+def test_shutdown_if_idle_defers_while_a_submission_is_in_progress(api, monkeypatch):
+    state, _, request = api
+    start_task = state.engine.start_task
+
+    def submit(**kwargs):
+        code, _, raw = request("POST", "/shutdown", b'{"if_idle":true}')
+        assert code == 409 and json.loads(raw)["active_tasks"] == 0
+        assert not state.stop_event.is_set()
+        return start_task(**kwargs)
+
+    monkeypatch.setattr(state.engine, "start_task", submit)
+    assert request("POST", "/tasks", b"{}")[0] == 201
+
+
 def test_cancel_waiting_cli_task_without_credentials(api):
     state, _, request = api
     tid = approval_task(state)["task_id"]
@@ -1276,7 +1334,7 @@ def test_mode_b_ui_daemon_errors_in_memory(tmp_path, monkeypatch, failure):
     daemon_url = "http://127.0.0.1:18923"
     expected_dir = tmp_path / "expected"
     conflict = failure in {"version", "data_dir"}
-    health = {"ok": True, "version": server.APP_VERSION, "data_dir": str(expected_dir)}
+    health = {"ok": True, "version": server.APP_VERSION, "data_dir": str(expected_dir), "active_tasks": 1}
     expected_error = {
         "version": "running version='0.0.0-test'",
         "data_dir": f"running daemon uses data_dir={str(tmp_path / 'other')!r}",
@@ -1343,6 +1401,7 @@ def test_mode_b_ui_daemon_errors_in_memory(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(server, "_AUTO_START_CONFIG", None)
     monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
     monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(server, "_open_local_daemon", urlopen)
     monkeypatch.setattr(server.subprocess, "Popen", Mock(side_effect=AssertionError("Unexpected daemon launch")))
     monkeypatch.setattr(server.signal, "signal", Mock())
     monkeypatch.setattr(server, "stdio_server", streams)

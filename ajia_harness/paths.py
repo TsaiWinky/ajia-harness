@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[1]
+
+
+def compute_code_fingerprint() -> str:
+    """Hash the package sources independently of their installation path."""
+    digest = hashlib.sha256()
+    for source in sorted((BASE_DIR / "ajia_harness").glob("*.py")):
+        digest.update(source.relative_to(BASE_DIR).as_posix().encode("utf-8", "surrogateescape"))
+        digest.update(b"\0")
+        try:
+            content = source.read_bytes()
+        except OSError:
+            digest.update(b"unreadable\0")
+            continue
+        digest.update(str(len(content)).encode("ascii") + b"\0")
+        digest.update(content)
+    return digest.hexdigest()[:16]
 
 
 def get_data_dir() -> Path:

@@ -15,9 +15,10 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Literal
 from urllib.parse import quote, urlencode, urlparse
 
 import anyio
@@ -29,7 +30,7 @@ from mcp.server.stdio import stdio_server
 
 from . import __version__ as APP_VERSION
 from .model_view import summarize_tool_result, validate_tool_payload
-from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
+from .paths import BASE_DIR, compute_code_fingerprint, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import cli_roles_payload, cli_task_options
 from .cli_orchestrator import (
     CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks,
@@ -44,6 +45,7 @@ from .ui_preferences import read_ui_preferences, write_ui_preferences
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
 LOG_DIR = get_log_dir()
+_CODE_FINGERPRINT = compute_code_fingerprint()
 WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
 INITIAL_WAIT_SEC = 25
 LONG_WAIT_SEC = 150
@@ -127,16 +129,17 @@ APP_ONLY_TOOLS = {
 }
 
 
-def _read_local_approval_token() -> str | None:
-    env_token = os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN")
-    if isinstance(env_token, str) and env_token.strip():
-        return env_token.strip()
+def _read_approval_token_file() -> str | None:
     token_path = get_runtime_dir() / "approval.token"
     try:
         token = token_path.read_text(encoding="utf-8").strip()
         return token or None
-    except OSError:
+    except (OSError, UnicodeError):
         return None
+
+
+def _read_local_approval_token() -> str | None:
+    return os.environ.get("AJIA_HARNESS_APPROVAL_TOKEN", "").strip() or _read_approval_token_file()
 
 
 def _approval_headers() -> dict[str, str]:
@@ -152,78 +155,164 @@ def _is_connection_refused(err: BaseException) -> bool:
     return False
 
 
+def _is_local_daemon_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_local_daemon(req: urllib.request.Request, *, timeout: float):
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout)
+
+
+@dataclass(frozen=True)
+class _DaemonHealth:
+    status: Literal["healthy", "stale", "mismatch", "unreachable"]
+    version: str | None = None
+    active_tasks: int | None = None
+    error: str | None = None
+    connection_refused: bool = False
+
+
 def _probe_daemon_health(
     daemon_url: str,
     timeout: float = 1.5,
     *,
     expected_data_dir: Path | None = None,
     expected_version: str | None = None,
-) -> tuple[str, str | None]:
-    """Return ('healthy'|'mismatch'|'unreachable', error_message_if_mismatch)."""
+    expected_fingerprint: str | None = None,
+) -> _DaemonHealth:
     base_url = daemon_url.rstrip("/")
+    want_dir = (expected_data_dir or get_data_dir()).expanduser().resolve()
+    expected_version = APP_VERSION if expected_version is None else expected_version
+    expected_fingerprint = _CODE_FINGERPRINT if expected_fingerprint is None else expected_fingerprint
     req = urllib.request.Request(f"{base_url}/health", method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                return "unreachable", None
-            raw = resp.read().decode("utf-8")
-            body = json.loads(raw) if raw else {}
-            if not body.get("ok"):
-                return "unreachable", None
-            if expected_data_dir is not None:
-                actual_raw = body.get("data_dir")
-                actual_dir = Path(actual_raw).expanduser().resolve() if isinstance(actual_raw, str) and actual_raw.strip() else None
-                want_dir = expected_data_dir.expanduser().resolve()
-                if actual_dir != want_dir:
-                    return (
-                        "mismatch",
-                        f"Mode B daemon conflict at {base_url}: running daemon uses data_dir={actual_raw!r} "
-                        f"(version={body.get('version')!r}), expected data_dir={str(want_dir)!r} "
-                        f"(version={expected_version!r}). Stop the existing daemon or set AJIA_HARNESS_PORT.",
-                    )
-            if expected_version is not None and body.get("version") != expected_version:
-                return (
-                    "mismatch",
-                    f"Mode B daemon version mismatch at {base_url}: running version={body.get('version')!r}, "
-                    f"expected {expected_version!r}. Restart the daemon to match this plugin version.",
-                )
-            return "healthy", None
-    except Exception:
-        return "unreachable", None
+        with _open_local_daemon(req, timeout=timeout) as resp:
+            body = json.loads(resp.read()) if resp.status == 200 else None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            return _DaemonHealth("unreachable")
+        version = body.get("version")
+        version = version if isinstance(version, str) else None
+        actual_raw = body.get("data_dir")
+        actual_dir = Path(actual_raw).expanduser().resolve() if isinstance(actual_raw, str) and actual_raw.strip() else None
+        if actual_dir != want_dir:
+            return _DaemonHealth(
+                "mismatch", version,
+                error=f"Mode B daemon conflict at {base_url}: running daemon uses data_dir={actual_raw!r} "
+                      f"(version={version!r}), expected data_dir={str(want_dir)!r} "
+                      f"(version={expected_version!r}). Stop the existing daemon or set AJIA_HARNESS_PORT.",
+            )
+        active_tasks = body.get("active_tasks")
+        active_tasks = active_tasks if type(active_tasks) is int and active_tasks >= 0 else None
+        if version != expected_version or body.get("code_fingerprint") != expected_fingerprint:
+            return _DaemonHealth("stale", version, active_tasks)
+        return _DaemonHealth("healthy", version, active_tasks)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return _DaemonHealth("unreachable")
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+        return _DaemonHealth("unreachable", connection_refused=_is_connection_refused(exc))
+
+
+def _legacy_active_tasks(base_url: str) -> int | None:
+    code, body = _http_json("GET", f"{base_url}/tasks", timeout=1.5, _allow_auto_start=False, _direct_local=True)
+    tasks = body.get("tasks")
+    if code != 200 or not isinstance(tasks, list) or any(
+        not isinstance(task, dict) or not isinstance(task.get("status"), str) for task in tasks
+    ):
+        return None
+    return sum(task["status"] in {"queued", "running"} for task in tasks)
+
+
+def _stale_daemon_error(base_url: str, version: str | None) -> str:
+    if version != APP_VERSION:
+        return (f"Mode B daemon version mismatch at {base_url}: running version={version!r}, "
+                f"expected {APP_VERSION!r}")
+    return f"Mode B daemon code fingerprint mismatch at {base_url}"
+
+
+def _defer_daemon_recycle(
+    base_url: str, log_dir: Path, version: str | None, active_tasks: int | None,
+) -> tuple[bool, str | None]:
+    global _DAEMON_CONFLICT_ERROR
+    if version == APP_VERSION:
+        HarnessWireLogger("mode_b", log_dir).log_lifecycle(
+            "daemon_stale_active_tasks", daemon_url=base_url, active_tasks=active_tasks,
+        )
+        _DAEMON_CONFLICT_ERROR = None
+        return True, None
+    reason = (f"{active_tasks} active task(s) running; wait for them to finish or restart the daemon"
+              if active_tasks else "could not verify the daemon is idle; retry when idle or restart the daemon")
+    _DAEMON_CONFLICT_ERROR = f"{_stale_daemon_error(base_url, version)}. Automatic restart deferred: {reason}."
+    return False, _DAEMON_CONFLICT_ERROR
 
 
 def _ensure_local_daemon(daemon_url: str, log_dir: Path) -> tuple[bool, str | None]:
-    """Start the local Mode B daemon if daemon_url targets localhost and is unreachable.
-
-    Returns (ok, conflict_error). Refuses to reuse a daemon bound to a different data_dir/version.
-    """
+    """Start a local Mode B daemon or recycle a stale instance once it is idle."""
     global _DAEMON_CONFLICT_ERROR
+    if not _is_local_daemon_url(daemon_url):
+        return False, None
     parsed = urlparse(daemon_url)
     host = parsed.hostname or ""
-    if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
-        return False, None
     port = parsed.port or 18923
     base_url = daemon_url.rstrip("/")
-    expected_data_dir = get_data_dir()
-    status, conflict = _probe_daemon_health(
-        base_url, expected_data_dir=expected_data_dir, expected_version=APP_VERSION
+    probe = partial(
+        _probe_daemon_health, base_url, expected_data_dir=get_data_dir(),
+        expected_version=APP_VERSION, expected_fingerprint=_CODE_FINGERPRINT,
     )
-    if status == "healthy":
-        _DAEMON_CONFLICT_ERROR = None
-        return True, None
-    if status == "mismatch":
-        _DAEMON_CONFLICT_ERROR = conflict
-        return False, conflict
     with _DAEMON_START_LOCK:
-        status, conflict = _probe_daemon_health(
-            base_url, expected_data_dir=expected_data_dir, expected_version=APP_VERSION
-        )
-        if status == "healthy":
+        health = probe()
+        if health.status == "healthy":
             _DAEMON_CONFLICT_ERROR = None
             return True, None
-        if status == "mismatch":
-            _DAEMON_CONFLICT_ERROR = conflict
-            return False, conflict
+        if health.status == "mismatch":
+            _DAEMON_CONFLICT_ERROR = health.error
+            return False, health.error
+        if health.status == "stale":
+            active_tasks = health.active_tasks
+            if active_tasks is None:
+                active_tasks = _legacy_active_tasks(base_url)
+            if active_tasks != 0:
+                return _defer_daemon_recycle(base_url, log_dir, health.version, active_tasks)
+
+            stale_error = _stale_daemon_error(base_url, health.version)
+            token = _read_approval_token_file()
+            if not token:
+                _DAEMON_CONFLICT_ERROR = f"{stale_error}. Cannot restart automatically without runtime/approval.token."
+                return False, _DAEMON_CONFLICT_ERROR
+            code, body = _http_json(
+                "POST", f"{base_url}/shutdown", {"if_idle": True}, timeout=1.5,
+                headers={"X-Approval-Token": token}, _allow_auto_start=False, _direct_local=True,
+            )
+            if code == 409:
+                count = body.get("active_tasks")
+                count = count if type(count) is int and count >= 0 else None
+                return _defer_daemon_recycle(base_url, log_dir, health.version, count)
+            if code != 200 or body.get("ok") is not True:
+                _DAEMON_CONFLICT_ERROR = f"{stale_error}. Automatic shutdown failed (HTTP {code})."
+                return False, _DAEMON_CONFLICT_ERROR
+
+            deadline = time.monotonic() + 3.0
+            while (remaining := deadline - time.monotonic()) > 0:
+                health = probe(timeout=min(remaining, 0.25))
+                if health.connection_refused:
+                    break
+                if health.status == "healthy":
+                    _DAEMON_CONFLICT_ERROR = None
+                    return True, None
+                if health.status == "mismatch":
+                    _DAEMON_CONFLICT_ERROR = health.error
+                    return False, health.error
+                time.sleep(min(0.1, remaining))
+            else:
+                _DAEMON_CONFLICT_ERROR = f"{stale_error}. Timed out waiting for the daemon to shut down."
+                return False, _DAEMON_CONFLICT_ERROR
+
         runtime_dir = get_runtime_dir()
         runtime_dir.mkdir(parents=True, exist_ok=True)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -251,46 +340,53 @@ def _ensure_local_daemon(daemon_url: str, log_dir: Path) -> tuple[bool, str | No
             )
         for _ in range(30):
             time.sleep(0.1)
-            status, conflict = _probe_daemon_health(
-                base_url, expected_data_dir=expected_data_dir, expected_version=APP_VERSION
-            )
-            if status == "healthy":
+            health = probe()
+            if health.status == "healthy":
                 _DAEMON_CONFLICT_ERROR = None
                 return True, None
-            if status == "mismatch":
-                _DAEMON_CONFLICT_ERROR = conflict
-                return False, conflict
+            if health.status == "mismatch":
+                _DAEMON_CONFLICT_ERROR = health.error
+                return False, health.error
+            if health.status == "stale":
+                _DAEMON_CONFLICT_ERROR = _stale_daemon_error(base_url, health.version)
+                return False, _DAEMON_CONFLICT_ERROR
     return False, None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                timeout: float = 15.0, *, headers: dict[str, str] | None = None,
-               _allow_auto_start: bool = True) -> tuple[int, dict[str, Any]]:
+               _allow_auto_start: bool = True, _direct_local: bool = False,
+               _use_approval_token: bool = False) -> tuple[int, dict[str, Any]]:
     bound_submit = method == "POST" and payload is not None and payload.get("origin_binding_ticket") is not None
     receipt_submit = method == "POST" and payload is not None and "notice_receipt_ticket" in payload
-    if bound_submit or receipt_submit:
-        parsed = urlparse(url)
-        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
-            return 400, {"error": "Delivery credentials require a local Mode B daemon"}
-    if _AUTO_START_CONFIG is not None and _DAEMON_CONFLICT_ERROR is not None:
-        auto_url, auto_log_dir = _AUTO_START_CONFIG
-        if url.startswith(auto_url.rstrip("/")):
-            ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
-            if not ok and conflict:
-                return 503, {"error": conflict, "daemon_conflict": True}
+    if (bound_submit or receipt_submit) and not _is_local_daemon_url(url):
+        return 400, {"error": "Delivery credentials require a local Mode B daemon"}
+    auto_start = _AUTO_START_CONFIG
+    if auto_start is not None and (
+        not url.startswith(auto_start[0].rstrip("/") + "/") or not _is_local_daemon_url(auto_start[0])
+    ):
+        auto_start = None
+    if _allow_auto_start and auto_start is not None and _DAEMON_CONFLICT_ERROR is not None:
+        ok, conflict = _ensure_local_daemon(*auto_start)
+        if not ok and conflict:
+            return 503, {"error": conflict, "daemon_conflict": True}
     approval_post = method == "POST" and urlparse(url).path == "/api/approve"
     if (approval_post and payload and payload.get("source") == "mcp_app_ui"
             and payload.get("decision") in ("approve", "approved")):
         timeout = _app_approval_timeout(url, payload)
     if method == "POST" and (route := _CLI_EXECUTION_ROUTE.search(url)):
         # A manually managed daemon must support the current sandbox rules before starting another run.
-        code, health = _http_json("GET", url[:route.start()] + "/health",
-                                  timeout=min(timeout, 5.0), _allow_auto_start=_allow_auto_start)
+        base_url = url[:route.start()]
+        health_request = partial(_http_json, "GET", base_url + "/health", timeout=min(timeout, 5.0))
+        code, health = health_request(_allow_auto_start=_allow_auto_start)
+        if code == 200 and auto_start is not None and health.get("ok") is True and (
+            health.get("version") != APP_VERSION or health.get("code_fingerprint") != _CODE_FINGERPRINT
+        ) and _allow_auto_start:
+            ok, conflict = _ensure_local_daemon(*auto_start)
+            if not ok and conflict:
+                return 503, {"error": conflict, "daemon_conflict": True}
+            if ok:
+                code, health = health_request(_allow_auto_start=False)
         if code != 200:
             error = {"error": health.get("error") or "Daemon health check failed before task submission"}
             if health.get("daemon_conflict"):
@@ -302,17 +398,25 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
                          f"expected {APP_VERSION!r}. Restart the daemon before submitting tasks.",
                 "daemon_conflict": True,
             }
+        if auto_start is not None and health.get("code_fingerprint") != _CODE_FINGERPRINT:
+            return 503, {
+                "error": f"{_stale_daemon_error(base_url, APP_VERSION)}. "
+                         "Wait for the daemon to become idle before submitting tasks.",
+                "daemon_conflict": True,
+            }
         if bound_submit and health.get("conversation_outbox") != 1:
             return 503, {"error": "Daemon does not support origin binding. Restart it before submitting a bound task."}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req_headers = {"Content-Type": "application/json"} if data is not None else {}
+    if _use_approval_token:
+        req_headers.update(_approval_headers())
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     urlopen = urllib.request.urlopen
-    if bound_submit or receipt_submit:
+    if _direct_local or bound_submit or receipt_submit:
         # Use a direct local connection even with a configured proxy or redirect.
-        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+        urlopen = _open_local_daemon
     try:
         try:
             response = urlopen(req, timeout=timeout)
@@ -336,16 +440,15 @@ def _http_json(method: str, url: str, payload: dict[str, Any] | None = None,
         reason = getattr(err, "reason", err)
         if approval_post and isinstance(reason, TimeoutError):
             return 504, {"ok": False, "error": "等待审批结果超时，审批可能仍在处理中。请刷新任务状态后再决定是否重试。"}
-        if _allow_auto_start and _AUTO_START_CONFIG is not None and _is_connection_refused(err):
-            auto_url, auto_log_dir = _AUTO_START_CONFIG
-            if url.startswith(auto_url.rstrip("/")):
-                ok, conflict = _ensure_local_daemon(auto_url, auto_log_dir)
-                if ok:
-                    return _http_json(
-                        method, url, payload, timeout=timeout, headers=headers, _allow_auto_start=False
-                    )
-                if conflict:
-                    return 503, {"error": conflict, "daemon_conflict": True}
+        if _allow_auto_start and auto_start is not None and _is_connection_refused(err):
+            ok, conflict = _ensure_local_daemon(*auto_start)
+            if ok:
+                return _http_json(
+                    method, url, payload, timeout=timeout, headers=headers, _allow_auto_start=False,
+                    _direct_local=_direct_local, _use_approval_token=_use_approval_token,
+                )
+            if conflict:
+                return 503, {"error": conflict, "daemon_conflict": True}
         return 503, {"error": f"Mode B daemon unreachable at {url}: {reason}"}
 
 
@@ -1119,7 +1222,7 @@ async def run_server(
                         "protocol_version": PANE_PROTOCOL_VERSION,
                         **subject_args,
                     },
-                    headers=_approval_headers(),
+                    _use_approval_token=True,
                 )
                 if approve and type(progress_token) in (str, int):
                     code_r, body_r = await _approval_with_progress(ctx, progress_token, request)
@@ -1154,7 +1257,7 @@ async def run_server(
                         {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note,
                          "source": source, "protocol_version": PANE_PROTOCOL_VERSION,
                          "request_id": request_id, "expected_event_seq": expected_seq},
-                        timeout=120.0, headers=_approval_headers(),
+                        timeout=120.0, _use_approval_token=True,
                     )
                 return task_response(code, body)
 
@@ -1164,7 +1267,7 @@ async def run_server(
                     pruned = await anyio.to_thread.run_sync(prune_terminal_tasks, engine, dispatcher)
                     payload_p = {"mode": mode_tag, "ok": True, "pruned_count": len(pruned)}
                     return _text_result(payload_p, structured=True)
-                code_p, body_p = await daemon_request("/tasks/prune", {}, headers=_approval_headers())
+                code_p, body_p = await daemon_request("/tasks/prune", {}, _use_approval_token=True)
                 pruned_list = body_p.get("pruned") if isinstance(body_p.get("pruned"), list) else []
                 payload_p = {"mode": mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
                 return _text_result(payload_p, is_error=code_p >= 400, structured=True)
