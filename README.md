@@ -8,6 +8,7 @@
   <img src="https://img.shields.io/badge/license-MIT-08C?style=flat" alt="License: MIT" />
   <img src="https://img.shields.io/badge/Antigravity-Plugin-4493F8?style=flat" alt="Antigravity Plugin" />
   <img src="https://img.shields.io/badge/Codex%20%7C%20Claude-CLI-10B981?style=flat" alt="Codex and Claude CLI" />
+  <a href="https://m8ven.ai/mcp/tsaiwinky-ajia-harness-fyjjkx?s=readme"><img src="https://m8ven.ai/badge/mcp/tsaiwinky-ajia-harness-fyjjkx?v=1108abe36a9fd0810a5bc19171a25b54" alt="M8ven Score" /></a>
 </p>
 
 <p align="center">
