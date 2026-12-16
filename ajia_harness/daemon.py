@@ -410,7 +410,7 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                                 HTTPStatus.FORBIDDEN, {"error": "Invalid or expired Hook receipt ticket"}, no_store=True,
                             )
                             return
-                        result = {"receipt": engine.accept_cli_task_notice(scope, conversation_id, event_id, attempt_id)}
+                        result = engine.accept_cli_task_notice(scope, conversation_id, event_id, attempt_id)
                 else:
                     event_id = _required_delivery_text(body, "event_id")
                     claim_token = _required_delivery_text(body, "claim_token")

@@ -96,8 +96,10 @@ _DAEMON_CONFLICT_ERROR: str | None = None
 _CLI_EXECUTION_ROUTE = re.compile(r"/(?:cli-tasks|tasks/[^/]+/(?:rework|resume))\Z")
 
 APP_URI = "ui://ajia-harness/app.html"
+NOTICE_CARD_URI = "ui://ajia-harness/notice-card.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_APP_HTML_PATH = BASE_DIR / "web" / "mcp_app.html"
+DEFAULT_NOTICE_CARD_HTML_PATH = BASE_DIR / "web" / "notice_card.html"
 HARNESS_PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -391,7 +393,7 @@ def _text_result(
     data: dict[str, Any],
     is_error: bool = False,
     *,
-    structured: bool = False,
+    structured: bool | dict[str, Any] = False,
     compact: bool = False,
 ) -> types.CallToolResult:
     text = json.dumps(data, ensure_ascii=False, indent=None if compact else 2,
@@ -400,8 +402,8 @@ def _text_result(
         "content": [types.TextContent(type="text", text=text)],
         "isError": is_error,
     }
-    if structured:
-        kwargs["structured_content"] = data
+    if structured is not False:
+        kwargs["structured_content"] = data if structured is True else structured
     return types.CallToolResult(**kwargs)
 
 
@@ -418,9 +420,15 @@ def _load_app_html() -> str:
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
         "<title>Ajia Harness UI</title></head><body style=\"font-family:sans-serif;padding:16px;\">"
         "<h3>Ajia Harness MCP App 尚未构建</h3>"
-        f"<p>未找到打包文件：<code>{path}</code>。请运行 <code>node mcp_app/build.mjs</code>。</p>"
+        f"<p>未找到打包文件：<code>{path}</code>。请运行 <code>node mcp_app/build.mjs --app</code>。</p>"
         "</body></html>"
     )
+
+
+def _load_notice_card_html() -> str:
+    override = os.environ.get("AJIA_HARNESS_NOTICE_CARD_HTML", "").strip()
+    path = Path(override) if override else DEFAULT_NOTICE_CARD_HTML_PATH
+    return path.read_text(encoding="utf-8")
 
 
 CLI_ONLY_EXCLUDED_TOOLS = {"cancel_cli_task", "steer_cli_task"}
@@ -436,7 +444,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     def tool(
         name: str, description: str, properties: dict, required: tuple[str, ...] = (), *,
         read_only: bool = False, destructive: bool = False, idempotent: bool = False,
-        open_world: bool = False, title: str | None = None,
+        open_world: bool = False, title: str | None = None, meta: dict[str, Any] | None = None,
     ) -> types.Tool:
         if name in MODEL_SUMMARY_TOOLS:
             properties["detail"] = {
@@ -446,7 +454,10 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         schema = {"type": "object", "properties": properties}
         if required:
             schema["required"] = list(required)
-        meta = HARNESS_PANE_META if name == "open_harness_ui" else APP_ONLY_META if name in APP_ONLY_TOOLS else None
+        if name == "open_harness_ui":
+            meta = HARNESS_PANE_META
+        elif name in APP_ONLY_TOOLS:
+            meta = APP_ONLY_META
         return types.Tool(
             name=name, title=title, description=description, inputSchema=schema, meta=meta,
             annotations=types.ToolAnnotations(
@@ -487,7 +498,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "origin_conversation_id": hook_field,
                 "notice_receipt_ticket": hook_field,
             }, ("event_id", "attempt_id"),
-            idempotent=True,
+            idempotent=True, meta={"ui": {"resourceUri": NOTICE_CARD_URI}},
         ),
         tool(
             "wait_cli_task",
@@ -901,7 +912,13 @@ async def run_server(
             code, body = await daemon_request(
                 "/internal/outbox/accept-notice", payload, timeout=3.0, _allow_auto_start=False,
             )
-            return _text_result(body, is_error=code >= 400, structured=True)
+            if code != 200:
+                return _text_result(body, is_error=True, structured=True, compact=True)
+            receipt = body["receipt"]
+            intent = receipt["intent"]
+            return _text_result({
+                "receipt": receipt["event_id"], "event_kind": intent["event_kind"], "task_id": intent["task_id"],
+            }, structured=body, compact=True)
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
@@ -1337,7 +1354,14 @@ async def run_server(
                     description="Native Control Tower & Decision Brief MCP App for Ajia Harness.",
                     mime_type=APP_MIME,
                     meta={"ui": {"prefersBorder": False}},
-                )
+                ),
+                types.Resource(
+                    uri=NOTICE_CARD_URI,
+                    name="Ajia Harness Notice",
+                    description="Historical task notification for the originating conversation.",
+                    mime_type=APP_MIME,
+                    meta={"ui": {"prefersBorder": False}},
+                ),
             ]
         )
 
@@ -1345,14 +1369,18 @@ async def run_server(
         _ctx: ServerRequestContext[Any], params: types.ReadResourceRequestParams
     ) -> types.ReadResourceResult:
         uri_str = str(params.uri)
-        if uri_str != APP_URI:
+        if uri_str == APP_URI:
+            html = _load_app_html()
+        elif uri_str == NOTICE_CARD_URI:
+            html = _load_notice_card_html()
+        else:
             raise ValueError(f"Unknown resource URI: {uri_str}")
         return types.ReadResourceResult(
             contents=[
                 types.TextResourceContents(
-                    uri=APP_URI,
+                    uri=params.uri,
                     mime_type=APP_MIME,
-                    text=_load_app_html(),
+                    text=html,
                     meta={"ui": {"prefersBorder": False}},
                 )
             ]

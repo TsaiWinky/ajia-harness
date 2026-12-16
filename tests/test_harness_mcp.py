@@ -80,6 +80,20 @@ def test_build_tools_declares_explicit_annotation_hints(cli_only):
 
 @pytest.mark.parametrize("cli_only", [False, True])
 def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeypatch, cli_only):
+    receipt = {"event_id": "v1:task_example:2", "intent": {"task_id": "task_example", "event_kind": "completed"}}
+    notice_card = {
+        "tone": "ok", "status_label": "已完成", "headline": "任务已完成", "summary": "本轮执行已结束。",
+        "task_title": "Example task", "task_id": "task_example", "meta": "R1", "created_at": 1000.0,
+    }
+
+    def accept_notice(method, url, payload, **_kwargs):
+        assert method == "POST" and url.endswith("/internal/outbox/accept-notice")
+        assert payload["event_id"] == receipt["event_id"]
+        return 200, {"receipt": receipt, "notice_card": notice_card}
+
+    async def run_sync(function, *args):
+        return function(*args)
+
     async def run():
         client_write, server_read = anyio.create_memory_object_stream(10)
         server_write, client_read = anyio.create_memory_object_stream(10)
@@ -97,7 +111,30 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
                     await session.initialize()
                     result = await session.list_tools()
                     assert all(tool.annotations is not None for tool in result.tools)
+                    notice = next(tool for tool in result.tools if tool.name == "accept_cli_task_notice")
+                    uri = "ui://ajia-harness/notice-card.html"
+                    assert notice.meta == {"ui": {"resourceUri": uri}}
+                    resources = await session.list_resources()
+                    card, = (resource for resource in resources.resources if str(resource.uri) == uri)
+                    assert card.mime_type == "text/html;profile=mcp-app"
+                    assert card.meta == {"ui": {"prefersBorder": False}}
+                    result = await session.read_resource(uri)
+                    html, = result.contents
+                    assert str(html.uri) == uri and html.mime_type == card.mime_type and html.meta == card.meta
+                    assert 'id="notice-root"' in html.text
+                    accepted = await session.call_tool("accept_cli_task_notice", {
+                        "event_id": receipt["event_id"], "attempt_id": "att_example",
+                        "origin_conversation_id": "A", "notice_receipt_ticket": "test-ticket",
+                    })
+                    assert not accepted.is_error
+                    assert accepted.structured_content == {"receipt": receipt, "notice_card": notice_card}
+                    assert json.loads(accepted.content[0].text) == {
+                        "receipt": receipt["event_id"], "event_kind": "completed", "task_id": "task_example",
+                    }
 
+    monkeypatch.delenv("AJIA_HARNESS_NOTICE_CARD_HTML", raising=False)
+    monkeypatch.setattr(server, "_http_json", accept_notice)
+    monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
     anyio.run(run)
     protocol_log = tmp_path / "protocol_mode_b.jsonl"
     entries = [json.loads(line) for line in protocol_log.read_text(encoding="utf-8").splitlines()]

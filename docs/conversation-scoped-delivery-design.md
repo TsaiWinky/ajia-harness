@@ -85,7 +85,7 @@ Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`
 | `claim` | Hook 或 Sidecar | Hook 须提交 `conversation_id`，Sidecar 可省略以扫描当前宿主范围。返回一条有效期为 120 秒的事件租约，或 `event: null`。若已有可信收件，直接核销该事件并继续查找。 |
 | `ack` | Hook 或 Sidecar | 提交 `conversation_id`、`event_id`、`claim_token`。当前租约须有已落盘的可信收件。成功回执可用原确认令牌重放。 |
 | `nack` | Hook 或 Sidecar | 提交与 `ack` 相同的字段及 `error`。撤销租约并返回本通道的 `next_attempt_at`。 |
-| `accept-notice` | Hook | 提交 `conversation_id`、`event_id`、`attempt_id`。返回同一事件的收件和续推意图，收件匹配当前有效尝试时同时核销。 |
+| `accept-notice` | Hook | 提交 `conversation_id`、`event_id`、`attempt_id`。返回同一事件的收件、续推意图和 `notice_card`，收件匹配当前有效尝试时同时核销。 |
 
 阶段 1 只提供存储和本机接口，暂不运行新 Hook 或 Sidecar 消费者。续推意图以 `pending` 落盘，后续阶段接入执行。已确认条目保留收件及租约去重键，终态任务在所有通知确认且派单凭据过期后可清理。有待重试的资源清理时也保留相应任务记录。旧面板审批后直发分支由阶段 2 处理。
 
@@ -102,7 +102,7 @@ Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`
 ```
 
 - 每轮按 `PLUGIN_DATA`、`AJIA_HARNESS_DATA_DIR`、插件根目录的优先级读取 `runtime/daemon_state.delivery-credentials.json`，验证状态文件所属范围、loopback HTTP 地址和独立 Sidecar 凭据。认领请求省略 `conversation_id` 以扫描当前宿主范围。收到 `403` 时重读凭据，凭据变化后重试一次。连接失败后退避并在下一轮重读。无事件时随机等候 1–2 秒，轮询错误采用 2–30 秒的带抖动指数退避。`SIGTERM` 或 `SIGINT` 可中断轮询并退出。
-- 认领后校验事件及收件标识，使用 `agentapi get-conversation-metadata <origin_conversation_id>` 预检，超时 10 秒。预检通过后，只向事件的 `origin_conversation_id` 发送，超时 20 秒。`AJIA_HARNESS_SIDECAR_SEND_MODE` 默认 `as-user`，使用 `--as-user` 并可通过 `AJIA_HARNESS_SIDECAR_MODEL` 传 `--model`。`agent` 模式使用 `--title=Ajia Harness Task Notice`。两个命令均以独立 argv 调用。消息仅带固定模板、`event_id`、`attempt_id`、`task_id` 和受控状态词，指示 A 调用 `accept_cli_task_notice` 后查询任务状态。
+- 认领后校验事件及收件标识，使用 `agentapi get-conversation-metadata <origin_conversation_id>` 预检，超时 10 秒。预检通过后，只向事件的 `origin_conversation_id` 发送，超时 20 秒。`AJIA_HARNESS_SIDECAR_SEND_MODE` 默认 `agent`，使用 `--title=Ajia Harness · <状态>`，状态由事件类型白名单决定。显式设为 `as-user` 时使用 `--as-user`，可通过 `AJIA_HARNESS_SIDECAR_MODEL` 传 `--model`。两个命令均以独立 argv 调用。消息带 `event_id`、`attempt_id`、`task_id` 和受控状态词，指示 A 调用 `accept_cli_task_notice` 后查询任务状态。
 - **`send-message` 的 `exit 0` 仅代表入队。Sidecar 保留租约并等待 A 显式收讫，严禁凭退出码调用 `ack`。** 租约过期后 Sidecar 或 A 的 PreInvocation Hook 可重领同一 `event_id`。重领使用新的 `attempt_id`，daemon 核销已落盘的可信收件并跳过发送。
 - 预检或发送非零退出、超时或命令不可用时，Sidecar 通过 `nack` 释放租约。daemon 为 Sidecar 通道记录 2–60 秒的指数退避，A 的 Hook 可立即接管。目标不可达时只保留原定向事件，后续仍以原收件会话预检。stderr 仅输出脱敏的结构化状态、事件标识和退避时间。
 
@@ -148,6 +148,7 @@ Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话
   - 会话 A 不调用 `wait_cli_task` 派单（`conversation_delivery_bound=true`）后关闭侧边栏并空闲；用户切到并停留在前台会话 B，在 B 控制塔批准合入 `task_0164907912`；
   - Sidecar 通过 `agentapi send-message --as-user` 先后两次（`v1:task_0164907912:12` `waiting_for_approval` 与 `v1:task_0164907912:13` `approval_granted`）精准唤醒后台空闲的 A，A 均在 1 秒内通过 `accept_cli_task_notice` 完成显式收讫核销；`approval_granted` 与 `completed` 未双发；前台 B 零续推消息、零模型唤醒、零焦点干扰。
   - 另实测发现：Antigravity 在 `PreToolUse` 签发凭据之后才会执行工具调用与人工确认，因此已将 `NOTICE_TICKET_TTL_SEC` 与 `BINDING_TTL_SEC` 放宽至 300 秒、`OUTBOX_LEASE_SEC` 放宽至 120 秒，避免交互确认期间误过期。
+- **静默唤醒与内联卡片探针**。真实 Antigravity 宿主中，`agentapi send-message --title=…` 以 `SYSTEM_MESSAGE` 在 1 秒内唤醒空闲会话，无用户消息气泡。`accept_cli_task_notice` 仅声明 MCP Apps 资源 `ui://ajia-harness/notice-card.html` 时，宿主在会话消息流内渲染卡片。卡片取自事件落盘时的 `notice_card`，旧条目在收讫时按原事件补齐。运行 `node mcp_app/build.mjs --notice-only` 构建卡片，`node mcp_app/build.mjs --app` 构建控制塔。
 
 ### 探针 B 实测记录
 

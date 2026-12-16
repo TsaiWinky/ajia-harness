@@ -25,10 +25,20 @@ RECIPIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 ATTEMPT_ID = re.compile(r"att_[A-Za-z0-9_-]{1,100}")
 EVENT_ID = re.compile(r"v1:(task_[A-Za-z0-9_-]{1,100}):[1-9][0-9]{0,19}")
 NOTICE_KINDS = {
-    "ai_auto_approved", "ai_auto_rework", "approval_expired", "approval_granted",
-    "approval_rejected", "cancelled", "completed", "failed", "review_gate_authorized",
-    "rework_requested", "round_rolled_back", "waiting_for_approval",
+    "ai_auto_approved": "AI 自动合入",
+    "ai_auto_rework": "自动返工",
+    "approval_expired": "审批过期",
+    "approval_granted": "已批准合入",
+    "approval_rejected": "已驳回",
+    "cancelled": "已取消",
+    "completed": "已完成",
+    "failed": "执行失败",
+    "review_gate_authorized": "门禁通过",
+    "rework_requested": "人工返工",
+    "round_rolled_back": "已回退轮次",
+    "waiting_for_approval": "待你定夺",
 }
+UNMERGED_APPROVAL_LABELS = {"approval_granted": "已批准", "ai_auto_approved": "AI 自动批准"}
 
 
 class DeliveryError(Exception):
@@ -137,7 +147,7 @@ class Sidecar:
     def __init__(self, env, run=subprocess.run):
         self.state_path = state_path(env)
         self.run = run
-        self.mode = env.get("AJIA_HARNESS_SIDECAR_SEND_MODE", "as-user")
+        self.mode = env.get("AJIA_HARNESS_SIDECAR_SEND_MODE", "agent")
         self.model = env.get("AJIA_HARNESS_SIDECAR_MODEL")
         if self.mode not in ("as-user", "agent"):
             raise DeliveryError("invalid_send_mode")
@@ -178,7 +188,9 @@ class Sidecar:
         ids = {"event_id": event_id, "attempt_id": attempt_id, "task_id": task_id}
         error = agentapi_error(self.run, ["get-conversation-metadata", recipient], "metadata", METADATA_TIMEOUT_SEC)
         if error is None:
-            error = self.send(recipient, kind, ids)
+            payload = event.get("payload")
+            merged = payload.get("merged") if isinstance(payload, dict) else None
+            error = self.send(recipient, kind, ids, merged=merged)
         if error is None:
             # Exit 0 only means enqueued. Only A's verified receipt can settle this lease.
             log("enqueued", ids, mode=self.mode)
@@ -197,17 +209,21 @@ class Sidecar:
         log("nacked", ids, reason=error, next_attempt_at=retry_at)
         return True
 
-    def send(self, recipient, kind, ids):
+    def send(self, recipient, kind, ids, *, merged=None):
         content = (
-            f"[Ajia Harness] event_id={ids['event_id']} attempt_id={ids['attempt_id']} "
-            f"task_id={ids['task_id']} status={kind}。"
-            "请先用上述 event_id 和 attempt_id 调用 accept_cli_task_notice 显式收讫，再查询当前任务状态。"
+            f"Ajia Harness 通知\nevent_id={ids['event_id']} attempt_id={ids['attempt_id']} "
+            f"task_id={ids['task_id']} status={kind}\n"
+            "请用 event_id 和 attempt_id 调用 accept_cli_task_notice 收讫，再查询任务状态。"
         )
-        flags = ["--title=Ajia Harness Task Notice"]
         if self.mode == "as-user":
             flags = ["--as-user"]
             if self.model:
                 flags.append(f"--model={self.model}")
+        else:
+            label = NOTICE_KINDS[kind]
+            if merged is False:
+                label = UNMERGED_APPROVAL_LABELS.get(kind, label)
+            flags = [f"--title=Ajia Harness · {label}"]
         return agentapi_error(self.run, ["send-message", *flags, recipient, content], "send", SEND_TIMEOUT_SEC)
 
     def run_forever(self, sleep=time.sleep, jitter=random.uniform):

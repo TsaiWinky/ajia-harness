@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -292,6 +293,117 @@ class TaskRecord:
         return result
 
 
+_NOTICE_COPY = {
+    "ai_auto_rework": ("warn", "自动返工", "AI 已发起返工", "本轮审查触发了自动返工策略。"),
+    "waiting_for_approval": ("warn", "待你定夺", "已生成审批单", "本轮变更已提交人工审批。"),
+    "approval_granted": ("ok", "已批准合入", "人工已批准合入", "任务已通过人工审批。"),
+    "ai_auto_approved": ("ok", "AI 自动合入", "AI 已自动批准合入", "任务已通过自动审批策略。"),
+    "approval_rejected": ("danger", "已驳回", "人工已驳回审批", "本轮审批被驳回，任务已停止。"),
+    "approval_expired": ("muted", "审批过期", "审批单已过期", "审批期限内未收到决定，任务已停止。"),
+    "completed": ("ok", "已完成", "任务已完成", "本轮执行已结束。"),
+    "failed": ("danger", "执行失败", "任务执行失败", "执行因错误终止。"),
+    "cancelled": ("muted", "已取消", "任务已取消", "任务收到取消请求后停止。"),
+    "review_gate_authorized": ("info", "门禁通过", "人工已放行审查门禁", "人工已授权继续运行验证与审查。"),
+    "rework_requested": ("warn", "人工返工", "人工已要求返工", "任务已进入下一轮返工队列。"),
+    "round_rolled_back": ("info", "已回退轮次", "任务已回退到历史轮次", "任务已恢复到选定的轮次。"),
+}
+_NOTICE_COMMIT_PREFIX = re.compile(
+    r"^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^)]*\))?!?:\s*", re.I,
+)
+
+
+def _notice_text(value: Any, limit: int, *, summary: bool = False) -> str:
+    if not isinstance(value, str):
+        return ""
+    # Keep a short plain-text excerpt of diagnostics or review prose.
+    line = next((line.strip() for line in value.splitlines() if line.strip()), "")
+    line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+    line = " ".join("".join(char for char in line if char.isprintable() or char.isspace()).split())
+    if summary:
+        line = "".join(re.split(r"(?<=[。！？])|(?<=[.!?])(?=\s)", line, maxsplit=2)[:2]).strip()
+    return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+
+
+def _notice_card(entry: OutboxEntry, rec: TaskRecord | None, event: TaskEvent | None) -> dict[str, Any]:
+    kind, payload = entry.event_kind, entry.payload
+    data = event.data if event else {}
+    tone, label, headline, summary = _NOTICE_COPY.get(kind, ("info", "任务通知", "任务已更新", "已记录任务事件。"))
+    round_no = payload.get("round") or 1
+    checkpoint = payload.get("checkpoint_round")
+    rework = kind in {"ai_auto_rework", "rework_requested"}
+    rolled_back = kind == "round_rolled_back"
+    stats_round = checkpoint or (max(1, round_no - 1) if rework else round_no)
+    anchor = f"R{stats_round}"
+    if rework and stats_round != round_no:
+        anchor += f" → R{round_no}"
+    queued_rollback = rolled_back and payload.get("status") == TaskStatus.QUEUED.value
+    if rolled_back and checkpoint and checkpoint != round_no:
+        anchor = f"R{checkpoint} → R{round_no}" if queued_rollback else f"R{round_no} → R{checkpoint}"
+
+    # A legacy entry may outlive its approval or task. Use only matching historical details.
+    approval = rec.approval if rec else None
+    if approval and approval.approval_id != payload.get("approval_id"):
+        approval = None
+    round_data = next((item for item in reversed(rec.rounds if rec else []) if item.get("round") == stats_round
+                       and (item.get("finished_at") or 0) <= entry.created_at), {})
+    at_event = rec is not None and rec.next_event_seq == entry.task_event_seq + 1
+    review = round_data.get("ai_review") or (rec.ai_review if rec and at_event else None) or {}
+    merge_info = approval.merge_info if approval else None
+    merge = data.get("merge_commit") or (merge_info or {}).get("merge_commit")
+    commit = merge[:7] if isinstance(merge, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", merge) else None
+
+    detail = data.get("summary")
+    if kind in {"approval_granted", "ai_auto_approved"}:
+        if payload.get("merged"):
+            summary = f"变更已合入，提交 {commit}。" if commit else "本轮变更已合入目标分支。"
+        else:
+            headline = "AI 已自动批准任务" if kind == "ai_auto_approved" else "人工已批准任务"
+            label = "AI 自动批准" if kind == "ai_auto_approved" else "已批准"
+            summary = "审批已完成，本轮没有合入提交。"
+    elif kind == "waiting_for_approval":
+        detail = (approval.escalation_reason if approval else None) or review.get("summary") or detail
+    elif kind == "ai_auto_rework":
+        detail = review.get("summary") or data.get("instruction") or detail
+    elif kind == "rework_requested":
+        detail = data.get("instruction") or detail
+    elif rolled_back:
+        if checkpoint:
+            summary = (f"已从 R{checkpoint} 恢复并排队返工。" if queued_rollback
+                       else f"已恢复 R{checkpoint} 的变更并生成审批单。")
+        detail = data.get("steer_note") or detail
+    elif kind == "completed":
+        detail = round_data.get("coder_summary") or (rec.final_message if rec and at_event else None) or detail
+    elif kind == "failed":
+        detail = data.get("error") or (rec.error if rec and at_event else None) or (event.message if event else None)
+    elif kind == "cancelled" and data.get("reason") not in ("explicit_cancel", "user_requested"):
+        detail = data.get("reason") or detail
+
+    files = data.get("changed_files", approval.changed_files if approval else round_data.get("changed_files"))
+    stat = data.get("diff_stat", approval.diff_stat if approval else round_data.get("diff_stat"))
+    meta = [anchor]
+    if commit and payload.get("merged"):
+        meta.append(commit)
+    else:
+        if isinstance(stat, str) and "→" not in anchor:
+            stat_summary = stat.rstrip().rsplit("\n", 1)[-1].strip()
+            if re.match(r"\d+ files? changed\b", stat_summary):
+                changes = {sign: count for count, sign in re.findall(
+                    r", (\d{1,12}) (?:insertions?|deletions?)\(([+-])\)", stat_summary,
+                )}
+                if changes:
+                    meta.append(f"+{changes.get('+', '0')} / -{changes.get('-', '0')}")
+        if isinstance(files, list) and files:
+            meta.append(f"{len(files)} 个文件")
+
+    title = _NOTICE_COMMIT_PREFIX.sub("", _notice_text(rec.label, 160)) if rec else ""
+    return {
+        "tone": tone, "status_label": label, "headline": headline,
+        "summary": _notice_text(detail, 160, summary=True) or summary,
+        "task_title": _notice_text(title, 72) or "CLI 任务", "task_id": entry.task_id,
+        "meta": " · ".join(meta), "created_at": float(entry.created_at),
+    }
+
+
 class TaskEngine:
     """Thread-safe mock task engine driven by timer ticks or explicit controller calls.
 
@@ -568,7 +680,7 @@ class TaskEngine:
         if notice and rec.origin_host_scope and rec.origin_conversation_id:
             event_id = f"v1:{rec.task_id}:{ev.seq}"
             approval = rec.approval
-            self._outbox[event_id] = OutboxEntry(
+            entry = OutboxEntry(
                 event_id=event_id, task_id=rec.task_id, task_event_seq=ev.seq, event_kind=event_type,
                 origin_host_scope=rec.origin_host_scope, origin_conversation_id=rec.origin_conversation_id,
                 created_at=now, payload={
@@ -579,6 +691,8 @@ class TaskEngine:
                     and bool(approval and approval.merge_info and approval.merge_info.get("merge_commit")),
                 },
             )
+            entry.payload["notice_card"] = _notice_card(entry, rec, ev)
+            self._outbox[event_id] = entry
         self._staged_events.append((rec.task_id, ev))
 
     def issue_binding_ticket(
@@ -1710,10 +1824,16 @@ class TaskEngine:
     def accept_cli_task_notice(
         self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str,
     ) -> dict[str, Any]:
-        """Record a verified receipt and its single continuation intent."""
+        """Record a verified receipt and return it with its historical notice card."""
         with self._lock:
             self._require_delivery_state()
             entry = self._notice_attempt(host_scope, conversation_id, event_id, attempt_id)
+            legacy_entry = "notice_card" not in entry.payload
+            if legacy_entry:
+                rec = self._tasks.get(entry.task_id)
+                event = next((ev for ev in reversed(rec.events) if ev.seq == entry.task_event_seq
+                              and ev.event_type == entry.event_kind), None) if rec else None
+                entry.payload["notice_card"] = _notice_card(entry, rec, event)
             now = self._delivery_clock()
             ack_current = entry.state == "claimed" and entry.attempt_id == attempt_id and entry.lease_expires_at > now
             new_receipt = entry.receipt is None
@@ -1728,9 +1848,9 @@ class TaskEngine:
                 }
             if ack_current:
                 self._ack_entry(entry, now)
-            if new_receipt or ack_current:
+            if new_receipt or ack_current or legacy_entry:
                 self._save_state()
-            return copy.deepcopy(entry.receipt)
+            return copy.deepcopy({"receipt": entry.receipt, "notice_card": entry.payload["notice_card"]})
 
     def get_task(self, task_id: str, after_seq: int = 0) -> dict[str, Any] | None:
         """Strictly read-only query."""

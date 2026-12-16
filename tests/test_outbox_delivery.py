@@ -24,6 +24,30 @@ from ajia_harness.cli_orchestrator import CliTaskDispatcher, WorktreeManager
 from ajia_harness.task_engine import BINDING_TTL_SEC, OUTBOX_LEASE_SEC, StateCommitError, TaskEngine
 
 CONFIRMATION_DELAY_SEC = 90
+NOTICE_STATUS = {
+    "ai_auto_rework": ("warn", "自动返工"),
+    "waiting_for_approval": ("warn", "待你定夺"),
+    "approval_granted": ("ok", "已批准合入"),
+    "ai_auto_approved": ("ok", "AI 自动合入"),
+    "approval_rejected": ("danger", "已驳回"),
+    "approval_expired": ("muted", "审批过期"),
+    "completed": ("ok", "已完成"),
+    "failed": ("danger", "执行失败"),
+    "cancelled": ("muted", "已取消"),
+    "review_gate_authorized": ("info", "门禁通过"),
+    "rework_requested": ("warn", "人工返工"),
+    "round_rolled_back": ("info", "已回退轮次"),
+}
+
+
+def assert_notice_card(entry):
+    card = entry["payload"]["notice_card"]
+    assert set(card) == {"tone", "status_label", "headline", "summary", "task_title", "task_id", "meta", "created_at"}
+    assert (card["tone"], card["status_label"]) == NOTICE_STATUS[entry["event_kind"]]
+    assert card["headline"] and 0 < len(card["summary"]) <= 160 and 0 < len(card["task_title"]) <= 72
+    assert card["task_id"] == entry["task_id"] and card["meta"].startswith("R")
+    assert isinstance(card["created_at"], float) and card["created_at"] == entry["created_at"]
+    return card
 
 
 class Clock:
@@ -307,15 +331,17 @@ def test_canonical_notices_for_manual_and_automatic_merge(harness, monkeypatch, 
     engine = harness.engine
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    tid = harness.start(sandbox="workspace-write", repo_root=str(repo))
-    pending = engine.set_cli_waiting_approval(tid, "edit", ["x"], "stat", "diff")[1]
+    tid = harness.start(sandbox="workspace-write", repo_root=str(repo), label="feat(delivery): Inline notice")
+    files = ["x", "y", "z"]
+    stat = "3 files changed, 84 insertions(+), 29 deletions(-)"
+    pending = engine.set_cli_waiting_approval(tid, "edit", files, stat, "diff")[1]
     aid = pending["approval"]["approval_id"]
-    assert engine.set_cli_waiting_approval(tid, "edit", ["x"], "stat", "diff")[1] == pending
+    assert engine.set_cli_waiting_approval(tid, "edit", files, stat, "diff")[1] == pending
 
     dispatcher = CliTaskDispatcher(engine, worktree_root=tmp_path / "worktrees")
     try:
         monkeypatch.setattr(WorktreeManager, "approval_snapshot", Mock(return_value=(True, ("base", "tree"))))
-        merge = Mock(side_effect=[(False, "merge conflict"), (True, {"merge_commit": "test-commit"})])
+        merge = Mock(side_effect=[(False, "merge conflict"), (True, {"merge_commit": "a8f31c9e010"})])
         monkeypatch.setattr(WorktreeManager, "merge_task", merge)
         monkeypatch.setattr(dispatcher, "_notify_hook", Mock())
         assert dispatcher.resolve_approval(tid, aid, "approve", "B", True) == (False, "merge conflict")
@@ -329,17 +355,35 @@ def test_canonical_notices_for_manual_and_automatic_merge(harness, monkeypatch, 
 
     auto = harness.start(sandbox="workspace-write")
     assert engine.mark_cli_running(auto)[0]
-    assert engine.finalize_ai_auto_approval(auto, "edit", ["x"], "stat", "diff", {}, {"merge_commit": "auto"})[0]
+    assert engine.finalize_ai_auto_approval(auto, "edit", ["x"], "stat", "diff", {}, {"merge_commit": "a8f31c9e010"})[0]
     for task_id, source in ((tid, "approval_granted"), (auto, "ai_auto_approved")):
         event = harness.entries(task_id)[-1]
         seq = next(item["seq"] for item in engine.get_task(task_id)["events"] if item["event_type"] == source)
         assert event["event_id"] == f"v1:{task_id}:{seq}"
         assert event["event_kind"] == source and event["payload"]["merged"] is True
         assert event["origin_conversation_id"] == "A"
+        card = assert_notice_card(event)
+        assert card["meta"] == "R1 · a8f31c9" and "a8f31c9" in card["summary"]
         assert "diff" not in event["payload"]
         assert "completed" not in [item["event_kind"] for item in harness.entries(task_id)]
     assert len(harness.entries(tid)) == 2
     assert len(harness.entries(auto)) == 1
+    waiting = assert_notice_card(harness.entries(tid)[0])
+    assert waiting["task_title"] == "Inline notice"
+    assert waiting["meta"] == "R1 · +84 / -29 · 3 个文件"
+
+
+def test_zero_diff_approval_card_describes_the_approval_without_a_merge(harness):
+    tid = harness.start(sandbox="workspace-write")
+    ok, pending = harness.engine.set_cli_waiting_approval(tid, "edit", [], "", "")
+    assert ok
+    aid = pending["approval"]["approval_id"]
+    assert harness.engine.finalize_cli_approval(tid, aid, "B", True, zero_diff=True)[0]
+    entry = harness.entries(tid)[-1]
+    assert entry["payload"]["merged"] is False
+    card = entry["payload"]["notice_card"]
+    assert (card["tone"], card["status_label"], card["meta"]) == ("ok", "已批准", "R1")
+    assert card["headline"] == "人工已批准任务"
 
 
 def test_other_canonical_transitions_and_binding_preservation(harness, monkeypatch):
@@ -349,7 +393,9 @@ def test_other_canonical_transitions_and_binding_preservation(harness, monkeypat
     engine.record_cli_event(tid, "completed", "arbitrary progress text")
     assert not harness.entries(tid)
     assert engine.mark_cli_running(tid)[0]
-    assert engine.auto_rework_cli_task(tid, "revise")[0]
+    assert engine.auto_rework_cli_task(tid, "revise", changed_files=["x", "y", "z"], ai_review={
+        "summary": "\x1b[31m缺少回归覆盖。建议补齐。第三句。\x1b[0m\n详细审查记录",
+    })[0]
     gate = engine.set_cli_waiting_approval(
         tid, "edit", ["x"], "stat", "diff", snapshot=("base", "tree"),
         review_gate_blocks=["precheck"], missing_gates=["prechecks"],
@@ -359,7 +405,7 @@ def test_other_canonical_transitions_and_binding_preservation(harness, monkeypat
     assert engine.rework_cli_task(tid, "revise", aid, source="B", trusted=True)[0]
     assert engine.set_cli_waiting_approval(tid, "edit", ["x"], "stat", "diff")[0]
     assert engine.rollback_cli_task_for_rework(tid, 1, "redo", checkpoint_ref="first")[0]
-    assert engine.fail_cli_task(tid, "worker failure")[0]
+    assert engine.fail_cli_task(tid, "worker failure " * 20 + "\ntraceback")[0]
     restored = engine.rollback_cli_task_for_approval(
         tid, 1, "edit", changed_files=["x"], diff_stat="stat", diff_preview="diff",
         snapshot=("base", "tree"), checkpoint_ref="first",
@@ -373,16 +419,64 @@ def test_other_canonical_transitions_and_binding_preservation(harness, monkeypat
     assert [entry["payload"]["approval_id"] for entry in notices if entry["event_kind"] == "round_rolled_back"] == [None, restored]
     assert all(entry["origin_conversation_id"] == "A" for entry in notices)
     assert len({entry["event_id"] for entry in notices}) == len(notices)
+    cards = [assert_notice_card(entry) for entry in notices]
+    assert cards[0]["summary"] == "缺少回归覆盖。建议补齐。"
+    assert cards[0]["meta"] == "R1 → R2 · 3 个文件"
+    assert cards[4]["summary"] == "revise"
+    assert cards[7]["summary"].startswith("worker failure") and cards[7]["summary"].endswith("…")
+    assert cards[8]["meta"] == "R4 → R1 · 1 个文件"
     for finish, kind in ((engine.complete_cli_task, "completed"), (engine.cancel_task, "cancelled")):
         task_id = harness.start()
         assert finish(task_id)[0]
         assert [entry["event_kind"] for entry in harness.entries(task_id)] == [kind]
+        assert_notice_card(harness.entries(task_id)[0])
 
     task_id = harness.start()
     engine.set_cli_waiting_approval(task_id, "edit", [], "", "")
     harness.clock.advance(engine.cli_approval_ttl_sec + 1)
     assert engine.tick() == 1
     assert [entry["event_kind"] for entry in harness.entries(task_id)] == ["waiting_for_approval", "approval_expired"]
+    assert_notice_card(harness.entries(task_id)[-1])
+
+
+@pytest.mark.parametrize("retain_task", [True, False])
+def test_legacy_notice_card_backfill_uses_the_original_event_and_survives_restart(harness, retain_task):
+    task_id = harness.start(label="fix: Repair worker")
+    assert harness.engine.mark_cli_running(task_id)[0]
+    harness.engine.record_cli_event(task_id, "cli_event", "started", thread_id="thread")
+    assert harness.engine.fail_cli_task(task_id, "original worker failure")[0]
+    claimed = harness.claim()
+    notice = harness.notice(claimed, attempt_id=claimed["attempt_id"])
+    code, accepted = harness.delivery("accept-notice", notice)
+    assert code == 200
+
+    if retain_task:
+        assert harness.engine.resume_cli_task(task_id, "retry")[0]
+        assert harness.engine.fail_cli_task(task_id, "different failure in a later round")[0]
+    else:
+        harness.clock.advance(BINDING_TTL_SEC + 1)
+        assert [task["task_id"] for task in harness.engine.prune_terminal_tasks()] == [task_id]
+
+    state = harness.snapshot()
+    legacy = state["outbox"][claimed["event_id"]]
+    del legacy["payload"]["notice_card"], legacy["receipt"]["intent"]["payload"]["notice_card"]
+    assert set(legacy["payload"]) == {"version", "status", "round", "approval_id", "checkpoint_round", "merged"}
+    harness.path.write_text(json.dumps(state))
+    harness.restart()
+
+    code, backfilled = harness.delivery("accept-notice", notice)
+    assert code == 200 and backfilled["receipt"] == legacy["receipt"]
+    if retain_task:
+        assert backfilled["notice_card"] == accepted["notice_card"]
+    else:
+        assert backfilled["notice_card"] == accepted["notice_card"] | {
+            "task_title": "CLI 任务", "summary": "执行因错误终止。",
+        }
+
+    harness.restart()
+    persisted = harness.path.read_bytes()
+    assert harness.delivery("accept-notice", notice) == (200, backfilled)
+    assert harness.path.read_bytes() == persisted
 
 
 @pytest.mark.parametrize("failure", ["file_sync", "replace", "dir_sync", "dir_sync_once"])
@@ -496,6 +590,8 @@ def test_delayed_receipt_atomically_acks_and_preserves_binding_retry(harness, mo
     assert accepted[0] == 200
     entry, = harness.entries(tid)
     assert entry["state"] == "acked" and entry["receipt"] == accepted[1]["receipt"]
+    assert set(accepted[1]) == {"receipt", "notice_card"}
+    assert accepted[1]["notice_card"] == assert_notice_card(entry) == claimed["payload"]["notice_card"]
     assert harness.engine.prune_terminal_tasks() == []
     assert harness.post("/cli-tasks", dispatch)[1]["task"]["task_id"] == tid
     harness.restart()
@@ -723,6 +819,10 @@ def test_mode_b_mcp_forwarding_redaction_and_cross_conversation_reads(harness, t
                     assert not accepted.is_error
                     receipt = accepted.structured_content["receipt"]
                     assert receipt["event_id"] == event["event_id"]
+                    assert accepted.structured_content["notice_card"] == event["payload"]["notice_card"]
+                    assert json.loads(accepted.content[0].text) == {
+                        "receipt": event["event_id"], "event_kind": "completed", "task_id": tid,
+                    }
                     assert receipt["intent"]["task_id"] == tid and receipt["intent"]["state"] == "pending"
                     entry, = harness.entries(tid)
                     assert entry["receipt"] == receipt and entry["state"] == "acked"

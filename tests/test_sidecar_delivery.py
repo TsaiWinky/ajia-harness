@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from test_hook_scripts import hook, tool_input
-from test_outbox_delivery import Clock, Harness
+from test_outbox_delivery import Clock, Harness, NOTICE_STATUS
 from ajia_harness import daemon
 from ajia_harness.task_engine import OUTBOX_LEASE_SEC
 
@@ -124,11 +124,12 @@ def test_sidecar_registration_and_paths(tmp_path):
 
 
 @pytest.mark.parametrize(("env", "flags"), [
-    ({}, ["--as-user"]),
+    ({}, ["--title=Ajia Harness · 已完成"]),
+    ({"AJIA_HARNESS_SIDECAR_SEND_MODE": "as-user"}, ["--as-user"]),
     ({"AJIA_HARNESS_SIDECAR_SEND_MODE": "as-user", "AJIA_HARNESS_SIDECAR_MODEL": "my-model"},
      ["--as-user", "--model=my-model"]),
     ({"AJIA_HARNESS_SIDECAR_SEND_MODE": "agent", "AJIA_HARNESS_SIDECAR_MODEL": "unused"},
-     ["--title=Ajia Harness Task Notice"]),
+     ["--title=Ajia Harness · 已完成"]),
 ])
 def test_enqueue_holds_lease_until_a_accepts(local, capsys, env, flags):
     task_id = local.completed_task()
@@ -137,6 +138,7 @@ def test_enqueue_holds_lease_until_a_accepts(local, capsys, env, flags):
         if action == "claim" and result.get("event"):
             result["event"].update(prompt=PRIVATE_PROMPT, instruction=PRIVATE_INSTRUCTION)
             result["event"]["payload"]["instruction"] = PRIVATE_INSTRUCTION
+            result["event"]["payload"]["notice_card"]["status_label"] = PRIVATE_INSTRUCTION
 
     local.after_response.side_effect = add_untrusted_fields
     sidecar = local.sidecar(**env)
@@ -154,15 +156,15 @@ def test_enqueue_holds_lease_until_a_accepts(local, capsys, env, flags):
     assert entry["state"] == "claimed" and entry["receipt"] is None
     assert entry["lease_expires_at"] == local.clock.now + OUTBOX_LEASE_SEC
     assert sent[-1] == (
-        f"[Ajia Harness] event_id={event_id} attempt_id={attempt_id} task_id={task_id} status=completed。"
-        "请先用上述 event_id 和 attempt_id 调用 accept_cli_task_notice 显式收讫，再查询当前任务状态。"
+        f"Ajia Harness 通知\nevent_id={event_id} attempt_id={attempt_id} task_id={task_id} status=completed\n"
+        "请用 event_id 和 attempt_id 调用 accept_cli_task_notice 收讫，再查询任务状态。"
     )
     logs = capsys.readouterr()
     assert not logs.out
     assert json.loads(logs.err) == {"result": "enqueued", "event_id": event_id, "attempt_id": attempt_id,
                                    "task_id": task_id, "mode": sidecar.mode}
     for private in (entry["claim_token"], token, PRIVATE_PROMPT, PRIVATE_INSTRUCTION):
-        assert private not in sent[-1] + logs.err
+        assert private not in " ".join(sent) + logs.err
     assert hook.handle("PreInvocation", {"conversationId": "A"}, local.hook_client) == {}
     assert hook.handle("PreToolUse", tool_input("accept_cli_task_notice", {
         "event_id": event_id, "attempt_id": attempt_id,
@@ -174,6 +176,27 @@ def test_enqueue_holds_lease_until_a_accepts(local, capsys, env, flags):
     assert accepted["receipt"] == local.accept_as_a(entry) == receipt
     assert not sidecar.poll_once()
     assert local.run.call_count == 2
+
+
+@pytest.mark.parametrize("kind", NOTICE_STATUS)
+def test_agent_notice_title_uses_the_controlled_event_label(local, kind):
+    ids = {"event_id": "v1:task_example:2", "attempt_id": "att_example", "task_id": "task_example"}
+    sidecar = local.sidecar()
+    assert sidecar.send("A", kind, ids) is None
+    argv = local.run.call_args.args[0]
+    assert argv[:-1] == ["agentapi", "send-message", f"--title=Ajia Harness · {NOTICE_STATUS[kind][1]}", "A"]
+    assert f"status={kind}\n" in argv[-1]
+
+
+def test_agent_notice_title_for_approval_without_a_merge(local):
+    task_id = local.start(sandbox="workspace-write")
+    ok, task = local.engine.set_cli_waiting_approval(task_id, "edit", [], "", "")
+    assert ok
+    local.accept_as_a(local.claim())
+    assert local.engine.finalize_cli_approval(task_id, task["approval"]["approval_id"], "B", True, zero_diff=True)[0]
+    assert local.sidecar().poll_once()
+    argv = local.run.call_args.args[0]
+    assert argv[:4] == ["agentapi", "send-message", "--title=Ajia Harness · 已批准", "A"]
 
 
 @pytest.mark.parametrize(("operation", "failure", "reason"), [
