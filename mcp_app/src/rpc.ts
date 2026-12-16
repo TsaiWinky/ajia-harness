@@ -1,4 +1,5 @@
-import type { App } from "@modelcontextprotocol/ext-apps";
+import type { McpClient } from "./mcp";
+import { isRecord, type JsonObject } from "./types";
 import { t, type Locale } from "./i18n";
 import type {
   ApprovalDecision,
@@ -11,10 +12,6 @@ import type {
 } from "./types";
 
 const MAX_IN_FLIGHT = 3;
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
 
 export interface ResolveApprovalParams {
   task_id: string;
@@ -34,381 +31,172 @@ export interface RollbackRoundParams {
   expected_event_seq?: number;
 }
 
-export interface HarnessRpc {
-  listTasks(status?: string | null): Promise<DashboardPayload>;
-  getTaskBrief(taskId: string, approvalId?: string | null): Promise<BriefPayload>;
-  getTaskDiff(
-    taskId: string,
-    filePath?: string | null,
-    offset?: number,
-    maxChars?: number,
-    round?: number,
-  ): Promise<DiffPayload>;
-  resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload>;
-  rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload>;
-  pruneTasks(): Promise<PrunePayload>;
-  cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload>;
-  retryTask(taskId: string): Promise<ResolveApprovalPayload>;
-  resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload>;
-  setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload>;
+// Both tool responses and host notifications can carry a text-only JSON fallback.
+export function readToolResult(result: JsonObject) {
+  const block = Array.isArray(result.content)
+    ? result.content.find(item => isRecord(item) && item.type === "text" && typeof item.text === "string")
+    : undefined;
+  const text: string | undefined = block?.text;
+  let payload = result.structuredContent;
+  if (!isRecord(payload) && text) {
+    try { payload = JSON.parse(text); } catch { /* Plain text summary. */ }
+  }
+  return { payload: isRecord(payload) ? payload : undefined, text };
 }
 
-export class McpAppRpc implements HarnessRpc {
+// Keep the wire formats next to each other. Never fall back to HTTP if a host call fails.
+export class HarnessRpc {
   private inFlight = 0;
   private queue: Array<() => void> = [];
 
-  constructor(private readonly app: App) {}
+  constructor(private readonly app: McpClient | null, private readonly baseUrl = "") {}
 
-  private acquire(): Promise<void> {
-    if (this.inFlight < MAX_IN_FLIGHT) {
-      this.inFlight += 1;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      this.queue.push(() => {
-        this.inFlight += 1;
-        resolve();
-      });
-    });
-  }
-
-  private release(): void {
-    this.inFlight = Math.max(0, this.inFlight - 1);
-    const next = this.queue.shift();
-    if (next) next();
-  }
-
-  private async call<T extends object>(
-    name: string,
-    args: Record<string, unknown> = {}
-  ): Promise<T> {
-    await this.acquire();
+  private async call<T extends object>(name: string, args: JsonObject = {}): Promise<T> {
+    if (!this.app) throw new Error("Missing MCP host");
+    if (this.inFlight < MAX_IN_FLIGHT) this.inFlight++;
+    else await new Promise<void>(resolve => this.queue.push(resolve));
     try {
-      const res = await this.app.callServerTool({ name, arguments: args });
-      let data: Record<string, unknown> | null = null;
-      if (isRecord(res.structuredContent)) {
-        data = res.structuredContent;
-      } else if (Array.isArray(res.content)) {
-        const textBlock = res.content.find(
-          (item): item is { type: "text"; text: string } =>
-            Boolean(item && typeof item === "object" && "text" in item)
-        );
-        if (textBlock?.text) {
-          try {
-            const parsed = JSON.parse(textBlock.text);
-            if (isRecord(parsed)) data = parsed;
-          } catch {
-            data = { error: textBlock.text };
-          }
-        }
-      }
-      if (!data) data = { error: t("invalidResponse") };
-      if (res.isError && !data.error) {
-        data.error = `Tool ${name} returned an error`;
+      const result = await this.app.request("tools/call", { name, arguments: args });
+      const { payload, text } = readToolResult(result);
+      const data = payload ?? { error: text || t("invalidResponse") };
+      if (result.isError) {
+        data.ok = false;
+        if (!data.error) data.error = text || `Tool ${name} returned an error`;
       }
       return data as T;
     } finally {
-      this.release();
+      // Hand off the occupied slot directly, even on timeout or transport error.
+      const next = this.queue.shift();
+      if (next) next();
+      else this.inFlight--;
     }
   }
 
-  listTasks(status?: string | null): Promise<DashboardPayload> {
-    const args: Record<string, unknown> = {};
-    if (status && status !== "all") args.status = status;
-    return this.call<DashboardPayload>("app_list_tasks", args);
-  }
-
-  getTaskBrief(taskId: string, approvalId?: string | null): Promise<BriefPayload> {
-    const args: Record<string, unknown> = { task_id: taskId };
-    if (approvalId) args.approval_id = approvalId;
-    return this.call<BriefPayload>("app_get_task_brief", args);
-  }
-
-  getTaskDiff(
-    taskId: string,
-    filePath?: string | null,
-    offset = 0,
-    maxChars = 60000,
-    round?: number,
-  ): Promise<DiffPayload> {
-    const args: Record<string, unknown> = {
-      task_id: taskId,
-      offset,
-      max_chars: maxChars,
-    };
-    if (filePath) args.file_path = filePath;
-    if (round !== undefined) args.round = round;
-    return this.call<DiffPayload>("app_get_task_diff", args);
-  }
-
-  resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_resolve_approval", {
-      protocol_version: 2,
-      task_id: params.task_id,
-      approval_id: params.approval_id,
-      decision: params.decision,
-      steer_note: params.steer_note ?? null,
-      ...(params.commit_subject === undefined ? {} : { commit_subject: params.commit_subject }),
-      ...(params.confirm_skip_review === undefined ? {} : { confirm_skip_review: params.confirm_skip_review }),
-    });
-  }
-
-  rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_rollback_round", { ...params, protocol_version: 2 });
-  }
-
-  pruneTasks(): Promise<PrunePayload> {
-    return this.call("app_prune_tasks", {});
-  }
-
-  cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_cancel_task", {
-      task_id: taskId,
-      ...(reason === undefined ? {} : { reason }),
-    });
-  }
-
-  retryTask(taskId: string): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_retry_task", { task_id: taskId });
-  }
-
-  resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload> {
-    return this.call<ResolveApprovalPayload>("app_resume_task", {
-      task_id: taskId,
-      instruction: instruction ?? null,
-    });
-  }
-
-  setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload> {
-    return this.call<UiPreferencesPayload>("app_set_ui_preferences", {
-      locale: prefs.locale,
-    });
-  }
-}
-
-export class HttpDaemonRpc implements HarnessRpc {
-  constructor(private readonly baseUrl = "") {}
-
-  private url(path: string): string {
-    return this.baseUrl ? `${this.baseUrl.replace(/\/+$/, "")}${path}` : path;
-  }
-
-  private async requestJson(
-    path: string,
-    init: RequestInit = {}
-  ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-      ...((init.headers as Record<string, string> | undefined) ?? {}),
-    };
-    if (init.body !== undefined && !headers["Content-Type"]) {
-      headers["Content-Type"] = "application/json";
-    }
-    // Bound stalled reads. Writes (especially merge verification) have their own server budgets.
-    const controller = !init.method || init.method === "GET" ? new AbortController() : null;
+  private async http(path: string, body?: JsonObject) {
+    // Only reads have a client deadline. Verification and merge use server timeouts.
+    const controller = body ? null : new AbortController();
     const timeout = controller ? window.setTimeout(() => controller.abort(), 30_000) : null;
     try {
-      const res = await fetch(this.url(path), {
+      const res = await fetch(this.baseUrl.replace(/\/+$/, "") + path, {
         signal: controller?.signal,
         credentials: "same-origin",
-        ...init,
-        headers,
+        method: body ? "POST" : "GET",
+        headers: body ? { Accept: "application/json", "Content-Type": "application/json" } : { Accept: "application/json" },
+        body: JSON.stringify(body),
       });
       const parsed: unknown = await res.json().catch(() => null);
       const data = isRecord(parsed) ? parsed : {};
       const ok = res.ok && data.ok !== false && !data.error && Object.keys(data).length > 0;
-      if (!ok && typeof data.error !== "string") {
-        data.error = res.ok ? t("invalidResponse") : `HTTP ${res.status}`;
-      }
+      if (!ok && typeof data.error !== "string") data.error = res.ok ? t("invalidResponse") : `HTTP ${res.status}`;
       return { ok, status: res.status, data };
     } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        data: {
-          daemon_unreachable: true,
-          daemon_url: this.baseUrl || window.location?.origin || "http://127.0.0.1:18923",
-          error: t("daemonConnectionFailed", { error: String(err) }),
-        },
+      const data: JsonObject = {
+        daemon_unreachable: true,
+        daemon_url: this.baseUrl || window.location?.origin || "http://127.0.0.1:18923",
+        error: t("daemonConnectionFailed", { error: String(err) }),
       };
+      return { ok: false, status: 0, data };
     } finally {
       if (timeout !== null) window.clearTimeout(timeout);
     }
   }
 
-  async listTasks(status?: string | null): Promise<DashboardPayload> {
-    const query = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
-    const { ok, status: code, data } = await this.requestJson(`/api/tasks${query}`);
-    if (!ok) {
-      return {
-        view: "dashboard",
-        mode: "b_daemon",
-        daemon_conflict: Boolean(data.daemon_conflict),
-        daemon_unreachable: !data.daemon_conflict && (code === 0 || code === 503 || Boolean(data.daemon_unreachable)),
-        daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
-        error: typeof data.error === "string" ? data.error : `HTTP ${code}`,
-      };
-    }
+  private async view<V extends "brief" | "dashboard">(view: V, path: string) {
+    const { ok, status, data } = await this.http(path);
+    const base = { view, mode: "b_daemon" };
+    if (ok) return { ...base, ...data };
     return {
-      view: "dashboard",
-      mode: "b_daemon",
-      ...(data as unknown as DashboardPayload),
+      ...base,
+      daemon_conflict: Boolean(data.daemon_conflict),
+      daemon_unreachable: !data.daemon_conflict && (status === 0 || status === 503 || Boolean(data.daemon_unreachable)),
+      daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
+      error: typeof data.error === "string" ? data.error : `HTTP ${status}`,
     };
   }
 
-  async getTaskBrief(taskId: string, approvalId?: string | null): Promise<BriefPayload> {
-    const params = new URLSearchParams({ task_id: taskId });
-    if (approvalId) params.set("approval_id", approvalId);
-    const { ok, status: code, data } = await this.requestJson(`/api/brief?${params.toString()}`);
-    if (!ok) {
-      return {
-        view: "brief",
-        mode: "b_daemon",
-        daemon_conflict: Boolean(data.daemon_conflict),
-        daemon_unreachable: !data.daemon_conflict && (code === 0 || code === 503 || Boolean(data.daemon_unreachable)),
-        daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
-        error: typeof data.error === "string" ? data.error : `HTTP ${code}`,
-      };
-    }
-    return {
-      view: "brief",
-      mode: "b_daemon",
-      ...(data as unknown as BriefPayload),
-    };
+  listTasks(status?: string | null): Promise<DashboardPayload> {
+    const filter = status && status !== "all" ? status : null;
+    if (this.app) return this.call("app_list_tasks", filter ? { status: filter } : {});
+    return this.view("dashboard", filter ? `/api/tasks?status=${encodeURIComponent(filter)}` : "/api/tasks");
+  }
+
+  getTaskBrief(taskId: string, approvalId?: string | null): Promise<BriefPayload> {
+    const args = { task_id: taskId, ...(approvalId ? { approval_id: approvalId } : {}) };
+    if (this.app) return this.call("app_get_task_brief", args);
+    return this.view("brief", `/api/brief?${new URLSearchParams(args)}`);
   }
 
   async getTaskDiff(
-    taskId: string,
-    filePath?: string | null,
-    offset = 0,
-    maxChars = 60000,
-    round?: number,
+    taskId: string, filePath?: string | null, offset = 0, maxChars = 60000, round?: number,
   ): Promise<DiffPayload> {
-    const params = new URLSearchParams({
-      mode: "diff",
-      parsed: "1",
-      offset: String(offset),
-      max_chars: String(maxChars),
-    });
-    if (filePath) params.set("file_path", filePath);
-    if (round !== undefined) params.set("round", String(round));
-    const { data } = await this.requestJson(
-      `/tasks/${encodeURIComponent(taskId)}/inspect?${params.toString()}`
-    );
-    return {
-      mode: "b_daemon",
-      ...(data as unknown as DiffPayload),
+    const args = {
+      offset, max_chars: maxChars,
+      ...(filePath ? { file_path: filePath } : {}),
+      ...(round !== undefined ? { round } : {}),
     };
+    if (this.app) return this.call("app_get_task_diff", { task_id: taskId, ...args });
+    const query = new URLSearchParams({ mode: "diff", parsed: "1" });
+    for (const [key, value] of Object.entries(args)) query.set(key, String(value));
+    const { data } = await this.http(`/tasks/${encodeURIComponent(taskId)}/inspect?${query}`);
+    return { mode: "b_daemon", task_id: taskId, ...data };
   }
 
-  async resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload> {
-    const { ok, data, status } = await this.requestJson("/api/approve", {
-      method: "POST",
-      body: JSON.stringify({
-        task_id: params.task_id,
-        approval_id: params.approval_id,
-        decision: params.decision,
-        steer_note: params.steer_note ?? null,
-        source: "localhost_web_ui",
-        ...(params.commit_subject === undefined ? {} : { commit_subject: params.commit_subject }),
-        ...(params.confirm_skip_review === undefined ? {} : { confirm_skip_review: params.confirm_skip_review }),
-      }),
-    });
-    return {
-      mode: "b_daemon",
-      ...(data as unknown as ResolveApprovalPayload),
-      signInRequired: status === 403,
-      ok: ok && data.ok === true,
-    };
+  private async decision(path: string, args: JsonObject): Promise<ResolveApprovalPayload> {
+    const { ok, data, status } = await this.http(path, { ...args, source: "localhost_web_ui" });
+    return { mode: "b_daemon", ...data, signInRequired: status === 403, ok: ok && data.ok === true };
   }
 
-  async rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload> {
-    const { ok, data, status } = await this.requestJson(
-      `/api/tasks/${encodeURIComponent(params.task_id)}/rollback`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          target_round: params.target_round,
-          mode: params.mode,
-          steer_note: params.steer_note ?? null,
-          request_id: params.request_id,
-          expected_event_seq: params.expected_event_seq,
-          source: "localhost_web_ui",
-        }),
-      }
-    );
-    return {
-      mode: "b_daemon",
-      ...(data as unknown as ResolveApprovalPayload),
-      signInRequired: status === 403,
-      ok: ok && data.ok === true,
-    };
+  resolveApproval(params: ResolveApprovalParams): Promise<ResolveApprovalPayload> {
+    const args = { ...params, steer_note: params.steer_note ?? null };
+    if (this.app) return this.call("app_resolve_approval", { ...args, protocol_version: 2 });
+    return this.decision("/api/approve", args);
+  }
+
+  rollbackRound(params: RollbackRoundParams): Promise<ResolveApprovalPayload> {
+    if (this.app) return this.call("app_rollback_round", { ...params, protocol_version: 2 });
+    const { task_id, ...args } = params;
+    return this.decision(`/api/tasks/${encodeURIComponent(task_id)}/rollback`, {
+      ...args, steer_note: args.steer_note ?? null,
+    });
   }
 
   async pruneTasks(): Promise<PrunePayload> {
-    const { ok, data, status } = await this.requestJson("/tasks/prune", {
-      method: "POST",
-      body: "{}",
-    });
-    const prunedCount = Array.isArray(data.pruned)
-      ? data.pruned.length
-      : typeof data.pruned_count === "number"
-        ? data.pruned_count
-        : 0;
+    if (this.app) return this.call("app_prune_tasks");
+    const { ok, data, status } = await this.http("/tasks/prune", {});
+    const count = Array.isArray(data.pruned) ? data.pruned.length : data.pruned_count;
     return {
-      ok: ok && (Array.isArray(data.pruned) || typeof data.pruned_count === "number"),
+      ok: ok && typeof count === "number",
       signInRequired: status === 403,
-      pruned_count: prunedCount,
+      pruned_count: typeof count === "number" ? count : 0,
       ...(ok ? {} : { error: typeof data.error === "string" ? data.error : t("pruneFailed") }),
     };
   }
 
-  async retryTask(taskId: string): Promise<ResolveApprovalPayload> {
-    const { ok, data } = await this.requestJson(
-      `/tasks/${encodeURIComponent(taskId)}/retry`,
-      { method: "POST", body: "{}" }
-    );
-    return {
-      mode: "b_daemon",
-      ...(data as unknown as ResolveApprovalPayload),
-      ok,
-    };
+  private async taskAction(
+    taskId: string, action: "retry" | "resume" | "cancel", args: JsonObject = {},
+  ): Promise<ResolveApprovalPayload> {
+    if (this.app) return this.call(`app_${action}_task`, { task_id: taskId, ...args });
+    if (action === "resume") args.source = "localhost_web_ui";
+    const { ok, data } = await this.http(`/tasks/${encodeURIComponent(taskId)}/${action}`, args);
+    return { mode: "b_daemon", ...data, ok };
   }
 
-  async cancelTask(taskId: string, reason?: string | null): Promise<ResolveApprovalPayload> {
-    const { ok, data } = await this.requestJson(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    });
-    return { mode: "b_daemon", ...(data as unknown as ResolveApprovalPayload), ok: ok && data.ok !== false };
+  cancelTask(taskId: string, reason?: string | null) {
+    return this.taskAction(taskId, "cancel", reason === undefined ? {} : { reason });
   }
 
-  async resumeTask(taskId: string, instruction?: string | null): Promise<ResolveApprovalPayload> {
-    const { ok, data } = await this.requestJson(
-      `/tasks/${encodeURIComponent(taskId)}/resume`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          instruction: instruction ?? null,
-          source: "localhost_web_ui",
-        }),
-      }
-    );
-    return {
-      mode: "b_daemon",
-      ...(data as unknown as ResolveApprovalPayload),
-      ok,
-    };
+  retryTask(taskId: string) {
+    return this.taskAction(taskId, "retry");
+  }
+
+  resumeTask(taskId: string, instruction?: string | null) {
+    return this.taskAction(taskId, "resume", { instruction: instruction ?? null });
   }
 
   async setUiPreferences(prefs: { locale: Locale }): Promise<UiPreferencesPayload> {
-    const { ok, data } = await this.requestJson("/api/ui-preferences", {
-      method: "POST",
-      body: JSON.stringify({ locale: prefs.locale }),
-    });
-    return {
-      ...(data as unknown as UiPreferencesPayload),
-      ok: ok && data.ok === true,
-    };
+    const args = { locale: prefs.locale };
+    if (this.app) return this.call("app_set_ui_preferences", args);
+    const { ok, data } = await this.http("/api/ui-preferences", args);
+    return { ...data, ok: ok && data.ok === true };
   }
 }

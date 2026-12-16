@@ -444,6 +444,26 @@ def test_old_state_recovery(harness):
     assert harness.snapshot()["outbox"] == {}
 
 
+def test_task_view_is_detached_from_private_snapshot_after_restart(harness):
+    tid = harness.start()
+    snapshot = harness.snapshot()
+    row, = snapshot["tasks"]
+    row["future_field"] = "from another version"
+    row["active_cli_round"] = {"prechecks": {}, "usage": {}, "upstream_handoff": {"items": []}}
+    harness.path.write_text(json.dumps(snapshot))
+    harness.restart()
+
+    task = harness.engine.get_task(tid)
+    assert not {"future_field", "origin_conversation_id", "origin_host_scope", "active_cli_round"} & task.keys()
+    assert task["active_round_prechecks"] == {} and "active_round_usage" not in task
+    task["active_round_upstream_handoff"]["items"].append("changed")
+    task["cli_spec"]["prompt"] = "changed"
+    task["events"].clear()
+    restored = harness.engine.get_task(tid)
+    assert restored["active_round_upstream_handoff"] == {"items": []}
+    assert restored["cli_spec"] == row["cli_spec"] and restored["events"] == row["events"]
+
+
 def test_restart_and_resume_preserve_the_original_recipient(harness):
     tid = harness.start()
     assert harness.engine.mark_cli_running(tid)[0]

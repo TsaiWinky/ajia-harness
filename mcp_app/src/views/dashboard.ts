@@ -11,30 +11,16 @@ import {
   formatActivitySummary, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
 } from "./observability";
 
-export interface DashboardViewState {
-  payload: DashboardPayload | null;
-  filter: string;
-  searchQuery: string;
-  autoRefresh: boolean;
-  showFinished: boolean;
-  busy: boolean;
-  confirmPrune: boolean;
-  cancel: CancelTaskState;
-  notice: Notice | null;
-}
-
-export function createDashboardViewState(payload: DashboardPayload | null): DashboardViewState {
-  return {
-    payload,
-    filter: "all",
-    searchQuery: "",
-    autoRefresh: true,
-    showFinished: true,
-    busy: false,
-    confirmPrune: false,
-    cancel: { armed: null, pending: new Set() },
-    notice: null,
-  };
+export class DashboardViewState {
+  payload: DashboardPayload | null = null;
+  filter = "all";
+  searchQuery = "";
+  autoRefresh = true;
+  showFinished = true;
+  busy = false;
+  confirmPrune = false;
+  cancel: CancelTaskState = { armed: null, pending: new Set() };
+  notice: Notice | null = null;
 }
 
 export interface DashboardCallbacks {

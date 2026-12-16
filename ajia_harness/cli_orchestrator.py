@@ -160,6 +160,20 @@ def normalize_cancel_reason(reason: object) -> str:
     return reason.strip()
 
 
+def approval_options(body: dict[str, Any], *, approve: bool) -> dict[str, Any]:
+    """Validate optional human approval overrides before forwarding them to the dispatcher."""
+    options = {}
+    if body.get("commit_subject") is not None:
+        if not approve:
+            raise ValueError("只有批准合入时可以覆写 Squash 提交主题")
+        options["commit_subject"] = validate_commit_subject(body["commit_subject"])
+    if "confirm_skip_review" in body:
+        if not approve or type(body["confirm_skip_review"]) is not bool:
+            raise ValueError("confirm_skip_review must be a boolean for approval")
+        options["confirm_skip_review"] = body["confirm_skip_review"]
+    return options
+
+
 def rollback_request_error(
     target_round: object, mode: object, steer_note: object, request_id: object, expected_event_seq: object,
 ) -> str | None:

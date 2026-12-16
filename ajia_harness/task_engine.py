@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
@@ -244,63 +244,36 @@ class TaskRecord:
         self.set_phase("coding" if status == TaskStatus.RUNNING else status.value, time.time())
 
     def to_dict(self, after_seq: int = 0, *, include_events: bool = True) -> dict[str, Any]:
-        """Serialize task record; strictly read-only."""
-        events = [asdict(e) for e in self.events if e.seq > after_seq] if include_events else []
-        result = {
-            "task_id": self.task_id,
-            "label": self.label,
-            "mode": self.mode,
-            "kind": self.kind,
-            "status": self.status.value,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "elapsed_sec": round(self.updated_at - self.created_at, 2),
-            "duration_sec": self.duration_sec,
-            "max_runtime_sec": self.max_runtime_sec,
-            "current_step": self.current_step,
-            "total_steps": self.total_steps,
-            "progress": round(self.progress, 3),
-            "require_approval": self.require_approval,
-            "error": self.error,
-            "approval": asdict(self.approval) if self.approval else None,
-            "approval_history": copy.deepcopy(self.approval_history),
-            "steering_messages": [asdict(s) for s in self.steering_messages],
-            "events": events,
-            "last_event_seq": self.events[-1].seq if self.events else 0,
-            "cli_spec": copy.deepcopy(self.cli_spec),
-            "depends_on": list(self.depends_on),
-            "worktree_path": self.worktree_path,
-            "worktree_branch": self.worktree_branch,
-            "pending_merge": copy.deepcopy(self.pending_merge),
-            "pending_cleanup": copy.deepcopy(self.pending_cleanup),
-            "base_branch": self.base_branch,
-            "base_commit": self.base_commit,
-            "thread_id": self.thread_id,
-            "pid": self.pid,
-            "final_message": self.final_message,
-            "rework_count": self.rework_count,
-            "auto_resume_count": self.auto_resume_count,
-            "ai_review": copy.deepcopy(self.ai_review),
-            "rounds": copy.deepcopy(self.rounds),
-            "live_activity": copy.deepcopy(self.live_activity),
-            "usage": copy.deepcopy(self.usage),
-        }
+        """Return a detached public view. Never inherit new fields from the private snapshot."""
+        public = (
+            "task_id", "label", "mode", "kind", "created_at", "updated_at", "duration_sec", "max_runtime_sec",
+            "current_step", "total_steps", "require_approval", "error", "approval_history", "cli_spec",
+            "depends_on", "worktree_path", "worktree_branch", "pending_merge", "pending_cleanup",
+            "base_branch", "base_commit", "thread_id", "pid", "final_message", "rework_count",
+            "auto_resume_count", "ai_review", "rounds", "live_activity", "usage",
+        )
+        result = {name: copy.deepcopy(getattr(self, name)) for name in public}
+        result.update(
+            status=self.status.value, progress=round(self.progress, 3),
+            elapsed_sec=round(self.updated_at - self.created_at, 2),
+            approval=asdict(self.approval) if self.approval else None,
+            steering_messages=[asdict(s) for s in self.steering_messages],
+            events=[asdict(e) for e in self.events if e.seq > after_seq] if include_events else [],
+            last_event_seq=self.events[-1].seq if self.events else 0,
+        )
         if not include_events:
             result["events_total"] = len(self.events)
-        if self.active_cli_round and self.active_cli_round.get("usage"):
-            result["active_round_usage"] = copy.deepcopy(self.active_cli_round["usage"])
-        if self.active_cli_round and self.active_cli_round.get("prechecks") is not None:
-            result["active_round_prechecks"] = copy.deepcopy(self.active_cli_round["prechecks"])
-        if self.active_cli_round and self.active_cli_round.get("host_verification") is not None:
-            result["active_round_host_verification"] = copy.deepcopy(self.active_cli_round["host_verification"])
-        if self.active_cli_round and self.active_cli_round.get("commit_preflight") is not None:
-            result["active_round_commit_preflight"] = copy.deepcopy(self.active_cli_round["commit_preflight"])
-        if self.active_cli_round and self.active_cli_round.get("stage_finished_at"):
-            result["active_round_stage_finished_at"] = copy.deepcopy(self.active_cli_round["stage_finished_at"])
-        if self.active_cli_round is not None:
-            result["active_round_completion_evidence"] = completion_evidence(self.active_cli_round)
-            if "upstream_handoff" in self.active_cli_round:
-                result["active_round_upstream_handoff"] = copy.deepcopy(self.active_cli_round["upstream_handoff"])
+        active = self.active_cli_round
+        if active is not None:
+            for key in ("usage", "stage_finished_at"):
+                if active.get(key):
+                    result[f"active_round_{key}"] = copy.deepcopy(active[key])
+            for key in ("prechecks", "host_verification", "commit_preflight"):
+                if active.get(key) is not None:
+                    result[f"active_round_{key}"] = copy.deepcopy(active[key])
+            result["active_round_completion_evidence"] = completion_evidence(active)
+            if "upstream_handoff" in active:
+                result["active_round_upstream_handoff"] = copy.deepcopy(active["upstream_handoff"])
         if self.approval and self.kind == "cli_exec" and (self.cli_spec or {}).get("sandbox") == "workspace-write":
             approval = result["approval"]
             if approval["commit_subject"] is None:
@@ -379,7 +352,11 @@ class TaskEngine:
             for task_id, status in raw.get("pruned_dependency_statuses", {}).items()
         }
         self._pruned_dependency_handoffs = raw.get("pruned_dependency_handoffs", {})
+        # Optional fields use TaskRecord's defaults when opening an older snapshot.
+        # Ignore unrecognized keys and rehydrate only the nested records and enum.
+        record_fields = {f.name for f in fields(TaskRecord) if f.init}
         for item in raw.get("tasks", []):
+            values = {key: value for key, value in item.items() if key in record_fields}
             approval_raw = item.get("approval")
             approval = ApprovalRequest(**approval_raw) if approval_raw else None
             steers = [SteeringMessage(**s) for s in item.get("steering_messages", [])]
@@ -387,51 +364,20 @@ class TaskEngine:
             rounds = item.get("rounds")
             active_cli_round = item.get("active_cli_round")
             live_activity = item.get("live_activity")
-            status = TaskStatus(item["status"])
-            rec = TaskRecord(
-                task_id=item["task_id"],
-                label=item["label"],
-                mode=item["mode"],
-                status=status,
-                created_at=item["created_at"],
-                updated_at=item["updated_at"],
-                duration_sec=item["duration_sec"],
-                max_runtime_sec=item["max_runtime_sec"],
-                total_steps=item["total_steps"],
-                current_step=item["current_step"],
-                progress=item["progress"],
-                require_approval=item["require_approval"],
-                approval_step=item.get("approval_step", 2),
-                fail_at_step=item.get("fail_at_step"),
-                error=item.get("error"),
-                approval=approval,
-                approval_history=self._load_approval_history(item.get("approval_history")),
-                steering_messages=steers,
-                events=events,
+            values.update(
+                status=TaskStatus(item["status"]),
+                current_step=item["current_step"], progress=item["progress"], require_approval=item["require_approval"],
+                approval=approval, approval_history=self._load_approval_history(item.get("approval_history")),
+                steering_messages=steers, events=events,
                 next_event_seq=item.get("next_event_seq", len(events) + 1),
                 next_steer_seq=item.get("next_steer_seq", len(steers) + 1),
-                kind=item.get("kind", "mock"),
-                cli_spec=item.get("cli_spec"),
                 depends_on=list(item.get("depends_on", [])),
-                worktree_path=item.get("worktree_path"),
-                worktree_branch=item.get("worktree_branch"),
-                pending_merge=item.get("pending_merge"),
-                pending_cleanup=item.get("pending_cleanup"),
-                base_branch=item.get("base_branch"),
-                base_commit=item.get("base_commit"),
-                thread_id=item.get("thread_id"),
-                pid=item.get("pid"),
-                final_message=item.get("final_message"),
-                ai_review=item.get("ai_review"),
-                rework_count=item.get("rework_count", 0),
-                auto_resume_count=item.get("auto_resume_count", 0),
                 rounds=rounds if isinstance(rounds, list) else [],
                 active_cli_round=active_cli_round if isinstance(active_cli_round, dict) else None,
                 live_activity=live_activity if isinstance(live_activity, dict) else {},
                 usage=item.get("usage") or _task_usage(),
-                origin_conversation_id=item.get("origin_conversation_id"),
-                origin_host_scope=item.get("origin_host_scope"),
             )
+            rec = TaskRecord(**values)
             for existing_round in rec.rounds:
                 if isinstance(existing_round, dict):
                     existing_round.setdefault("usage", _task_usage())

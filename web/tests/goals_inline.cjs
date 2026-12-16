@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { descendants, harness } = require('./dom_harness.cjs');
 
 function mcpHarness(bundle, task, {
-  hostContext = {}, hostCapabilities = {}, dashboardTasks = [task],
+  hostContext = {}, hostCapabilities = {}, hostOrigin, dashboardTasks = [task],
   clipboard, language, storage,
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
   getBrief = () => ({ view: 'brief', task }),
@@ -77,7 +77,7 @@ function mcpHarness(bundle, task, {
   const frames = [];
   Object.assign(context, {
     URL, AbortController, TextDecoder, requestAnimationFrame(callback) { frames.push(callback); },
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
     navigator: { clipboard, language },
     console: { ...console, debug() {} },
   });
@@ -95,7 +95,8 @@ function mcpHarness(bundle, task, {
     app_cancel_task: cancelTask,
     app_set_ui_preferences: setUiPreferences,
   };
-  const receive = message => window.message({ source: window.parent, data: { jsonrpc: '2.0', ...message } });
+  // A detached frame drops delayed replies after removeEventListener.
+  const receive = message => window.message?.({ source: window.parent, origin: hostOrigin, data: { jsonrpc: '2.0', ...message } });
   const notify = (method, params) => receive({ method: `ui/notifications/${method}`, params });
   window.parent = {
     postMessage({ id, method, params }) {
@@ -4406,7 +4407,7 @@ function webHarness(bundle, {
   });
   Object.assign(context, {
     URL, AbortController, requestAnimationFrame() {},
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
     navigator: { clipboard: { writeText: async text => { copied.push(text); } }, language },
     console: { ...console, debug() {} },
     ...(storage ? { localStorage: storage } : {}),
@@ -4719,6 +4720,80 @@ test('Active briefs poll only while visible regardless of host messaging capabil
     assertNoDeliveryControls(app.root);
     assert.deepEqual(app.messages, []);
   }
+});
+
+test('The pane accepts only parent JSON-RPC, reports size and releases its listener', async () => {
+  const origin = 'https://host.test';
+  const app = mcpHarness(bundle, { task_id: 'pane', status: 'completed' }, { hostOrigin: origin });
+  await app.flush();
+  const sent = [];
+  const parent = app.window.parent;
+  parent.postMessage = (message, target) => {
+    assert.equal(target, origin);
+    sent.push(message);
+  };
+  const ping = { jsonrpc: '2.0', method: 'ping', id: 'ping' };
+  app.window.message({ source: {}, origin, data: ping });
+  app.window.message({ source: parent, origin: 'https://changed.test', data: ping });
+  app.window.message({ source: parent, origin, data: { ...ping, jsonrpc: '1.0' } });
+  assert.equal(sent.length, 0);
+  app.window.message({ source: parent, origin, data: ping });
+  assert.equal(sent[0].id, 'ping');
+  assert.deepEqual(Object.keys(sent[0].result), []);
+  app.runFrame();
+  assert.equal(sent[1].method, 'ui/notifications/size-changed');
+  assert.equal(sent[1].params.width, 540);
+  assert.equal(sent[1].params.height, 480);
+  app.teardown();
+  assert.equal(sent[2].id, 23456);
+  assert.equal(app.window.message, undefined);
+});
+
+test('Progress renews only the pending tool deadline, timeout cancels it and ignores a late reply', async () => {
+  const app = mcpHarness(bundle, { task_id: 'slow', status: 'completed' });
+  await app.flush();
+  const sent = [];
+  const parent = app.window.parent;
+  parent.postMessage = message => sent.push(message);
+  const deliver = data => app.window.message({ source: parent, data: { jsonrpc: '2.0', ...data } });
+  await app.afterFallbackDelay();
+  const call = sent.find(m => m.method === 'tools/call');
+  const deadline = () => [...app.timers].find(([, timer]) => timer.ms === 60000);
+  const [start] = deadline();
+  const progress = progressToken => deliver({ method: 'notifications/progress', params: { progressToken, progress: 1 } });
+  progress(9999);
+  assert.equal(deadline()[0], start);
+  progress(call.params._meta.progressToken);
+  assert.notEqual(deadline()[0], start);
+  deadline()[1].fn();
+  await app.flush();
+  assert.equal(deadline(), undefined);
+  assert.equal(sent.at(-1).method, 'notifications/cancelled');
+  assert.equal(sent.at(-1).params.requestId, call.id);
+  const previous = app.root.textContent;
+  deliver({ id: call.id, result: { structuredContent: { tasks: [] } } });
+  await app.flush();
+  assert.equal(app.root.textContent, previous);
+  app.teardown();
+});
+
+test('A host RPC error clears the pending deadline and leaves a working refresh action', async () => {
+  const app = mcpHarness(bundle, { task_id: 'retry-read', status: 'completed', label: 'After retry' });
+  await app.flush();
+  const parent = app.window.parent;
+  const previous = parent.postMessage;
+  parent.postMessage = ({ id }) => app.window.message({
+    source: parent, data: { jsonrpc: '2.0', id, error: { code: -32000, message: 'Host disconnected' } },
+  });
+  await app.afterFallbackDelay();
+  assert.match(app.root.textContent, /Host disconnected/);
+  assert.ok(![...app.timers.values()].some(timer => timer.ms === 60000));
+  parent.postMessage = previous;
+  const refresh = byClass(app.root, 'refresh-action')[0];
+  refresh.fire('click');
+  await app.flush();
+  assert.match(app.root.textContent, /After retry/);
+  app.teardown();
 });
 
 test('Closing a pane stops brief polling without handing off to the conversation', async () => {

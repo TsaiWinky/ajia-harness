@@ -6,11 +6,15 @@ export const logoDataUrl: SvgDataUrl = logo;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-function lineIcon(d: string): SVGSVGElement {
+export function lineIcon(d: string, size?: string, strokeWidth = "1.6"): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-width", strokeWidth);
+  if (size) {
+    svg.setAttribute("width", size);
+    svg.setAttribute("height", size);
+  }
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("fill", "none");

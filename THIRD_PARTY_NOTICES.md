@@ -1,8 +1,10 @@
 # Third-Party Notices
 
-The prebuilt single-file MCP App bundle (`web/mcp_app.html`) distributed with **Ajia Harness** includes the following third-party open-source software packages. Each component remains subject to its own license terms below.
+The current single-file MCP App (`web/mcp_app.html`) has no third-party JavaScript runtime dependencies. The build uses [esbuild](https://github.com/evanw/esbuild/blob/main/LICENSE.md) (MIT).
 
-## Bundled Components
+## Previously bundled components
+
+These notices are retained for earlier builds that bundled the MCP Apps SDK and its dependencies.
 
 | Package | Version | License | Copyright |
 | --- | --- | --- | --- |

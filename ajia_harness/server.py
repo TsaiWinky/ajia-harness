@@ -28,16 +28,18 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from . import __version__ as APP_VERSION
-from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
-from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
+from .cli_spec import cli_roles_payload, cli_task_options
 from .cli_orchestrator import (
-    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks, resolve_cli_spec,
-    rollback_request_error,
+    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks,
+    approval_options, rollback_request_error,
 )
 from .task_engine import CLI_START_ARGUMENTS, StateCommitError, TaskEngine
-from .ui_payload import approval_is_pending, compact_task as _compact_task, task_counts as _task_counts
+from .ui_payload import (
+    PANE_PROTOCOL_VERSION, approval_is_pending, brief_payload, compact_task as _compact_task,
+    dashboard_payload, parsed_task_diff,
+)
 from .ui_preferences import read_ui_preferences, write_ui_preferences
 from .wire_logger import LifecycleLogger, logged_stdio_streams
 
@@ -45,7 +47,6 @@ LOG_DIR = get_log_dir()
 WATCH_STATUSES = ("waiting_for_approval", "completed", "failed", "cancelled")
 INITIAL_WAIT_SEC = 25
 LONG_WAIT_SEC = 150
-PANE_PROTOCOL_VERSION = 2
 APPROVAL_TIMEOUT_FLOOR_SEC = 60
 APPROVAL_TIMEOUT_FALLBACK_SEC = 600
 APPROVAL_TIMEOUT_MAX_SEC = 3600
@@ -390,7 +391,7 @@ def _text_result(
     data: dict[str, Any],
     is_error: bool = False,
     *,
-    structured: dict[str, Any] | None = None,
+    structured: bool = False,
     compact: bool = False,
 ) -> types.CallToolResult:
     text = json.dumps(data, ensure_ascii=False, indent=None if compact else 2,
@@ -399,8 +400,8 @@ def _text_result(
         "content": [types.TextContent(type="text", text=text)],
         "isError": is_error,
     }
-    if structured is not None:
-        kwargs["structured_content"] = structured
+    if structured:
+        kwargs["structured_content"] = data
     return types.CallToolResult(**kwargs)
 
 
@@ -431,537 +432,345 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         f"after_seq=0 and no watch_id. Defaults to {LONG_WAIT_SEC} seconds when a legacy watch_id is supplied, "
         "continuation waits, or custom statuses."
     )
-    tools = [
-        types.Tool(
-            name="get_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description=(
-                "Read task status, approval and recent state changes since after_seq. "
-                "Use detail=full for all incremental events."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "after_seq": {"type": "integer", "default": 0},
-                },
-                "required": ["task_id"],
-            },
-        ),
-        types.Tool(
-            name="accept_cli_task_notice",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
-            ),
-            description=(
-                "Acknowledge an Ajia Harness notice injected into this conversation. Pass the event_id and attempt_id "
-                "from the notice. The trusted host hook supplies the receipt credentials. Read the current task "
-                "state after acceptance."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "event_id": {"type": "string"},
-                    "attempt_id": {"type": "string"},
-                    "origin_conversation_id": {"type": "string", "description": "Reserved for the trusted host hook."},
-                    "notice_receipt_ticket": {"type": "string", "description": "Reserved for the trusted host hook."},
-                },
-                "required": ["event_id", "attempt_id"],
-            },
-        ),
-        types.Tool(
-            name="wait_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description=(
-                "Block until a task enters waiting_for_approval / completed / failed / cancelled "
-                "(or custom statuses), or times out. Use this instead of repeatedly polling "
-                "get_cli_task with scheduled wakeups. "
-                f"{wait_timeout_description} "
-                "Continue with after_seq=last_event_seq after a timeout. "
-                "Returns status, decision and recent state changes. Queries do not acknowledge notices."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "watch_id": {"type": "string", "description": "Legacy pane parameter. The call performs an ordinary read-only wait."},
-                    "timeout_sec": {
-                        "type": ["number", "null"], "minimum": 1, "maximum": 300,
-                        "description": wait_timeout_description,
-                    },
-                    "after_seq": {"type": "integer", "default": 0},
-                    "statuses": {"type": "array", "items": {"type": "string"},
-                                 "default": list(WATCH_STATUSES)},
-                },
-                "required": ["task_id"],
-            },
-        ),
-        types.Tool(
-            name="list_cli_tasks",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description="Read-only list of CLI tasks.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": ["string", "null"],
-                        "enum": ["queued", "running", "waiting_for_approval", "completed", "failed", "cancelled", None],
-                    },
-                },
-            },
-        ),
-        types.Tool(
-            name="cancel_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description="Explicitly cancel a running/queued/waiting task by task_id.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "reason": {"type": "string", "default": "user_requested"},
-                },
-                "required": ["task_id"],
-            },
-        ),
-        types.Tool(
-            name="steer_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=False,
-            ),
-            description="Append a steering instruction verbatim to a specific task_id.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "instruction": {"type": "string"},
-                },
-                "required": ["task_id", "instruction"],
-            },
-        ),
-        types.Tool(
-            name="start_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            description=(
-                "提交由任务引擎管理的异步本地 CLI 编码任务。"
-                "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
-                "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。"
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string", "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands."},
-                    "role": {"type": ["string", "null"], "description": "Optional preset role from agents.json"},
-                    "label": {"type": ["string", "null"], "description": (
-                        "workspace-write 任务最终单笔 squash 提交的单行主题。"
-                        "直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。"
-                    )},
-                    "repo_root": {"type": "string", "default": str(BASE_DIR)},
-                    "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
-                    "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
-                    "model": {"type": ["string", "null"]},
-                    "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
-                    "timeout_sec": {"type": ["integer", "null"], "minimum": 5, "maximum": 1800},
-                    "auto_review": {"type": ["boolean", "null"]},
-                    "review_policy": {"type": ["object", "null"], "properties": {
-                        "auto_merge": {"type": "boolean", "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes)."},
-                    }},
-                    "allowed_paths": {
-                        "type": ["array", "null"],
-                        "items": {"type": "string"},
-                        "description": "Plan/Build contract whitelist of allowed file or directory patterns",
-                    },
-                    "forbidden_paths": {
-                        "type": ["array", "null"],
-                        "items": {"type": "string"},
-                        "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
-                    },
-                    "verify_commands": {
-                        "type": ["array", "null"],
-                        "items": {"anyOf": [
-                            {"type": "string", "minLength": 1},
-                            {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                        ]},
-                        "description": "Plan/Build contract verification commands to run on the host",
-                    },
-                    "depends_on": {"type": "array", "items": {"type": "string"}, "default": [],
-                                   "description": "Direct upstream task IDs. Wait for all to complete before starting."},
-                    "handoff_mode": {"type": "string", "enum": ["summary", "none"],
-                                     "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only."},
-                    "acceptance_criteria": {"type": "array", "items": {"type": "string", "minLength": 1},
-                                            "description": "Acceptance checks for this task, also available as reference to its dependents."},
-                    "origin_conversation_id": {"type": "string", "description": "Reserved for the trusted host hook."},
-                    "origin_binding_ticket": {"type": "string", "description": "Reserved for the trusted host hook."},
-                },
-                "required": ["prompt"],
-            },
-        ),
-        types.Tool(
-            name="rework_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            description=(
-                "Send a waiting_for_approval cli_exec task back to its isolated worktree "
-                "with feedback, preserving thread_id and existing changes. Omit approval_id to use the pending approval."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "feedback": {"type": "string", "minLength": 1, "description": "Specific rework feedback for the CLI worker"},
-                    "approval_id": {"type": ["string", "null"]},
-                },
-                "required": ["task_id", "feedback"],
-            },
-        ),
-        types.Tool(
-            name="resume_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            description=(
-                "Resume a failed or cancelled cli_exec task in-place using its preserved worktree and thread_id "
-                "(e.g. after a timeout), optionally supplying a continuation instruction and larger timeout_sec."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "instruction": {"type": ["string", "null"]},
-                    "timeout_sec": {"type": ["integer", "null"], "minimum": 5, "maximum": 1800},
-                },
-                "required": ["task_id"],
-            },
-        ),
-        types.Tool(
-            name="inspect_cli_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description=(
-                "Read-only inspection of a cli_exec task's bound Git snapshot (full/per-file diff or file contents) "
-                "over MCP without reading cross-workspace worktree files directly."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["diff", "file"], "default": "diff"},
-                    "file_path": {"type": ["string", "null"], "description": "Relative path inside the task snapshot"},
-                    "start_line": {"type": ["integer", "null"], "minimum": 1},
-                    "end_line": {"type": ["integer", "null"], "minimum": 1},
-                    "offset": {"type": "integer", "default": 0, "minimum": 0},
-                    "max_chars": {"type": "integer", "default": 30000, "minimum": 100, "maximum": 100000},
-                },
-                "required": ["task_id"],
-            },
-        ),
-        types.Tool(
-            name="list_cli_roles",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description="列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
-            inputSchema={"type": "object", "properties": {}},
-        ),
-        types.Tool(
-            name="open_harness_ui",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=False,
-            ),
-            title="Ajia Harness",
-            description=(
-                "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App "
-                "(supports side pane aux_pane and global full-page view). "
-                "Opens a view immediately. Use wait_cli_task for read-only progress queries."
-            ),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": ["string", "null"], "description": "Optional task_id to open directly in Brief view"},
-                    "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
-                    "watch": {
-                        "type": "boolean",
-                        "description": "Legacy option to open a compact brief. Use wait_cli_task to follow progress.",
-                    },
-                    "notify_after_merge": {
-                        "type": "boolean",
-                        "description": "Legacy option accepted for compatibility. Notices are routed by the daemon.",
-                    },
-                },
-            },
-            meta=HARNESS_PANE_META,
-        ),
-        types.Tool(
-            name="app_watch_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            description="App-only: read compact task status. Pane notification claims have been retired.",
-            inputSchema={"type": "object", "properties": {
-                "task_id": {"type": "string"}, "watch_id": {"type": "string"},
-                "client_id": {"type": "string", "minLength": 1},
-                "release": {"type": "boolean"},
-            }, "required": ["task_id"]},
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_list_tasks",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            title="App List Tasks",
-            description="App-only: list tasks, status counts, and daemon info for the MCP App UI.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": ["string", "null"],
-                        "enum": ["queued", "running", "waiting_for_approval", "completed", "failed", "cancelled", None],
-                    },
-                },
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_get_task_brief",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            title="App Get Task Brief",
-            description="App-only: fetch compact decision brief for a task without raw large diff payload.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "approval_id": {"type": ["string", "null"]},
-                },
-                "required": ["task_id"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_get_task_diff",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            title="App Get Task Diff",
-            description="App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "file_path": {"type": ["string", "null"]},
-                    "offset": {"type": "integer", "default": 0, "minimum": 0},
-                    "max_chars": {"type": "integer", "default": 50000, "minimum": 100, "maximum": 100000},
-                    "round": {"type": "integer", "minimum": 1},
-                },
-                "required": ["task_id"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_resolve_approval",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            title="App Resolve Approval",
-            description="App-only: human-triggered approve, reject, rework, or continue_review decision from the MCP App UI.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "protocol_version": {"type": "integer", "description": "Required from current MCP Apps. Use 2."},
-                    "task_id": {"type": "string"},
-                    "approval_id": {"type": "string"},
-                    "decision": {"type": "string", "enum": ["approve", "approved", "reject", "rework", "continue_review"]},
-                    "steer_note": {"type": ["string", "null"]},
-                    "commit_subject": {"type": ["string", "null"], "description": "人工批准合入时可选的单行 Squash 提交主题"},
-                    "confirm_skip_review": {"type": "boolean", "description": "人工二次确认跳过剩余验证与审查"},
-                },
-                "required": ["task_id", "approval_id", "decision"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_rollback_round",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            title="App Rollback Round",
-            description="App-only: restore a CLI round checkpoint for rework or a new human approval.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "protocol_version": {"type": "integer", "description": "Required from current MCP Apps. Use 2."},
-                    "task_id": {"type": "string"},
-                    "target_round": {"type": "integer", "minimum": 1},
-                    "mode": {"type": "string", "enum": ["rework", "prepare_approval"]},
-                    "steer_note": {"type": ["string", "null"]},
-                    "request_id": {"type": ["string", "null"], "minLength": 1,
-                                   "description": "Stable ID for retries, 1–128 characters after trimming."},
-                    "expected_event_seq": {"type": ["integer", "null"], "minimum": 0},
-                },
-                "required": ["task_id", "target_round", "mode"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_prune_tasks",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            title="App Prune Tasks",
-            description="App-only: prune terminal tasks and clean up their worktrees.",
-            inputSchema={"type": "object", "properties": {}},
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_cancel_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=True,
-                idempotentHint=False,
-                openWorldHint=False,
-            ),
-            title="App Stop and Cancel Task",
-            description="App-only: human-triggered cancellation that preserves the task's worktree.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "reason": {"type": ["string", "null"]},
-                },
-                "required": ["task_id"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_retry_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            title="App Retry Task",
-            description="App-only: retry a failed or cancelled CLI task in a fresh worktree.",
-            inputSchema={
-                "type": "object",
-                "properties": {"task_id": {"type": "string"}},
-                "required": ["task_id"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_resume_task",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=False,
-                openWorldHint=True,
-            ),
-            title="App Resume Task",
-            description="App-only: resume a failed or cancelled CLI task in its preserved worktree.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                    "instruction": {"type": ["string", "null"]},
-                },
-                "required": ["task_id"],
-            },
-            meta=APP_ONLY_META,
-        ),
-        types.Tool(
-            name="app_set_ui_preferences",
-            annotations=types.ToolAnnotations(
-                readOnlyHint=False,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ),
-            title="App Set UI Preferences",
-            description="App-only: persist console UI preferences such as display language.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "locale": {"type": "string", "enum": ["zh", "en"]},
-                },
-                "required": ["locale"],
-            },
-            meta=APP_ONLY_META,
-        ),
-    ]
-    for tool in tools:
-        if tool.name in MODEL_SUMMARY_TOOLS:
-            tool.input_schema["properties"]["detail"] = {
+
+    def tool(
+        name: str, description: str, properties: dict, required: tuple[str, ...] = (), *,
+        read_only: bool = False, destructive: bool = False, idempotent: bool = False,
+        open_world: bool = False, title: str | None = None,
+    ) -> types.Tool:
+        if name in MODEL_SUMMARY_TOOLS:
+            properties["detail"] = {
                 "type": "string", "enum": ["summary", "full"], "default": "summary",
                 "description": "Defaults to a compact summary. Use full for the original unabridged response.",
             }
+        schema = {"type": "object", "properties": properties}
+        if required:
+            schema["required"] = list(required)
+        meta = HARNESS_PANE_META if name == "open_harness_ui" else APP_ONLY_META if name in APP_ONLY_TOOLS else None
+        return types.Tool(
+            name=name, title=title, description=description, inputSchema=schema, meta=meta,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=read_only, destructiveHint=destructive,
+                idempotentHint=idempotent, openWorldHint=open_world,
+            ),
+        )
+
+    string = {"type": "string"}
+    nullable_string = {"type": ["string", "null"]}
+    nonempty = {"type": "string", "minLength": 1}
+    hook_field = {**string, "description": "Reserved for the trusted host hook."}
+    after_seq = {"type": "integer", "default": 0}
+    timeout = {"type": ["integer", "null"], "minimum": 5, "maximum": 1800}
+    status = {
+        **nullable_string,
+        "enum": ["queued", "running", "waiting_for_approval", "completed", "failed", "cancelled", None],
+    }
+    offset = {"type": "integer", "default": 0, "minimum": 0}
+    char_limit = {"type": "integer", "minimum": 100, "maximum": 100000}
+    protocol = {"type": "integer", "description": "Required from current MCP Apps. Use 2."}
+    tools = [
+        tool(
+            "get_cli_task",
+            "Read task status, approval and recent state changes since after_seq. Use detail=full for all "
+            "incremental events.",
+            {"task_id": string, "after_seq": after_seq}, ("task_id",),
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "accept_cli_task_notice",
+            "Acknowledge an Ajia Harness notice injected into this conversation. Pass the event_id and "
+            "attempt_id from the notice. The trusted host hook supplies the receipt credentials. Read the "
+            "current task state after acceptance.",
+            {
+                "event_id": string,
+                "attempt_id": string,
+                "origin_conversation_id": hook_field,
+                "notice_receipt_ticket": hook_field,
+            }, ("event_id", "attempt_id"),
+            idempotent=True,
+        ),
+        tool(
+            "wait_cli_task",
+            "Block until a task enters waiting_for_approval / completed / failed / cancelled "
+            "(or custom statuses), or times out. Use this instead of repeatedly polling "
+            "get_cli_task with scheduled wakeups. "
+            f"{wait_timeout_description} "
+            "Continue with after_seq=last_event_seq after a timeout. "
+            "Returns status, decision and recent state changes. Queries do not acknowledge notices.",
+            {
+                "task_id": string,
+                "watch_id": {
+                    "type": "string",
+                    "description": "Legacy pane parameter. The call performs an ordinary read-only wait.",
+                },
+                "timeout_sec": {
+                    "type": ["number", "null"],
+                    "minimum": 1,
+                    "maximum": 300,
+                    "description": wait_timeout_description,
+                },
+                "after_seq": after_seq,
+                "statuses": {"type": "array", "items": string, "default": list(WATCH_STATUSES)},
+            }, ("task_id",),
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "list_cli_tasks",
+            "Read-only list of CLI tasks.",
+            {"status": status},
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "cancel_cli_task",
+            "Explicitly cancel a running/queued/waiting task by task_id.",
+            {"task_id": string, "reason": {"type": "string", "default": "user_requested"}}, ("task_id",),
+            destructive=True, idempotent=True,
+        ),
+        tool(
+            "steer_cli_task",
+            "Append a steering instruction verbatim to a specific task_id.",
+            {"task_id": string, "instruction": string}, ("task_id", "instruction"),
+        ),
+        tool(
+            "start_cli_task",
+            "提交由任务引擎管理的异步本地 CLI 编码任务。"
+            "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
+            "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。",
+            {
+                "prompt": {
+                    "type": "string",
+                    "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands.",
+                },
+                "role": {
+                    "type": ["string", "null"],
+                    "description": "Optional preset role from agents.json",
+                },
+                "label": {
+                    "type": ["string", "null"],
+                    "description": "workspace-write 任务最终单笔 squash 提交的单行主题。直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。",
+                },
+                "repo_root": {"type": "string", "default": str(BASE_DIR)},
+                "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
+                "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
+                "model": nullable_string,
+                "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
+                "timeout_sec": timeout,
+                "auto_review": {"type": ["boolean", "null"]},
+                "review_policy": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "auto_merge": {
+                            "type": "boolean",
+                            "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes).",
+                        },
+                    },
+                },
+                "allowed_paths": {
+                    "type": ["array", "null"],
+                    "items": string,
+                    "description": "Plan/Build contract whitelist of allowed file or directory patterns",
+                },
+                "forbidden_paths": {
+                    "type": ["array", "null"],
+                    "items": string,
+                    "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
+                },
+                "verify_commands": {
+                    "type": ["array", "null"],
+                    "items": {"anyOf": [nonempty, {"type": "array", "minItems": 1, "items": nonempty}]},
+                    "description": "Plan/Build contract verification commands to run on the host",
+                },
+                "depends_on": {
+                    "type": "array",
+                    "items": string,
+                    "default": [],
+                    "description": "Direct upstream task IDs. Wait for all to complete before starting.",
+                },
+                "handoff_mode": {
+                    "type": "string",
+                    "enum": ["summary", "none"],
+                    "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only.",
+                },
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": nonempty,
+                    "description": "Acceptance checks for this task, also available as reference to its dependents.",
+                },
+                "origin_conversation_id": hook_field,
+                "origin_binding_ticket": hook_field,
+            }, ("prompt",),
+            open_world=True,
+        ),
+        tool(
+            "rework_cli_task",
+            "Send a waiting_for_approval cli_exec task back to its isolated worktree with feedback, preserving "
+            "thread_id and existing changes. Omit approval_id to use the pending approval.",
+            {
+                "task_id": string,
+                "feedback": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Specific rework feedback for the CLI worker",
+                },
+                "approval_id": nullable_string,
+            }, ("task_id", "feedback"),
+            open_world=True,
+        ),
+        tool(
+            "resume_cli_task",
+            "Resume a failed or cancelled cli_exec task in-place using its preserved worktree and thread_id "
+            "(e.g. after a timeout), optionally supplying a continuation instruction and larger timeout_sec.",
+            {"task_id": string, "instruction": nullable_string, "timeout_sec": timeout}, ("task_id",),
+            open_world=True,
+        ),
+        tool(
+            "inspect_cli_task",
+            "Read-only inspection of a cli_exec task's bound Git snapshot (full/per-file diff or file contents) "
+            "over MCP without reading cross-workspace worktree files directly.",
+            {
+                "task_id": string,
+                "mode": {"type": "string", "enum": ["diff", "file"], "default": "diff"},
+                "file_path": {
+                    "type": ["string", "null"],
+                    "description": "Relative path inside the task snapshot",
+                },
+                "start_line": {"type": ["integer", "null"], "minimum": 1},
+                "end_line": {"type": ["integer", "null"], "minimum": 1},
+                "offset": offset,
+                "max_chars": {**char_limit, "default": 30000},
+            }, ("task_id",),
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "list_cli_roles",
+            "列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
+            {},
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "open_harness_ui",
+            "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App (supports side pane "
+            "aux_pane and global full-page view). Opens a view immediately. Use wait_cli_task for read-only "
+            "progress queries.",
+            {
+                "task_id": {
+                    "type": ["string", "null"],
+                    "description": "Optional task_id to open directly in Brief view",
+                },
+                "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
+                "watch": {
+                    "type": "boolean",
+                    "description": "Legacy option to open a compact brief. Use wait_cli_task to follow progress.",
+                },
+                "notify_after_merge": {
+                    "type": "boolean",
+                    "description": "Legacy option accepted for compatibility. Notices are routed by the daemon.",
+                },
+            },
+            title="Ajia Harness",
+        ),
+        tool(
+            "app_watch_task",
+            "App-only: read compact task status. Pane notification claims have been retired.",
+            {
+                "task_id": string,
+                "watch_id": string,
+                "client_id": nonempty,
+                "release": {"type": "boolean"},
+            }, ("task_id",),
+            read_only=True, idempotent=True,
+        ),
+        tool(
+            "app_list_tasks",
+            "App-only: list tasks, status counts, and daemon info for the MCP App UI.",
+            {"status": status},
+            read_only=True, idempotent=True, title="App List Tasks",
+        ),
+        tool(
+            "app_get_task_brief",
+            "App-only: fetch compact decision brief for a task without raw large diff payload.",
+            {"task_id": string, "approval_id": nullable_string}, ("task_id",),
+            read_only=True, idempotent=True, title="App Get Task Brief",
+        ),
+        tool(
+            "app_get_task_diff",
+            "App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
+            {
+                "task_id": string,
+                "file_path": nullable_string,
+                "offset": offset,
+                "max_chars": {**char_limit, "default": 50000},
+                "round": {"type": "integer", "minimum": 1},
+            }, ("task_id",),
+            read_only=True, idempotent=True, title="App Get Task Diff",
+        ),
+        tool(
+            "app_resolve_approval",
+            "App-only: human-triggered approve, reject, rework, or continue_review decision from the MCP App "
+            "UI.",
+            {
+                "protocol_version": protocol,
+                "task_id": string,
+                "approval_id": string,
+                "decision": {
+                    "type": "string",
+                    "enum": ["approve", "approved", "reject", "rework", "continue_review"],
+                },
+                "steer_note": nullable_string,
+                "commit_subject": {"type": ["string", "null"], "description": "人工批准合入时可选的单行 Squash 提交主题"},
+                "confirm_skip_review": {"type": "boolean", "description": "人工二次确认跳过剩余验证与审查"},
+            }, ("task_id", "approval_id", "decision"),
+            destructive=True, open_world=True, title="App Resolve Approval",
+        ),
+        tool(
+            "app_rollback_round",
+            "App-only: restore a CLI round checkpoint for rework or a new human approval.",
+            {
+                "protocol_version": protocol,
+                "task_id": string,
+                "target_round": {"type": "integer", "minimum": 1},
+                "mode": {"type": "string", "enum": ["rework", "prepare_approval"]},
+                "steer_note": nullable_string,
+                "request_id": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "description": "Stable ID for retries, 1–128 characters after trimming.",
+                },
+                "expected_event_seq": {"type": ["integer", "null"], "minimum": 0},
+            }, ("task_id", "target_round", "mode"),
+            destructive=True, open_world=True, title="App Rollback Round",
+        ),
+        tool(
+            "app_prune_tasks",
+            "App-only: prune terminal tasks and clean up their worktrees.",
+            {},
+            destructive=True, idempotent=True, title="App Prune Tasks",
+        ),
+        tool(
+            "app_cancel_task",
+            "App-only: human-triggered cancellation that preserves the task's worktree.",
+            {"task_id": string, "reason": nullable_string}, ("task_id",),
+            destructive=True, title="App Stop and Cancel Task",
+        ),
+        tool(
+            "app_retry_task",
+            "App-only: retry a failed or cancelled CLI task in a fresh worktree.",
+            {"task_id": string}, ("task_id",),
+            open_world=True, title="App Retry Task",
+        ),
+        tool(
+            "app_resume_task",
+            "App-only: resume a failed or cancelled CLI task in its preserved worktree.",
+            {"task_id": string, "instruction": nullable_string}, ("task_id",),
+            open_world=True, title="App Resume Task",
+        ),
+        tool(
+            "app_set_ui_preferences",
+            "App-only: persist console UI preferences such as display language.",
+            {"locale": {"type": "string", "enum": ["zh", "en"]}}, ("locale",),
+            idempotent=True, title="App Set UI Preferences",
+        ),
+    ]
     if cli_only:
         return [t for t in tools if t.name not in CLI_ONLY_EXCLUDED_TOOLS]
     return tools
@@ -987,10 +796,18 @@ async def run_server(
     engine: TaskEngine | None = TaskEngine(mode="mode_a_inproc") if mode == "a" else None
     dispatcher: CliTaskDispatcher | None = CliTaskDispatcher(engine=engine) if engine is not None else None
 
+    mode_tag = "a_inproc" if engine is not None else "b_adapter"
+
+    async def daemon_request(
+        path: str, body: dict[str, Any] | None = None, **options: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        method = "GET" if body is None else "POST"
+        request = partial(_http_json, method, f"{daemon_url}{path}", body, **options)
+        return await anyio.to_thread.run_sync(request)
+
     async def task_status(tid: str) -> tuple[int, dict[str, Any]]:
         if engine is None:
-            return await anyio.to_thread.run_sync(
-                _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/status")
+            return await daemon_request(f"/tasks/{quote(tid, safe='')}/status")
         state = engine.get_task_status(tid)
         return (200, state) if state else (404, {"error": "Task not found"})
 
@@ -1020,10 +837,7 @@ async def run_server(
                 logger.log_lifecycle(
                     "daemon_auto_start", ok=started, daemon_url=daemon_url, conflict=conflict
                 )
-            try:
-                yield {"mode": mode}
-            finally:
-                pass
+            yield {"mode": mode}
 
     async def on_list_tools(
         _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None
@@ -1084,11 +898,10 @@ async def run_server(
                 return _text_result({"error": "A notice and trusted Hook receipt credentials are required."}, is_error=True)
             payload = {key: args[key] for key in fields}
             payload["conversation_id"] = payload.pop("origin_conversation_id")
-            code, body = await anyio.to_thread.run_sync(partial(
-                _http_json, "POST", f"{daemon_url}/internal/outbox/accept-notice", payload, timeout=3.0,
-                _allow_auto_start=False,
-            ))
-            return _text_result(body, is_error=code >= 400, structured=body)
+            code, body = await daemon_request(
+                "/internal/outbox/accept-notice", payload, timeout=3.0, _allow_auto_start=False,
+            )
+            return _text_result(body, is_error=code >= 400, structured=True)
 
         if name == "wait_cli_task":
             tid = str(args["task_id"])
@@ -1114,20 +927,24 @@ async def run_server(
                 query = urlencode({
                     "after_seq": after_seq, "wait_sec": wait_sec, "statuses": ",".join(statuses), "include_worktree": 1,
                 })
-                code, body = await anyio.to_thread.run_sync(partial(
-                    _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?{query}",
-                    timeout=max(15.0, wait_sec + 15.0),
-                ))
-            mode_tag = "a_inproc" if engine is not None else "b_adapter"
+                code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}?{query}", timeout=wait_sec + 15)
             return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
 
-        if name in {"open_harness_ui", *APP_ONLY_TOOLS}:
-            mode_tag = "a_inproc" if engine is not None else "b_adapter"
+        if name == "open_harness_ui" or name in APP_ONLY_TOOLS:
+            def app_error(message: str) -> types.CallToolResult:
+                payload = {"mode": mode_tag, "ok": False, "error": message}
+                return _text_result(payload, is_error=True, structured=True)
+
+            def task_response(code: int, body: dict[str, Any]) -> types.CallToolResult:
+                payload = {"mode": mode_tag, **body}
+                if code < 400 and isinstance(body.get("task"), dict):
+                    payload["task"] = _compact_task(body["task"])
+                return _text_result(payload, is_error=code >= 400, structured=True)
+
             if name in {"app_resolve_approval", "app_rollback_round"} and (
                 type(args.get("protocol_version")) is not int or args["protocol_version"] != PANE_PROTOCOL_VERSION
             ):
-                payload = {"mode": mode_tag, "ok": False, "error": "请刷新 Ajia Harness 侧边栏后重试。"}
-                return _text_result(payload, is_error=True, structured=payload)
+                return app_error("请刷新 Ajia Harness 侧边栏后重试。")
 
             def daemon_error_payload(view: str, code: int, body: dict[str, Any]) -> dict[str, Any]:
                 return {
@@ -1140,78 +957,41 @@ async def run_server(
 
             async def _fetch_dashboard(status_filter: str | None = None) -> tuple[int, dict[str, Any]]:
                 if engine is not None:
-                    all_tasks = engine.list_tasks(include_events=False)
-                    filtered = [t for t in all_tasks if status_filter is None or t.get("status") == status_filter]
-                    return 200, {
-                        "view": "dashboard",
-                        "mode": mode_tag,
-                        "daemon": {"pid": os.getpid(), "base_url": None, "uptime_sec": 0.0},
-                        "counts": _task_counts(all_tasks),
-                        "tasks": [_compact_task(t, include_events=False) for t in filtered],
-                        "ui_preferences": read_ui_preferences(),
-                    }
+                    daemon = {"pid": os.getpid(), "base_url": None, "uptime_sec": 0.0}
+                    return 200, dashboard_payload(
+                        engine.list_tasks(include_events=False), mode_tag, daemon, read_ui_preferences(), status=status_filter,
+                    )
                 qs = f"?status={quote(status_filter, safe='')}" if status_filter else ""
-                code_d, body_d = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/api/tasks{qs}")
-                if code_d >= 400:
-                    return code_d, daemon_error_payload("dashboard", code_d, body_d)
-                return 200, {
-                    "view": "dashboard",
-                    "mode": mode_tag,
-                    "daemon": body_d.get("daemon"),
-                    "counts": body_d.get("counts") or _task_counts(body_d.get("tasks") or []),
-                    "tasks": [_compact_task(t, include_events=False) for t in (body_d.get("tasks") or [])],
-                    "ui_preferences": body_d.get("ui_preferences") if isinstance(body_d.get("ui_preferences"), dict) else {},
-                }
+                code, data = await daemon_request(f"/api/tasks{qs}")
+                if code >= 400:
+                    return code, daemon_error_payload("dashboard", code, data)
+                return 200, dashboard_payload(
+                    data.get("tasks") or [], mode_tag, data.get("daemon"), data.get("ui_preferences"),
+                    counts=data.get("counts"),
+                )
 
             async def _fetch_brief(tid: str, aid: str | None = None) -> tuple[int, dict[str, Any]]:
                 if engine is not None:
-                    rec = engine.get_task(tid)
-                    if not rec:
+                    task = engine.get_task(tid)
+                    if not task:
                         return 404, {"error": f"Task not found: {tid}"}
-                    compact_t = _compact_task(rec)
-                    apr = compact_t.get("approval")
-                    # A list click can race a decision. Read the latest brief, as in Mode B.
-                    # Writes still require the exact approval ID shown in this brief.
-                    return 200, {
-                        "view": "brief",
-                        "mode": mode_tag,
-                        "task": compact_t,
-                        "approval": apr,
-                        "has_diff": bool(apr and apr.get("has_diff")),
-                        "ui_preferences": read_ui_preferences(),
-                    }
+                    return 200, brief_payload(task, mode_tag, read_ui_preferences())
+
+                # A click can race a decision. A stale approval ID falls back to the current task for reads only.
                 if aid:
                     q = urlencode({"task_id": tid, "approval_id": aid, "include_diff": "0"})
-                    code_b, body_b = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/api/approve?{q}")
-                    if code_b == 200 and isinstance(body_b.get("task"), dict):
-                        compact_t = _compact_task(body_b["task"])
-                        return 200, {
-                            "view": "brief",
-                            "mode": mode_tag,
-                            "task": compact_t,
-                            "approval": compact_t.get("approval"),
-                            "has_diff": bool(body_b.get("has_diff") or (compact_t.get("approval") or {}).get("has_diff")),
-                            "daemon_url": daemon_url,
-                            "ui_preferences": body_b.get("ui_preferences") if isinstance(body_b.get("ui_preferences"), dict) else {},
-                        }
-                    if code_b != 400:
-                        return code_b, daemon_error_payload("brief", code_b, body_b)
-                code_t, body_t = await anyio.to_thread.run_sync(
-                    _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?include_worktree=1&include_ui_preferences=1"
+                    code, data = await daemon_request(f"/api/approve?{q}")
+                if not aid or code == 400:
+                    code, data = await daemon_request(
+                        f"/tasks/{quote(tid, safe='')}?include_worktree=1&include_ui_preferences=1"
+                    )
+                if code >= 400:
+                    return code, daemon_error_payload("brief", code, data)
+                if not isinstance(data.get("task"), dict):
+                    return 502, daemon_error_payload("brief", 502, {"error": "Invalid task response"})
+                return 200, brief_payload(
+                    data["task"], mode_tag, data.get("ui_preferences"), daemon_url, has_diff=bool(data.get("has_diff")),
                 )
-                if code_t >= 400:
-                    return code_t, daemon_error_payload("brief", code_t, body_t)
-                compact_t = _compact_task(body_t["task"])
-                apr = compact_t.get("approval")
-                return 200, {
-                    "view": "brief",
-                    "mode": mode_tag,
-                    "task": compact_t,
-                    "approval": apr,
-                    "has_diff": bool(apr and apr.get("has_diff")),
-                    "daemon_url": daemon_url,
-                    "ui_preferences": body_t.get("ui_preferences") if isinstance(body_t.get("ui_preferences"), dict) else {},
-                }
 
             if name == "open_harness_ui":
                 tid_opt = args.get("task_id")
@@ -1257,15 +1037,15 @@ async def run_server(
                 tid = str(args["task_id"])
                 code_w, status = await task_status(tid)
                 body_w = {**status, "accepted": False}
-                return _text_result(body_w, is_error=code_w >= 400, structured=body_w)
+                return _text_result(body_w, is_error=code_w >= 400, structured=True)
 
             if name == "app_list_tasks":
                 code_l, payload_l = await _fetch_dashboard(args.get("status"))
-                return _text_result(payload_l, is_error=code_l >= 400, structured=payload_l)
+                return _text_result(payload_l, is_error=code_l >= 400, structured=True)
 
             if name == "app_get_task_brief":
                 code_b, payload_b = await _fetch_brief(str(args["task_id"]), args.get("approval_id"))
-                return _text_result(payload_b, is_error=code_b >= 400, structured=payload_b)
+                return _text_result(payload_b, is_error=code_b >= 400, structured=True)
 
             if name == "app_get_task_diff":
                 tid = str(args["task_id"])
@@ -1277,47 +1057,17 @@ async def run_server(
                     rec = engine.get_task(tid)
                     if not rec:
                         err = {"mode": mode_tag, "error": f"Task not found: {tid}"}
-                        return _text_result(err, is_error=True, structured=err)
-                    ok_i, res_i = WorktreeManager.inspect_task_content(
-                        rec, mode="diff", file_path=file_path, offset=offset, max_chars=max_chars, round_num=round_num,
-                    )
-                    if ok_i and isinstance(res_i, dict):
-                        payload_d = {
-                            "mode": mode_tag,
-                            **res_i,
-                            "parsed_diff": parse_unified_diff(
-                                res_i.get("diff") or "",
-                                [file_path] if file_path else res_i.get("changed_files"),
-                            ),
-                        }
-                        return _text_result(payload_d, structured=payload_d)
-                    apr = rec.get("approval") or {}
-                    if round_num is None and apr.get("diff_preview") is not None:
-                        payload_d = {
-                            "mode": mode_tag,
-                            "task_id": tid,
-                            **read_approval_diff_preview(
-                                apr["diff_preview"] or "", apr.get("changed_files") or [], file_path, offset, max_chars,
-                            ),
-                        }
-                        return _text_result(payload_d, structured=payload_d)
-                    err = {"mode": mode_tag, "error": res_i}
-                    return _text_result(err, is_error=True, structured=err)
-                q_params: dict[str, Any] = {
-                    "mode": "diff",
-                    "parsed": "1",
-                    "offset": offset,
-                    "max_chars": max_chars,
-                }
-                if file_path:
-                    q_params["file_path"] = str(file_path)
-                if round_num is not None:
-                    q_params["round"] = round_num
-                code_d, body_d = await anyio.to_thread.run_sync(
-                    _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/inspect?{urlencode(q_params)}"
-                )
-                payload_d = {"mode": mode_tag, **body_d}
-                return _text_result(payload_d, is_error=code_d >= 400, structured=payload_d)
+                        return _text_result(err, is_error=True, structured=True)
+                    ok, data = parsed_task_diff(rec, file_path, offset, max_chars, round_num)
+                else:
+                    query = {"mode": "diff", "parsed": "1", "offset": offset, "max_chars": max_chars}
+                    if file_path:
+                        query["file_path"] = str(file_path)
+                    if round_num is not None:
+                        query["round"] = round_num
+                    code, data = await daemon_request(f"/tasks/{quote(tid, safe='')}/inspect?{urlencode(query)}")
+                    ok = code < 400
+                return _text_result({"mode": mode_tag, **data}, is_error=not ok, structured=True)
 
             if name == "app_resolve_approval":
                 tid = str(args["task_id"])
@@ -1326,23 +1076,11 @@ async def run_server(
                 steer_note = args.get("steer_note")
                 approve = decision in {"approve", "approved"}
                 if not approve and decision not in {"reject", "rework", "continue_review"}:
-                    err = {"mode": mode_tag, "ok": False, "error": f"Invalid decision: {decision}"}
-                    return _text_result(err, is_error=True, structured=err)
-                subject_args = {}
-                if args.get("commit_subject") is not None:
-                    try:
-                        if not approve:
-                            raise ValueError("只有批准合入时可以覆写 Squash 提交主题")
-                        subject_args["commit_subject"] = validate_commit_subject(args["commit_subject"])
-                    except ValueError as exc:
-                        err = {"mode": mode_tag, "ok": False, "error": str(exc)}
-                        return _text_result(err, is_error=True, structured=err)
-                if "confirm_skip_review" in args:
-                    confirmed = args["confirm_skip_review"]
-                    if not approve or type(confirmed) is not bool:
-                        err = {"mode": mode_tag, "ok": False, "error": "confirm_skip_review must be a boolean for approval"}
-                        return _text_result(err, is_error=True, structured=err)
-                    subject_args["confirm_skip_review"] = confirmed
+                    return app_error(f"Invalid decision: {decision}")
+                try:
+                    subject_args = approval_options(args, approve=approve)
+                except ValueError as exc:
+                    return app_error(str(exc))
                 if engine is not None:
                     assert dispatcher is not None
                     ok_r, res_r = await anyio.to_thread.run_sync(partial(
@@ -1357,10 +1095,8 @@ async def run_server(
                     ))
                     if ok_r:
                         dispatcher.poll_and_dispatch()
-                        payload_r = {"mode": mode_tag, "ok": True, "task": _compact_task(res_r)}
-                        return _text_result(payload_r, structured=payload_r)
-                    err = {"mode": mode_tag, "ok": False, "error": str(res_r)}
-                    return _text_result(err, is_error=True, structured=err)
+                        return task_response(200, {"ok": True, "task": res_r})
+                    return app_error(str(res_r))
                 request = partial(
                     _http_json,
                     "POST",
@@ -1380,10 +1116,7 @@ async def run_server(
                     code_r, body_r = await _approval_with_progress(ctx, progress_token, request)
                 else:
                     code_r, body_r = await anyio.to_thread.run_sync(request)
-                if code_r < 400 and isinstance(body_r.get("task"), dict):
-                    body_r = {**body_r, "task": _compact_task(body_r["task"])}
-                payload_r = {"mode": mode_tag, **body_r}
-                return _text_result(payload_r, is_error=code_r >= 400, structured=payload_r)
+                return task_response(code_r, body_r)
 
             if name == "app_rollback_round":
                 tid = args.get("task_id")
@@ -1395,8 +1128,7 @@ async def run_server(
                 else:
                     error = rollback_request_error(target_round, rollback_mode, steer_note, request_id, expected_seq)
                 if error:
-                    payload = {"mode": mode_tag, "ok": False, "error": error}
-                    return _text_result(payload, is_error=True, structured=payload)
+                    return app_error(error)
 
                 source = "mcp_app_ui"
                 if engine is not None:
@@ -1408,31 +1140,25 @@ async def run_server(
                     ))
                     code, body = (200, {"ok": True, "task": result}) if ok else (400, {"ok": False, "error": result})
                 else:
-                    code, body = await anyio.to_thread.run_sync(partial(
-                        _http_json, "POST", f"{daemon_url}/api/tasks/{quote(tid, safe='')}/rollback",
-                        {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note, "source": source,
-                         "protocol_version": PANE_PROTOCOL_VERSION,
+                    code, body = await daemon_request(
+                        f"/api/tasks/{quote(tid, safe='')}/rollback",
+                        {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note,
+                         "source": source, "protocol_version": PANE_PROTOCOL_VERSION,
                          "request_id": request_id, "expected_event_seq": expected_seq},
-                        timeout=120.0,
-                        headers=_approval_headers(),
-                    ))
-                if code < 400 and isinstance(body.get("task"), dict):
-                    body = {**body, "task": _compact_task(body["task"])}
-                payload = {"mode": mode_tag, **body}
-                return _text_result(payload, is_error=code >= 400, structured=payload)
+                        timeout=120.0, headers=_approval_headers(),
+                    )
+                return task_response(code, body)
 
             if name == "app_prune_tasks":
                 if engine is not None:
                     assert dispatcher is not None
                     pruned = await anyio.to_thread.run_sync(prune_terminal_tasks, engine, dispatcher)
                     payload_p = {"mode": mode_tag, "ok": True, "pruned_count": len(pruned)}
-                    return _text_result(payload_p, structured=payload_p)
-                code_p, body_p = await anyio.to_thread.run_sync(partial(
-                    _http_json, "POST", f"{daemon_url}/tasks/prune", {}, headers=_approval_headers(),
-                ))
+                    return _text_result(payload_p, structured=True)
+                code_p, body_p = await daemon_request("/tasks/prune", {}, headers=_approval_headers())
                 pruned_list = body_p.get("pruned") if isinstance(body_p.get("pruned"), list) else []
                 payload_p = {"mode": mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
-                return _text_result(payload_p, is_error=code_p >= 400, structured=payload_p)
+                return _text_result(payload_p, is_error=code_p >= 400, structured=True)
 
             if name == "app_cancel_task":
                 tid = args.get("task_id")
@@ -1441,8 +1167,7 @@ async def run_server(
                         raise ValueError("task_id must be a non-empty string")
                     reason = normalize_cancel_reason(args.get("reason"))
                 except ValueError as exc:
-                    payload = {"mode": mode_tag, "ok": False, "error": str(exc)}
-                    return _text_result(payload, is_error=True, structured=payload)
+                    return app_error(str(exc))
 
                 if engine is not None:
                     assert dispatcher is not None
@@ -1454,78 +1179,42 @@ async def run_server(
                         ok, result = False, "Task state could not be committed"
                     body = {"task": result} if ok else {"error": result}
                 else:
-                    code, body = await anyio.to_thread.run_sync(
-                        _http_json, "POST", f"{daemon_url}/tasks/{quote(tid, safe='')}/cancel", {"reason": reason},
-                    )
+                    code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}/cancel", {"reason": reason})
                     ok = code < 400
-                if ok and isinstance(body.get("task"), dict):
-                    body = {**body, "task": _compact_task(body["task"])}
-                payload = {**body, "mode": mode_tag, "ok": ok}
-                return _text_result(payload, is_error=not ok, structured=payload)
+                return task_response(200 if ok else 400, {**body, "mode": mode_tag, "ok": ok})
 
-            if name == "app_retry_task":
+            if name in {"app_retry_task", "app_resume_task"}:
                 tid = str(args["task_id"])
+                retry = name == "app_retry_task"
+                options = {} if retry else {"instruction": args.get("instruction"), "source": "mcp_app_ui"}
                 if engine is not None:
                     assert dispatcher is not None
-                    ok_rt, res_rt = engine.retry_cli_task(tid)
-                    if ok_rt:
-                        dispatcher.poll_and_dispatch()
-                        payload_rt = {"mode": mode_tag, "ok": True, "task": _compact_task(res_rt)}
-                        return _text_result(payload_rt, structured=payload_rt)
-                    err = {"mode": mode_tag, "ok": False, "error": str(res_rt)}
-                    return _text_result(err, is_error=True, structured=err)
-                code_rt, body_rt = await anyio.to_thread.run_sync(
-                    _http_json, "POST", f"{daemon_url}/tasks/{quote(tid, safe='')}/retry", {}
-                )
-                if code_rt < 400 and isinstance(body_rt.get("task"), dict):
-                    body_rt = {**body_rt, "task": _compact_task(body_rt["task"])}
-                payload_rt = {"mode": mode_tag, "ok": code_rt < 400, **body_rt}
-                return _text_result(payload_rt, is_error=code_rt >= 400, structured=payload_rt)
-
-            if name == "app_resume_task":
-                tid = str(args["task_id"])
-                instruction = args.get("instruction")
-                if engine is not None:
-                    assert dispatcher is not None
-                    ok_rs, res_rs = dispatcher.resume_cli_task(tid, instruction=instruction, source="mcp_app_ui")
-                    if ok_rs:
-                        dispatcher.poll_and_dispatch()
-                        payload_rs = {"mode": mode_tag, "ok": True, "task": _compact_task(res_rs)}
-                        return _text_result(payload_rs, structured=payload_rs)
-                    err = {"mode": mode_tag, "ok": False, "error": str(res_rs)}
-                    return _text_result(err, is_error=True, structured=err)
-                code_rs, body_rs = await anyio.to_thread.run_sync(
-                    _http_json,
-                    "POST",
-                    f"{daemon_url}/tasks/{quote(tid, safe='')}/resume",
-                    {"instruction": instruction, "source": "mcp_app_ui"},
-                )
-                if code_rs < 400 and isinstance(body_rs.get("task"), dict):
-                    body_rs = {**body_rs, "task": _compact_task(body_rs["task"])}
-                payload_rs = {"mode": mode_tag, "ok": code_rs < 400, **body_rs}
-                return _text_result(payload_rs, is_error=code_rs >= 400, structured=payload_rs)
+                    if retry:
+                        ok, result = engine.retry_cli_task(tid)
+                    else:
+                        ok, result = dispatcher.resume_cli_task(tid, **options)
+                    if not ok:
+                        return app_error(str(result))
+                    dispatcher.poll_and_dispatch()
+                    return task_response(200, {"ok": True, "task": result})
+                action = "retry" if retry else "resume"
+                code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}/{action}", options)
+                return task_response(code, {"ok": code < 400, **body})
 
             if name == "app_set_ui_preferences":
                 if engine is not None:
                     try:
                         prefs = write_ui_preferences({"locale": args.get("locale")})
                     except (TypeError, ValueError) as exc:
-                        err = {"mode": mode_tag, "ok": False, "error": str(exc)}
-                        return _text_result(err, is_error=True, structured=err)
+                        return app_error(str(exc))
                     except OSError:
-                        err = {"mode": mode_tag, "ok": False, "error": "UI preferences could not be saved"}
-                        return _text_result(err, is_error=True, structured=err)
+                        return app_error("UI preferences could not be saved")
                     payload_up = {"mode": mode_tag, "ok": True, "ui_preferences": prefs}
-                    return _text_result(payload_up, structured=payload_up)
-                code_up, body_up = await anyio.to_thread.run_sync(
-                    _http_json,
-                    "POST",
-                    f"{daemon_url}/api/ui-preferences",
-                    {"locale": args.get("locale")},
-                )
+                    return _text_result(payload_up, structured=True)
+                code_up, body_up = await daemon_request("/api/ui-preferences", {"locale": args.get("locale")})
                 ok_up = code_up < 400 and body_up.get("ok") is not False
                 payload_up = {**body_up, "mode": mode_tag, "ok": ok_up}
-                return _text_result(payload_up, is_error=not ok_up, structured=payload_up)
+                return _text_result(payload_up, is_error=not ok_up, structured=True)
 
         if mode == "a":
             assert engine is not None and dispatcher is not None
@@ -1534,65 +1223,27 @@ async def run_server(
             if name == "start_cli_task":
                 if args.get("origin_binding_ticket") is not None:
                     return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
-                ok, spec = resolve_cli_spec(
-                    prompt=args["prompt"],
-                    repo_root=str(args.get("repo_root") or BASE_DIR),
-                    role=args.get("role"),
-                    agent=args.get("agent"),
-                    sandbox=args.get("sandbox"),
-                    model=args.get("model"),
-                    effort=args.get("effort"),
-                    timeout_sec=args.get("timeout_sec"),
-                    auto_review=args.get("auto_review"),
-                    review_policy=args.get("review_policy"),
-                    allowed_paths=args.get("allowed_paths"),
-                    forbidden_paths=args.get("forbidden_paths"),
-                    verify_commands=args.get("verify_commands"),
-                    handoff_mode=args.get("handoff_mode"),
-                    acceptance_criteria=args.get("acceptance_criteria"),
-                )
-                if not ok:
-                    return _text_result({"mode": "a_inproc", "error": spec}, is_error=True)
-                assert isinstance(spec, dict)
-                label = args.get("label")
-                if label is None:
-                    label = spec.get("role") or f"{spec['agent']}-job"
-                if spec["sandbox"] == "workspace-write":
-                    try:
-                        resolve_commit_subject(label)
-                    except ValueError as exc:
-                        return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
                 try:
-                    rec = engine.start_cli_task(**spec, label=str(label), depends_on=args.get("depends_on"))
+                    rec = engine.start_cli_task(**cli_task_options(args))
                 except ValueError as exc:
                     return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
                 dispatcher.poll_and_dispatch()
                 return model_result({"mode": "a_inproc", "task": rec})
-            if name == "rework_cli_task":
-                ok, res = dispatcher.resolve_approval(
-                    task_id=str(args["task_id"]),
-                    approval_id=args.get("approval_id"),
-                    decision="rework",
-                    source="mcp_mode_a",
-                    trusted=False,
-                    steer_note=args["feedback"],
-                )
+            if name in {"rework_cli_task", "resume_cli_task"}:
+                tid = str(args["task_id"])
+                if name == "rework_cli_task":
+                    ok, res = dispatcher.resolve_approval(
+                        task_id=tid, approval_id=args.get("approval_id"), decision="rework",
+                        source="mcp_mode_a", trusted=False, steer_note=args["feedback"],
+                    )
+                else:
+                    ok, res = dispatcher.resume_cli_task(
+                        task_id=tid, instruction=args.get("instruction"),
+                        timeout_sec=args.get("timeout_sec"), source="mcp_mode_a",
+                    )
                 if ok:
                     dispatcher.poll_and_dispatch()
-                return model_result(
-                    {"mode": "a_inproc", "ok": ok, "task": res} if ok else {"mode": "a_inproc", "ok": False, "error": res},
-                    is_error=not ok,
-                )
-            if name == "resume_cli_task":
-                ok, res = dispatcher.resume_cli_task(
-                    task_id=str(args["task_id"]),
-                    instruction=args.get("instruction"),
-                    timeout_sec=args.get("timeout_sec"),
-                    source="mcp_mode_a",
-                )
-                if ok:
-                    dispatcher.poll_and_dispatch()
-                return model_result({"mode": "a_inproc", "ok": ok, "task": res} if ok else {"mode": "a_inproc", "ok": False, "error": res}, is_error=not ok)
+                return model_result({"mode": mode_tag, "ok": ok, "task" if ok else "error": res}, is_error=not ok)
             if name == "get_cli_task":
                 rec = engine.get_task(str(args["task_id"]), after_seq=int(args.get("after_seq", 0)))
                 if not rec:
@@ -1628,12 +1279,14 @@ async def run_server(
                 return _text_result({"mode": "a_inproc", "ok": ok, "result": res}, is_error=not ok)
             return _text_result({"error": f"Unknown tool: {name}"}, is_error=True)
 
-        # Mode B: forward to localhost daemon
-        if name == "list_cli_roles":
-            roles_url = f"{daemon_url}/roles" + ("?detail=full" if detail == "full" else "")
-            code, body = await anyio.to_thread.run_sync(_http_json, "GET", roles_url)
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+        # Mode B forwards the same public operations to the daemon.
+        async def forward(path: str, body: dict[str, Any] | None = None) -> types.CallToolResult:
+            code, data = await daemon_request(path, body)
+            respond = model_result if name in MODEL_SUMMARY_TOOLS else _text_result
+            return respond({"mode": mode_tag, **data}, is_error=code >= 400)
 
+        if name == "list_cli_roles":
+            return await forward("/roles?detail=full" if detail == "full" else "/roles")
         if name == "start_cli_task":
             keys = (*CLI_START_ARGUMENTS, "origin_conversation_id", "origin_binding_ticket")
             payload = {key: args[key] for key in keys if args.get(key) is not None}
@@ -1643,86 +1296,34 @@ async def run_server(
                                           "timeout_sec", "auto_review", "review_policy"))
                 payload = {**defaults, "repo_root": args.get("repo_root", str(BASE_DIR)),
                            "depends_on": [], **payload}
-            code, body = await anyio.to_thread.run_sync(
-                _http_json,
-                "POST",
-                f"{daemon_url}/cli-tasks",
-                payload,
-            )
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
-        if name == "rework_cli_task":
-            tid = str(args["task_id"])
-            code, body = await anyio.to_thread.run_sync(
-                _http_json,
-                "POST",
-                f"{daemon_url}/tasks/{quote(tid, safe='')}/rework",
-                {
-                    "approval_id": args.get("approval_id"),
-                    "feedback": args["feedback"],
-                    "source": "mcp_mode_b",
-                    "trusted": False,
-                },
-            )
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
-        if name == "resume_cli_task":
-            tid = str(args["task_id"])
-            code, body = await anyio.to_thread.run_sync(
-                _http_json,
-                "POST",
-                f"{daemon_url}/tasks/{quote(tid, safe='')}/resume",
-                {
-                    "instruction": args.get("instruction"),
-                    "timeout_sec": args.get("timeout_sec"),
-                    "source": "mcp_mode_b",
-                },
-            )
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
-        if name == "get_cli_task":
-            tid = str(args["task_id"])
-            after_seq = int(args.get("after_seq", 0))
-            code, body = await anyio.to_thread.run_sync(
-                _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}?after_seq={after_seq}"
-            )
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
-        if name == "inspect_cli_task":
-            tid = str(args["task_id"])
-            q_params: dict[str, Any] = {
-                "mode": str(args.get("mode", "diff")),
-                "offset": int(args.get("offset", 0)),
-                "max_chars": int(args.get("max_chars", 30000)),
-            }
-            for opt_key in ("file_path", "start_line", "end_line"):
-                if args.get(opt_key) is not None:
-                    q_params[opt_key] = args[opt_key]
-            code, body = await anyio.to_thread.run_sync(
-                _http_json, "GET", f"{daemon_url}/tasks/{quote(tid, safe='')}/inspect?{urlencode(q_params)}"
-            )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
+            return await forward("/cli-tasks", payload)
         if name == "list_cli_tasks":
             status = args.get("status")
-            qs = f"?status={status}" if status else ""
-            code, body = await anyio.to_thread.run_sync(_http_json, "GET", f"{daemon_url}/tasks{qs}")
-            return model_result({"mode": "b_adapter", **body}, is_error=code >= 400)
+            return await forward("/tasks?" + urlencode({"status": status}) if status else "/tasks")
 
+        task_path = "/tasks/" + quote(str(args.get("task_id", "")), safe="")
+        if name == "rework_cli_task":
+            return await forward(task_path + "/rework", {
+                "approval_id": args.get("approval_id"), "feedback": args["feedback"],
+                "source": "mcp_mode_b", "trusted": False,
+            })
+        if name == "resume_cli_task":
+            return await forward(task_path + "/resume", {
+                "instruction": args.get("instruction"), "timeout_sec": args.get("timeout_sec"), "source": "mcp_mode_b",
+            })
+        if name == "get_cli_task":
+            return await forward(f"{task_path}?after_seq={int(args.get('after_seq', 0))}")
+        if name == "inspect_cli_task":
+            query = {
+                "mode": str(args.get("mode", "diff")), "offset": int(args.get("offset", 0)),
+                "max_chars": int(args.get("max_chars", 30000)),
+            }
+            query.update({k: args[k] for k in ("file_path", "start_line", "end_line") if args.get(k) is not None})
+            return await forward(f"{task_path}/inspect?{urlencode(query)}")
         if name == "cancel_cli_task":
-            tid = str(args["task_id"])
-            code, body = await anyio.to_thread.run_sync(
-                _http_json, "POST", f"{daemon_url}/tasks/{tid}/cancel", {"reason": args.get("reason", "user_requested")}
-            )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
+            return await forward(task_path + "/cancel", {"reason": args.get("reason", "user_requested")})
         if name == "steer_cli_task":
-            tid = str(args["task_id"])
-            code, body = await anyio.to_thread.run_sync(
-                _http_json, "POST", f"{daemon_url}/tasks/{tid}/steer", {"instruction": str(args["instruction"])}
-            )
-            return _text_result({"mode": "b_adapter", **body}, is_error=code >= 400)
-
+            return await forward(task_path + "/steer", {"instruction": str(args["instruction"])})
         return _text_result({"error": f"Unknown tool: {name}"}, is_error=True)
 
     async def on_list_resources(

@@ -1,11 +1,4 @@
-import type { App } from "@modelcontextprotocol/ext-apps";
-import { z } from "zod";
-
-const ToggleAuxPaneResultSchema = z
-  .object({
-    isError: z.boolean().optional(),
-  })
-  .passthrough();
+import type { McpClient } from "./mcp";
 
 export type FileOpenOutcome = "opened" | "copied" | "failed";
 
@@ -46,15 +39,10 @@ function toFileUri(absPath: string): string {
 export class HostBridge {
   private attachedLabel: string | null = null;
 
-  constructor(private readonly app: App | null) {}
-
-  private caps(): Record<string, unknown> {
-    if (!this.app) return {};
-    return ((this.app.getHostCapabilities() as Record<string, unknown> | undefined) ?? {});
-  }
+  constructor(private readonly app: McpClient | null) {}
 
   canUpdateContext(): boolean {
-    return Boolean(this.caps().updateModelContext);
+    return Boolean(this.app?.capabilities.updateModelContext);
   }
 
   getAttachedLabel(): string | null {
@@ -63,7 +51,7 @@ export class HostBridge {
 
   async attachModelContext(label: string, text: string): Promise<boolean> {
     if (!this.app || !this.canUpdateContext()) return false;
-    await this.app.updateModelContext({
+    await this.app.request("ui/update-model-context", {
       content: [{ type: "text", text }],
     });
     this.attachedLabel = label;
@@ -72,7 +60,7 @@ export class HostBridge {
 
   async clearModelContext(): Promise<boolean> {
     if (!this.app || !this.canUpdateContext()) return false;
-    await this.app.updateModelContext({ content: [] });
+    await this.app.request("ui/update-model-context", { content: [] });
     this.attachedLabel = null;
     return true;
   }
@@ -87,14 +75,10 @@ export class HostBridge {
     if (this.app && absPath) {
       const uri = toFileUri(absPath);
       try {
-        const res = await this.app.request(
-          {
-            method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri },
-          },
-          ToggleAuxPaneResultSchema
-        );
-        if (!res?.isError) {
+        const res = await this.app.request("com.google.antigravity/toggle-aux-pane", {
+          tabType: "fileView", uri,
+        });
+        if (!res.isError) {
           return { outcome: "opened", displayPath };
         }
       } catch {

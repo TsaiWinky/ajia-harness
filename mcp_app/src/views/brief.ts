@@ -37,8 +37,8 @@ import { renderNotice, signInNotice, type Notice } from "./notice";
 import { renderRecovery } from "./recovery";
 import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
-  createLazyDiffState, parseDiffStat, renderDiffStatBody, renderDiffStatSummary, renderDiffStatValues,
-  renderLazyDiffPanel, type LazyDiffState,
+  LazyDiffState, parseDiffStat, renderDiffStatBody, renderDiffStatSummary, renderDiffStatValues,
+  renderLazyDiffPanel,
 } from "./diff";
 import {
   formatActivitySummary,
@@ -137,70 +137,35 @@ function visibleApprovalStatus(approval: ApprovalRecord): string {
   return approval.is_pending === false && approval.status === "pending" ? "expired" : approval.status;
 }
 
-export interface BriefViewState {
-  taskId: string;
-  payload: BriefPayload | null;
-  inlineMode: boolean;
-  goalExpanded: boolean;
-  activeTab: "overview" | "diff" | "activity";
-  diffStatOpen: boolean;
-  selectedRound: "latest" | number;
-  checkScope: string;
-  checkOpen: Record<string, boolean>;
-  showRawEvents: boolean;
-  reworkOpen: boolean;
-  steerDraft: string;
-  rejectApprovalId: string | null;
-  syncError: string | null;
-  cancel: CancelTaskState;
-  skipReviewApprovalId: string | null;
-  rollbackAction: "rework" | "prepare_approval" | null;
-  rollbackDraft: string;
-  rollbackRequest: RollbackRoundParams | null;
-  submitting: boolean;
-  submittingAction: ApprovalDecision | null;
-  submittingFromDrawer: boolean;
-  submittingPhase: "resolving" | "settled" | null;
-  settledFeedback: { tone: "ok" | "warn"; text: () => string } | null;
-  animateResolved: boolean;
-  feedback: Notice | null;
-  diffState: LazyDiffState | null;
-}
+export class BriefViewState {
+  constructor(public readonly taskId: string, public payload: BriefPayload | null, public inlineMode = false) {}
 
-export function createBriefViewState(
-  taskId: string,
-  payload: BriefPayload | null,
-  inlineMode: boolean
-): BriefViewState {
-  return {
-    taskId,
-    payload,
-    inlineMode,
-    goalExpanded: false,
-    activeTab: "overview",
-    diffStatOpen: false,
-    selectedRound: "latest",
-    checkScope: "",
-    checkOpen: {},
-    showRawEvents: false,
-    reworkOpen: false,
-    steerDraft: "",
-    rejectApprovalId: null,
-    syncError: null,
-    cancel: { armed: null, pending: new Set() },
-    skipReviewApprovalId: null,
-    rollbackAction: null,
-    rollbackDraft: "",
-    rollbackRequest: null,
-    submitting: false,
-    submittingAction: null,
-    submittingFromDrawer: false,
-    submittingPhase: null,
-    settledFeedback: null,
-    animateResolved: false,
-    feedback: null,
-    diffState: null,
-  };
+  goalExpanded = false;
+  activeTab: "overview" | "diff" | "activity" = "overview";
+  diffStatOpen = false;
+  diffState: LazyDiffState | null = null;
+  selectedRound: "latest" | number = "latest";
+  checkScope = "";
+  checkOpen: Record<string, boolean> = {};
+  showRawEvents = false;
+
+  reworkOpen = false;
+  steerDraft = "";
+  rejectApprovalId: string | null = null;
+  skipReviewApprovalId: string | null = null;
+  cancel: CancelTaskState = { armed: null, pending: new Set() };
+  rollbackAction: "rework" | "prepare_approval" | null = null;
+  rollbackDraft = "";
+  rollbackRequest: RollbackRoundParams | null = null;
+
+  submitting = false;
+  submittingAction: ApprovalDecision | null = null;
+  submittingFromDrawer = false;
+  submittingPhase: "resolving" | "settled" | null = null;
+  settledFeedback: { tone: "ok" | "warn"; text: () => string } | null = null;
+  animateResolved = false;
+  feedback: Notice | null = null;
+  syncError: string | null = null;
 }
 
 export function renderInlineTaskStatus(task: TaskRecord, onExpand: () => void): HTMLElement {
@@ -308,25 +273,6 @@ const PIPELINE_ICONS: Partial<Record<PipelineState, () => SVGSVGElement>> = {
   stopped: icons.x,
 };
 
-function renderActivityIcon(kind: LiveActivityItem["kind"]): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("width", "14.5");
-  svg.setAttribute("height", "14.5");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.5");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("aria-hidden", "true");
-
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", ACTIVITY_ICON_PATHS[kind]);
-  svg.appendChild(path);
-  return svg;
-}
-
 function pairActivityCommand(end: LiveActivityItem, start?: LiveActivityItem) {
   if (end.kind !== "command" || start?.kind !== "command" || end.source !== start.source) return null;
   const endBody = /^命令结束 (\S.*)$/.exec(end.summary)?.[1];
@@ -395,7 +341,7 @@ function renderLiveActivity(task: TaskRecord, isLive: boolean): HTMLElement {
     icon.title = `${label} · ${source}`;
     icon.setAttribute("role", "img");
     icon.setAttribute("aria-label", label);
-    icon.appendChild(renderActivityIcon(kind ?? "tool"));
+    icon.appendChild(icons.lineIcon(ACTIVITY_ICON_PATHS[kind ?? "tool"], "14.5", "1.5"));
 
     const detail = row.appendChild(el("span", "live-event-detail"));
     detail.appendChild(el("span", `live-event-source${item.source === "reviewer" ? " is-reviewer" : ""}`, source));
@@ -1586,7 +1532,7 @@ export function renderBriefView(
     isCurrent ? [task.status, active.snapshot, latestEdit] : active.checkpoint_ref, roundFiles]);
   if (state.diffState?.scope !== diffScope) {
     const previous = state.diffState;
-    const next = createLazyDiffState(task.task_id, roundFiles ?? [], diffScope, isCurrent ? undefined : active.round);
+    const next = new LazyDiffState(task.task_id, roundFiles ?? [], diffScope, isCurrent ? undefined : active.round);
     if (previous) {
       next.viewMode = previous.viewMode;
       if (previous.selectedFile ? next.changedFiles.includes(previous.selectedFile) : previous.changedFiles.length > 0) {

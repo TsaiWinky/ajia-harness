@@ -9,10 +9,7 @@ description = "Plan with Gemini, code with local Codex & Claude. Run parallel ta
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-dependencies = [
-    "mcp>=2.0.0",
-    "anyio>=4.0.0",
-]
+dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 dev = [
@@ -26,3 +23,10 @@ Repository = "https://github.com/TsaiWinky/ajia-harness"
 [tool.setuptools]
 packages = ["ajia_harness"]
 py-modules = ["ctl", "daemon", "server"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["runtime", "logs", ".venv", ".git", "__pycache__"]

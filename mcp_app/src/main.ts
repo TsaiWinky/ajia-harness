@@ -1,30 +1,11 @@
-import {
-  App,
-  McpUiToolCancelledNotificationSchema,
-  McpUiToolInputNotificationSchema,
-  McpUiToolInputPartialNotificationSchema,
-  McpUiToolResultNotificationSchema,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-  type McpUiHostContext,
-} from "@modelcontextprotocol/ext-apps";
+import { McpClient } from "./mcp";
 import { HostBridge } from "./host";
-import { getLocale, initLocale, message, parseLocale, syncServerLocale, t, translateTaskError, type Locale } from "./i18n";
+import { getLocale, initLocale, message, parseLocale, syncServerLocale, t, type Locale } from "./i18n";
 import { el, formatDuration } from "./markdown";
-import { HttpDaemonRpc, isRecord, McpAppRpc, type HarnessRpc } from "./rpc";
-import type { BriefPayload, DashboardPayload, TaskRecord } from "./types";
-import {
-  approvalRemaining,
-  createBriefViewState,
-  renderBriefView,
-  renderInlineTaskStatus,
-  type BriefViewState,
-} from "./views/brief";
-import {
-  createDashboardViewState,
-  renderDashboardView,
-  type DashboardViewState,
-} from "./views/dashboard";
+import { HarnessRpc, readToolResult } from "./rpc";
+import { isRecord, type JsonObject, type BriefPayload, type DashboardPayload, type TaskRecord } from "./types";
+import { approvalRemaining, BriefViewState, renderBriefView, renderInlineTaskStatus } from "./views/brief";
+import { DashboardViewState, renderDashboardView } from "./views/dashboard";
 import { updatePhaseClocks } from "./views/observability";
 
 function isStandaloneWebRuntime(): boolean {
@@ -68,9 +49,8 @@ function buildWebBriefUrl(taskId: string, approvalId?: string | null): string {
 
 const standaloneWeb = isStandaloneWebRuntime();
 const root = document.getElementById("app-root")!;
-const app = standaloneWeb ? null : new App({ name: "Ajia Harness", version: "0.3.6" }, {});
-const appRpc = app ? new McpAppRpc(app) : null;
-const rpc: HarnessRpc = appRpc ?? new HttpDaemonRpc();
+const app = standaloneWeb ? null : new McpClient();
+const rpc = new HarnessRpc(app);
 const host = new HostBridge(app);
 function syncWebUrl(nextUrl: string, replace = false): void {
   if (!standaloneWeb || !window.history) return;
@@ -99,7 +79,7 @@ type ViewMode = "dashboard" | "brief" | "inline-status" | "waiting" | "cancelled
 type ToolCallId = string | number;
 
 let mode: ViewMode = "dashboard";
-let dashboardState: DashboardViewState = createDashboardViewState(null);
+let dashboardState = new DashboardViewState();
 let briefState: BriefViewState | null = null;
 let toolTaskId: string | null = null;
 let confirmedToolTask: { id: string | null; hasCallId: boolean; tentative: boolean } | null = null;
@@ -133,10 +113,10 @@ function captureLocaleReadToken(): LocaleReadToken {
   };
 }
 
-function applyPayloadLocale(raw: Record<string, unknown>, token?: LocaleReadToken): boolean {
+function applyPayloadLocale(raw: { ui_preferences?: unknown }, token?: LocaleReadToken): boolean {
   const prefs = raw.ui_preferences;
-  if (!prefs || typeof prefs !== "object") return false;
-  const incoming = parseLocale((prefs as Record<string, unknown>).locale);
+  if (!isRecord(prefs)) return false;
+  const incoming = parseLocale(prefs.locale);
   if (!incoming) return false;
   if (savingLocale || queuedLocale !== null || localeSyncFailed) return false;
   if (token && (!token.canSync || token.gen !== localeMutationGen)) return false;
@@ -192,19 +172,28 @@ function showLoading(label: () => string): void {
   syncDocumentTitle();
 }
 
-function applyHostContext(ctx: McpUiHostContext | undefined) {
-  if (!ctx) return;
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (ctx.locale && getLocale() !== initLocale(ctx.locale)) {
+function applyHostContext(ctx: JsonObject) {
+  const root = document.documentElement;
+  if (ctx.theme === "dark" || ctx.theme === "light") {
+    root.setAttribute("data-theme", ctx.theme);
+    root.style.colorScheme = ctx.theme;
+  }
+  if (isRecord(ctx.styles) && isRecord(ctx.styles.variables)) {
+    for (const [name, value] of Object.entries(ctx.styles.variables)) {
+      if (name.startsWith("--") && typeof value === "string") root.style.setProperty(name, value);
+    }
+  }
+  if (typeof ctx.locale === "string" && ctx.locale && getLocale() !== initLocale(ctx.locale)) {
     if (loadingLabel) showLoading(loadingLabel);
     else render();
   }
-  if (ctx.toolInfo) {
-    const callId = ctx.toolInfo.id;
+  if (isRecord(ctx.toolInfo) && isRecord(ctx.toolInfo.tool)) {
+    const { id, tool } = ctx.toolInfo;
+    if (typeof tool.name !== "string") return;
+    const callId = typeof id === "number" || typeof id === "string" ? id : null;
     if (callId != null && (cancelledToolCallIds.has(callId) || previousToolCallIds.has(callId))) return;
     const reset = callId != null && selectToolCall(callId);
-    const toolName = ctx.toolInfo.tool.name;
+    const toolName = tool.name;
     isWaitTool = toolName === "wait_cli_task";
     if ((isWaitTool || toolName === "open_harness_ui") &&
         !hasCompleteToolMessage && mode === "dashboard" && !briefState) {
@@ -259,7 +248,7 @@ function openTask(taskId: string, approvalId?: string | null) {
     dashboardState.cancel.armed = null;
   }
   switchView("brief");
-  briefState = createBriefViewState(taskId, null, false);
+  briefState = new BriefViewState(taskId, null);
   syncWebUrl(buildWebBriefUrl(taskId, approvalId));
   showLoading(message("loadingBrief", { taskId }));
   window.scrollTo?.(0, 0);
@@ -287,7 +276,7 @@ function selectToolCall(callId: ToolCallId): boolean {
     toolTaskId = null;
     confirmedToolTask = null;
     briefState = null;
-    dashboardState = createDashboardViewState(null);
+    dashboardState = new DashboardViewState();
     switchView("dashboard");
   }
   return reset;
@@ -331,8 +320,8 @@ function showWaiting(taskId: string | null) {
   render();
 }
 
-function readTaskId(args?: Record<string, unknown>): string | null {
-  return typeof args?.task_id === "string" ? args.task_id.trim() || null : null;
+function readTaskId(args: unknown): string | null {
+  return isRecord(args) && typeof args.task_id === "string" ? args.task_id.trim() || null : null;
 }
 
 function confirmToolTask(taskId: string | null, callId: ToolCallId | null): boolean {
@@ -349,30 +338,34 @@ function confirmToolTask(taskId: string | null, callId: ToolCallId | null): bool
   return true;
 }
 
+function isActive(task: TaskRecord): boolean {
+  return ["running", "queued", "waiting_for_approval"].includes(task.status);
+}
+
+function pollInterval(): number | null {
+  if (mode === "dashboard" && dashboardState.autoRefresh && dashboardState.payload) {
+    const { daemon_unreachable, error, tasks } = dashboardState.payload;
+    return !daemon_unreachable && !error && tasks?.some(isActive) ? 3000 : 5000;
+  }
+  const task = briefState?.payload?.task;
+  if (mode === "brief" && task && (isActive(task) || briefState?.syncError)) {
+    return task.status === "waiting_for_approval" ? 12000 : 3000;
+  }
+  return null;
+}
+
+function pollVisibleView() {
+  if (!connected || document.hidden || pollInterval() === null) return;
+  if (mode === "dashboard") void refreshDashboard(true);
+  else if (mode === "brief") void refreshBrief(true);
+}
+
 function syncTimers() {
   stopTimers();
   if (!connected || (mode !== "dashboard" && mode !== "brief")) return;
+  const interval = pollInterval();
+  if (interval !== null) pollTimer = window.setInterval(pollVisibleView, interval);
 
-  const payload = dashboardState.payload;
-  if (mode === "dashboard" && dashboardState.autoRefresh && payload) {
-    const hasActive = !payload.daemon_unreachable && !payload.error && payload.tasks?.some(
-      (t) => t.status === "running" || t.status === "queued" || t.status === "waiting_for_approval"
-    );
-    pollTimer = window.setInterval(() => {
-      if (!document.hidden && mode === "dashboard" && dashboardState.autoRefresh) {
-        void refreshDashboard(true);
-      }
-    }, hasActive ? 3000 : 5000);
-  } else if (mode === "brief" && briefState?.payload?.task) {
-    const task = briefState.payload.task;
-    if (task.status === "running" || task.status === "queued" || task.status === "waiting_for_approval" || briefState.syncError) {
-      pollTimer = window.setInterval(() => {
-        if (!document.hidden && mode === "brief") {
-          void refreshBrief(true);
-        }
-      }, task.status === "waiting_for_approval" ? 12000 : 3000);
-    }
-  }
   const hasClock = Boolean(root.querySelector("[data-phase-started-at]"));
   const countdown = document.getElementById("brief-countdown");
   if (hasClock || countdown) {
@@ -505,7 +498,7 @@ async function refreshDashboard(silent: boolean, afterDecision = false): Promise
   try {
     const data = await rpc.listTasks();
     if (refreshRequest === request) {
-      const localeChanged = applyPayloadLocale(data as unknown as Record<string, unknown>, localeToken);
+      const localeChanged = applyPayloadLocale(data, localeToken);
       const next = dashboardPayload(data);
       repaint = !silent || localeChanged || !sameTaskList(dashboardState.payload, next);
       dashboardState.payload = next;
@@ -533,7 +526,7 @@ async function refreshBrief(silent: boolean, approvalId?: string | null, afterDe
   try {
     const data = await rpc.getTaskBrief(cur.taskId, approvalId);
     if (refreshRequest !== request || (cur.submitting && !afterDecision)) return;
-    const localeChanged = applyPayloadLocale(data as unknown as Record<string, unknown>, localeToken);
+    const localeChanged = applyPayloadLocale(data, localeToken);
     if (!validTask(data.task) || data.task.task_id !== cur.taskId || data.error || data.daemon_conflict || data.daemon_unreachable) {
       const error = data.error || t("invalidResponse");
       if (cur.payload?.task && !data.daemon_conflict) cur.syncError = error;
@@ -594,7 +587,7 @@ function handleStructuredPayload(raw: Record<string, unknown>): boolean {
     const status = bp.task?.status;
     const compact = view === "inline" && bp.timed_out === true && (status === "running" || status === "queued");
     switchView(compact ? "inline-status" : "brief");
-    briefState = createBriefViewState(tid, bp, view === "inline");
+    briefState = new BriefViewState(tid, bp, view === "inline");
     briefState.goalExpanded = goalExpanded;
     render();
     if (connected && bp.load_brief && tid) void refreshBrief(true);
@@ -610,10 +603,8 @@ function handleStructuredPayload(raw: Record<string, unknown>): boolean {
   return false;
 }
 
-function wireMcpHost(mcpApp: App) {
-  // Keep optional host call IDs that the SDK's default notification schemas strip.
-  const partialInput = McpUiToolInputPartialNotificationSchema.shape;
-  mcpApp.setNotificationHandler(partialInput.method.value, { params: partialInput.params.passthrough() }, (params) => {
+function wireMcpHost(mcpApp: McpClient) {
+  mcpApp.on("tool-input-partial", (params) => {
     const callId = readToolCallId(params);
     const taskId = readTaskId(params.arguments);
     routeToolNotification(callId, taskId, () => {
@@ -624,9 +615,9 @@ function wireMcpHost(mcpApp: App) {
     }, { partial: true });
   });
 
-  const toolInput = McpUiToolInputNotificationSchema.shape;
-  mcpApp.setNotificationHandler(toolInput.method.value, { params: toolInput.params.passthrough() }, (params) => {
+  mcpApp.on("tool-input", (params) => {
     const callId = readToolCallId(params);
+    if (params.arguments !== undefined && !isRecord(params.arguments)) return;
     const args = params.arguments;
     const taskId = readTaskId(args);
     routeToolNotification(callId, taskId, () => {
@@ -648,7 +639,7 @@ function wireMcpHost(mcpApp: App) {
           (toolResultForCall.taskId === null || toolResultForCall.taskId === taskId)) {
         toolResultForCall.taskId = taskId;
         if (mode === "brief" && taskId && briefState?.payload && !briefState.payload.task && briefState.taskId !== taskId) {
-          briefState = createBriefViewState(taskId, briefState.payload, briefState.inlineMode);
+          briefState = new BriefViewState(taskId, briefState.payload, briefState.inlineMode);
           render();
         }
         return;
@@ -669,26 +660,12 @@ function wireMcpHost(mcpApp: App) {
     });
   });
 
-  const toolResult = McpUiToolResultNotificationSchema.shape;
-  mcpApp.setNotificationHandler(toolResult.method.value, { params: toolResult.params.passthrough() }, (result) => {
+  mcpApp.on("tool-result", (result) => {
     const callId = readToolCallId(result);
-    let payload = isRecord(result.structuredContent) ? result.structuredContent : undefined;
-    const textBlock = Array.isArray(result.content)
-      ? result.content.find(
-          (item): item is { type: "text"; text: string } => item.type === "text"
-        )
-      : undefined;
-    if (!payload && textBlock?.text) {
-      try {
-        const parsed = JSON.parse(textBlock.text);
-        if (isRecord(parsed)) payload = parsed;
-      } catch {
-        // plain text summary
-      }
-    }
-    const resultTask = payload?.task;
-    const resultTaskId = resultTask && typeof resultTask === "object"
-      ? readTaskId(resultTask as Record<string, unknown>) : readTaskId(payload);
+    if (result.content !== undefined && !Array.isArray(result.content)) return;
+    if (result.structuredContent !== undefined && !isRecord(result.structuredContent)) return;
+    const { payload, text } = readToolResult(result);
+    const resultTaskId = readTaskId(payload?.task ?? payload);
     routeToolNotification(callId, resultTaskId, function handleResult() {
       if (payload?.view === "dashboard") {
         if (!confirmToolTask(null, callId)) return;
@@ -715,7 +692,7 @@ function wireMcpHost(mcpApp: App) {
           daemon_conflict: payload?.daemon_conflict,
           daemon_unreachable: payload?.daemon_unreachable,
           daemon_url: payload?.daemon_url,
-          error: payload?.error || textBlock?.text || t("noTaskStatus"),
+          error: payload?.error || text || t("noTaskStatus"),
         });
         toolResultForCall = { taskId: resolvedTaskId };
       } else if (connected && canLoadDashboardFallback()) {
@@ -725,8 +702,7 @@ function wireMcpHost(mcpApp: App) {
     });
   });
 
-  const toolCancelled = McpUiToolCancelledNotificationSchema.shape;
-  mcpApp.setNotificationHandler(toolCancelled.method.value, { params: toolCancelled.params.passthrough() }, (params) => {
+  mcpApp.on("tool-cancelled", (params) => {
     routeToolNotification(readToolCallId(params), null, () => {
       cancelledToolCallIds.set(activeToolCallId, confirmedToolTask?.id ?? null);
       if (toolTaskId) cancelledTaskIds.add(toolTaskId);
@@ -736,21 +712,20 @@ function wireMcpHost(mcpApp: App) {
     });
   });
 
-  mcpApp.onteardown = async () => {
+  mcpApp.onTeardown = () => {
     connected = false;
     refreshRequest = null;
     stopTimers();
     clearDashboardFallback();
-    return {};
   };
-  mcpApp.onhostcontextchanged = applyHostContext;
+  mcpApp.on("host-context-changed", applyHostContext);
 }
 
 function openWebRouteFromLocation() {
   const { taskId, approvalId } = readWebRoute();
   if (taskId) {
     switchView("brief");
-    briefState = createBriefViewState(taskId, null, false);
+    briefState = new BriefViewState(taskId, null);
     showLoading(message("loadingBrief", { taskId }));
     void refreshBrief(true, approvalId);
   } else {
@@ -769,16 +744,7 @@ if (app) {
   });
 }
 
-document.addEventListener?.("visibilitychange", () => {
-  if (document.hidden || !connected) return;
-
-  if (mode === "dashboard" && dashboardState.autoRefresh && dashboardState.payload) {
-    void refreshDashboard(true);
-  } else if (mode === "brief") {
-    const status = briefState?.payload?.task?.status;
-    if (status === "running" || status === "queued" || status === "waiting_for_approval" || briefState?.syncError) void refreshBrief(true);
-  }
-});
+document.addEventListener?.("visibilitychange", pollVisibleView);
 
 async function boot() {
   initLocale();
@@ -794,9 +760,9 @@ async function boot() {
     return;
   }
   try {
-    await app.connect();
+    const ctx = await app.connect();
     connected = true;
-    applyHostContext(app.getHostContext());
+    applyHostContext(ctx);
     if (briefState?.payload?.load_brief) void refreshBrief(true);
     syncTimers();
     scheduleDashboardFallback();

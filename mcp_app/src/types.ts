@@ -1,3 +1,9 @@
+export type JsonObject = Record<string, unknown>;
+
+export function isRecord(value: unknown): value is JsonObject {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 export type SvgDataUrl = `data:image/svg+xml${string}`;
 
 export interface CliSpec {
@@ -57,15 +63,7 @@ export interface CommitPreflight {
   commit_subject: string;
   snapshot_tree: string;
   reason: string;
-  results: {
-    name: string;
-    passed: boolean;
-    returncode: number | null;
-    timed_out: boolean;
-    cancelled: boolean;
-    duration_sec: number;
-    output_tail: string;
-  }[];
+  results: (Omit<Required<HostVerificationResult>, "command"> & { name: string })[];
 }
 
 export interface AiReview {
@@ -300,12 +298,8 @@ export interface UiPreferencesPayload {
   error?: string;
 }
 
-export interface DashboardPayload {
-  view?: "dashboard";
+interface ConsolePayload {
   mode?: string;
-  daemon?: DaemonInfo | null;
-  counts?: TaskCounts;
-  tasks?: TaskRecord[];
   ui_preferences?: UiPreferences;
   daemon_conflict?: boolean;
   daemon_unreachable?: boolean;
@@ -313,20 +307,21 @@ export interface DashboardPayload {
   error?: string;
 }
 
-export interface BriefPayload {
+export interface DashboardPayload extends ConsolePayload {
+  view?: "dashboard";
+  daemon?: DaemonInfo | null;
+  counts?: TaskCounts;
+  tasks?: TaskRecord[];
+}
+
+export interface BriefPayload extends ConsolePayload {
   load_brief?: boolean;
   view?: "brief" | "inline";
-  mode?: string;
   timed_out?: boolean;
   task?: TaskRecord;
   approval?: ApprovalRecord | null;
   has_diff?: boolean;
-  ui_preferences?: UiPreferences;
   approval_url?: string | null;
-  daemon_url?: string | null;
-  daemon_conflict?: boolean;
-  daemon_unreachable?: boolean;
-  error?: string;
 }
 
 export interface DiffPayload {

@@ -6,7 +6,10 @@ import math
 import time
 from typing import Any
 
+from .diff_parser import parse_unified_diff, read_approval_diff_preview
 from .worktree_manager import WorktreeManager
+
+PANE_PROTOCOL_VERSION = 2
 
 
 def approval_is_pending(task: dict[str, Any], now: float | None = None) -> bool:
@@ -70,3 +73,48 @@ def task_counts(tasks: list[dict[str, Any]]) -> dict[str, int]:
         if status in counts:
             counts[status] += 1
     return {**counts, "total": len(tasks)}
+
+
+def dashboard_payload(
+    tasks: list[dict[str, Any]], mode: str, daemon: dict[str, Any] | None, preferences: Any,
+    *, status: str | None = None, counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    # Counts cover the full queue even when only one status is displayed.
+    return {
+        "view": "dashboard", "mode": mode, "daemon": daemon, "counts": counts or task_counts(tasks),
+        "tasks": [compact_task(t, include_events=False) for t in tasks if status is None or t.get("status") == status],
+        "ui_preferences": preferences if isinstance(preferences, dict) else {},
+    }
+
+
+def brief_payload(
+    task: dict[str, Any], mode: str, preferences: Any, daemon_url: str | None = None, *, has_diff: bool = False,
+) -> dict[str, Any]:
+    compact = compact_task(task)
+    approval = compact.get("approval")
+    return {
+        "view": "brief", "mode": mode, "task": compact, "approval": approval,
+        "has_diff": has_diff or bool(isinstance(approval, dict) and approval.get("has_diff")),
+        "ui_preferences": preferences if isinstance(preferences, dict) else {},
+        **({"daemon_url": daemon_url} if daemon_url is not None else {}),
+    }
+
+
+def parsed_task_diff(
+    task: dict[str, Any], file_path: str | None, offset: int, max_chars: int, round_num: int | None,
+) -> tuple[bool, dict[str, Any]]:
+    ok, result = WorktreeManager.inspect_task_content(
+        task, mode="diff", file_path=file_path, offset=offset, max_chars=max_chars, round_num=round_num,
+    )
+    if ok and isinstance(result, dict):
+        files = [file_path] if file_path else result.get("changed_files")
+        return True, {**result, "parsed_diff": parse_unified_diff(result.get("diff") or "", files)}
+
+    # A current approval preview is never a substitute for a requested historical round.
+    approval = task.get("approval") or {}
+    if round_num is not None or approval.get("diff_preview") is None:
+        return False, {"error": result}
+    preview = read_approval_diff_preview(
+        approval["diff_preview"] or "", approval.get("changed_files") or [], file_path, offset, max_chars,
+    )
+    return True, {"task_id": task["task_id"], **preview}

@@ -26,18 +26,20 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from . import __version__ as APP_VERSION
-from .cli_spec import cli_roles_payload, resolve_commit_subject, validate_commit_subject
+from .cli_spec import cli_roles_payload, cli_task_options
 from .cli_orchestrator import (
     _COMBINED_MERGE_ATTEMPTS, _process_group_alive, _task_review_policy,
-    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks, resolve_cli_spec,
-    rollback_request_error,
+    CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks,
+    approval_options, rollback_request_error,
 )
 from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommitError, TaskEngine
-from .diff_parser import parse_unified_diff, read_approval_diff_preview
+from .diff_parser import parse_unified_diff
 from .paths import BASE_DIR, get_data_dir, get_log_dir, get_runtime_dir
 from .platform_support import lock_exclusive, open_without_following
 from .review_policy import configured_verify_commands, load_trusted_prechecks, precheck_path_matches
-from .ui_payload import approval_is_pending, approval_timing, compact_task, task_counts
+from .ui_payload import (
+    PANE_PROTOCOL_VERSION, approval_is_pending, approval_timing, brief_payload, dashboard_payload, parsed_task_diff,
+)
 from .ui_preferences import PREFERENCES_FILENAME, read_ui_preferences, write_ui_preferences
 
 WEB_DIR = BASE_DIR / "web"
@@ -114,37 +116,13 @@ def _cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
     for field in ("repo_root", "label"):
         if body.get(field) is not None and not isinstance(body[field], str):
             raise ValueError(f"{field} must be a string")
-    ok, spec = resolve_cli_spec(
-        prompt=prompt.strip(),
-        repo_root=str(body.get("repo_root") or BASE_DIR),
-        role=body.get("role"),
-        agent=body.get("agent"),
-        sandbox=body.get("sandbox"),
-        model=body.get("model"),
-        effort=body.get("effort"),
-        timeout_sec=body.get("timeout_sec"),
-        auto_review=body.get("auto_review"),
-        review_policy=body.get("review_policy"),
-        allowed_paths=body.get("allowed_paths"),
-        forbidden_paths=body.get("forbidden_paths"),
-        verify_commands=body.get("verify_commands"),
-        handoff_mode=body.get("handoff_mode"),
-        acceptance_criteria=body.get("acceptance_criteria"),
-    )
-    if not ok:
-        raise ValueError(spec)
-    assert isinstance(spec, dict)
-    label = body.get("label")
-    if label is None:
-        label = spec.get("role") or f"{spec['agent']}-job"
-    if spec["sandbox"] == "workspace-write":
-        resolve_commit_subject(label)
+    spec = cli_task_options({**body, "prompt": prompt.strip()})
     max_runtime = body.get("max_runtime_sec")
     if max_runtime is None:
         max_runtime = max(int(spec["timeout_sec"]) + 60, 900)
     elif isinstance(max_runtime, bool) or int(max_runtime) <= 0:
         raise ValueError("max_runtime_sec must be positive")
-    return {**spec, "label": str(label), "max_runtime_sec": int(max_runtime), "depends_on": body.get("depends_on")}
+    return {**spec, "max_runtime_sec": int(max_runtime)}
 
 
 class DaemonLogger:
@@ -546,34 +524,16 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
             }
 
         def _dashboard_payload(self, status_filter: str | None = None) -> dict[str, Any]:
-            tasks = state.engine.list_tasks(include_events=False)
-            counts = task_counts(tasks)
-            filtered = [t for t in tasks if status_filter is None or t["status"] == status_filter]
-            return {
-                "view": "dashboard",
-                "mode": "b_daemon",
-                "daemon": {
-                    "pid": os.getpid(),
-                    "base_url": state.base_url,
-                    "uptime_sec": max(0.0, time.time() - state.started_at),
-                },
-                "counts": counts,
-                "tasks": [compact_task(t, include_events=False) for t in filtered],
-                "ui_preferences": state.get_ui_preferences(),
+            daemon = {
+                "pid": os.getpid(), "base_url": state.base_url, "uptime_sec": max(0.0, time.time() - state.started_at),
             }
+            return dashboard_payload(
+                state.engine.list_tasks(include_events=False), "b_daemon", daemon, state.get_ui_preferences(),
+                status=status_filter,
+            )
 
         def _brief_payload(self, rec: dict[str, Any]) -> dict[str, Any]:
-            compact = compact_task(rec, include_events=True)
-            apr = compact.get("approval")
-            return {
-                "view": "brief",
-                "mode": "b_daemon",
-                "task": compact,
-                "approval": apr,
-                "has_diff": bool(isinstance(apr, dict) and apr.get("has_diff")),
-                "daemon_url": state.base_url,
-                "ui_preferences": state.get_ui_preferences(),
-            }
+            return brief_payload(rec, "b_daemon", state.get_ui_preferences(), state.base_url)
 
         @staticmethod
         def _render_web_app(bootstrap_payload: dict[str, Any]) -> str | None:
@@ -713,38 +673,17 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid integer parameter in inspect query"})
                     return
-                ok, result = WorktreeManager.inspect_task_content(
-                    rec,
-                    mode=mode,
-                    file_path=file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    offset=offset,
-                    max_chars=max_chars,
-                    round_num=round_num,
-                )
-                want_parsed = qs.get("parsed", ["0"])[0] in {"1", "true", "True"}
-                if ok and isinstance(result, dict):
-                    if want_parsed and mode == "diff":
-                        result = {
-                            **result,
-                            "parsed_diff": parse_unified_diff(
-                                result.get("diff") or "",
-                                [file_path] if file_path else result.get("changed_files"),
-                            ),
-                        }
-                    self._send_json(HTTPStatus.OK, result)
-                elif round_num is None and want_parsed and mode == "diff" and (rec.get("approval") or {}).get("diff_preview") is not None:
-                    apr = rec["approval"]
-                    self._send_json(HTTPStatus.OK, {
-                        "task_id": task_id,
-                        "mode": "diff",
-                        **read_approval_diff_preview(
-                            apr["diff_preview"] or "", apr.get("changed_files") or [], file_path, offset, max_chars,
-                        ),
-                    })
+                if mode == "diff" and qs.get("parsed", ["0"])[0] in {"1", "true", "True"}:
+                    ok, payload = parsed_task_diff(rec, file_path, offset, max_chars, round_num)
+                    if ok:
+                        payload.setdefault("mode", "diff")
                 else:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": result})
+                    ok, result = WorktreeManager.inspect_task_content(
+                        rec, mode=mode, file_path=file_path, start_line=start_line, end_line=end_line,
+                        offset=offset, max_chars=max_chars, round_num=round_num,
+                    )
+                    payload = result if ok else {"error": result}
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, payload)
                 return
 
             if path.startswith("/tasks/"):
@@ -1001,6 +940,68 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                     {"ok": False, "error": "Task state could not be committed"}, no_store=True,
                 )
 
+        def _decision(self, action: str, path_task_id: str | None) -> None:
+            rollback = action == "rollback"
+            try:
+                body = self._read_json()
+                if not self._is_authorized_approval(body.get("approval_token")):
+                    error = "Unauthorized: valid approval token or session required"
+                    if not rollback:
+                        error += ". Open /approval-login or run ctl.py dashboard-url."
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": error}, no_store=True)
+                    return
+                task_id = path_task_id if rollback else body.get("task_id", path_task_id)
+                if path_task_id is not None and task_id != path_task_id:
+                    raise ValueError("task_id must match the request path")
+                if not isinstance(task_id, str) or not task_id.strip():
+                    raise ValueError("task_id must be a non-empty string")
+                steer_note = body.get("steer_note")
+                if rollback:
+                    target, mode = body.get("target_round"), body.get("mode")
+                    request_id, seq = body.get("request_id"), body.get("expected_event_seq")
+                    error = rollback_request_error(target, mode, steer_note, request_id, seq)
+                    if error:
+                        raise ValueError(error)
+                else:
+                    approval_id, decision = body.get("approval_id"), body.get("decision")
+                    for field, value in (("approval_id", approval_id), ("decision", decision)):
+                        if not isinstance(value, str) or not value.strip():
+                            raise ValueError(f"{field} must be a non-empty string")
+                    if steer_note is not None and not isinstance(steer_note, str):
+                        raise ValueError("steer_note must be a string or null")
+                    options = approval_options(body, approve=decision.strip().lower() in {"approve", "approved"})
+
+                source = body.get("source", "localhost_web_ui")
+                if not rollback and source is None:
+                    source = "localhost_web_ui"
+                if source not in ("localhost_web_ui", "mcp_app_ui"):
+                    raise ValueError("source must be 'localhost_web_ui' or 'mcp_app_ui'")
+                protocol = body.get("protocol_version")
+                if source == "mcp_app_ui" and (type(protocol) is not int or protocol != PANE_PROTOCOL_VERSION):
+                    raise ValueError("请刷新 Ajia Harness 侧边栏后重试。")
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if rollback:
+                ok, result = state.dispatcher.rollback_round(
+                    task_id, target, mode=mode, steer_note=steer_note, source=source,
+                    request_id=request_id, expected_event_seq=seq, dispatch_rework=True,
+                )
+            else:
+                ok, result = state.dispatcher.resolve_approval(
+                    task_id=task_id, approval_id=approval_id, decision=decision, source=source,
+                    trusted=True, steer_note=steer_note, **options,
+                )
+                if ok:
+                    state.dispatcher.poll_and_dispatch()
+            if ok:
+                self._send_json(HTTPStatus.OK, {"ok": True, "task": result})
+            else:
+                conflict = rollback and result == ROLLBACK_VERSION_CONFLICT
+                status = HTTPStatus.CONFLICT if conflict else HTTPStatus.BAD_REQUEST
+                self._send_json(status, {"ok": False, "error": str(result)})
+
         def _handle_post(self) -> None:
             if state.stop_event.is_set():
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Daemon is shutting down"}, no_store=True)
@@ -1068,112 +1069,10 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "watch-notice":
                 self._send_json(HTTPStatus.GONE, {"error": "Pane notification claims are retired. Refresh the sidebar."})
                 return
-            if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "rollback":
-                try:
-                    body = self._read_json()
-                except (ValueError, UnicodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                if not self._is_authorized_approval(body.get("approval_token")):
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "error": "Unauthorized: valid approval token or session required"},
-                        no_store=True,
-                    )
-                    return
-                try:
-                    task_id = unquote(parts[2])
-                    if not task_id.strip():
-                        raise ValueError("task_id must be a non-empty string")
-                    target_round, mode = body.get("target_round"), body.get("mode")
-                    steer_note = body.get("steer_note")
-                    request_id, expected_seq = body.get("request_id"), body.get("expected_event_seq")
-                    error = rollback_request_error(target_round, mode, steer_note, request_id, expected_seq)
-                    if error:
-                        raise ValueError(error)
-                    source = body.get("source", "localhost_web_ui")
-                    if source not in ("localhost_web_ui", "mcp_app_ui"):
-                        raise ValueError("source must be 'localhost_web_ui' or 'mcp_app_ui'")
-                    protocol = body.get("protocol_version")
-                    if source == "mcp_app_ui" and (type(protocol) is not int or protocol != 2):
-                        raise ValueError("请刷新 Ajia Harness 侧边栏后重试。")
-                except (ValueError, UnicodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-
-                ok, res = state.dispatcher.rollback_round(
-                    task_id, target_round, mode=mode, steer_note=steer_note, source=source,
-                    request_id=request_id, expected_event_seq=expected_seq, dispatch_rework=True,
-                )
-                if ok:
-                    self._send_json(HTTPStatus.OK, {"ok": True, "task": res})
-                else:
-                    status = HTTPStatus.CONFLICT if res == ROLLBACK_VERSION_CONFLICT else HTTPStatus.BAD_REQUEST
-                    self._send_json(status, {"ok": False, "error": str(res)})
-                return
-
-            path_task_id = (
-                unquote(parts[2])
-                if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "approve"
-                else None
-            )
-            if path == "/api/approve" or path_task_id is not None:
-                try:
-                    body = self._read_json()
-                except (ValueError, UnicodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                if not self._is_authorized_approval(body.get("approval_token")):
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"ok": False, "error": "Unauthorized: valid approval token or session required. Open /approval-login or run ctl.py dashboard-url."},
-                        no_store=True,
-                    )
-                    return
-                try:
-                    task_id = body.get("task_id", path_task_id)
-                    if path_task_id is not None and task_id != path_task_id:
-                        raise ValueError("task_id must match the request path")
-                    approval_id = body.get("approval_id")
-                    decision = body.get("decision")
-                    for field, value in (("task_id", task_id), ("approval_id", approval_id), ("decision", decision)):
-                        if not isinstance(value, str) or not value.strip():
-                            raise ValueError(f"{field} must be a non-empty string")
-                    if body.get("steer_note") is not None and not isinstance(body["steer_note"], str):
-                        raise ValueError("steer_note must be a string or null")
-                    subject_args = {}
-                    if body.get("commit_subject") is not None:
-                        if decision.strip().lower() not in {"approve", "approved"}:
-                            raise ValueError("只有批准合入时可以覆写 Squash 提交主题")
-                        subject_args["commit_subject"] = validate_commit_subject(body["commit_subject"])
-                    if "confirm_skip_review" in body:
-                        if decision.strip().lower() not in {"approve", "approved"} or type(body["confirm_skip_review"]) is not bool:
-                            raise ValueError("confirm_skip_review must be a boolean for approval")
-                        subject_args["confirm_skip_review"] = body["confirm_skip_review"]
-                    raw_source = body.get("source")
-                    if raw_source is None:
-                        approval_source = "localhost_web_ui"
-                    elif isinstance(raw_source, str) and raw_source in {"localhost_web_ui", "mcp_app_ui"}:
-                        approval_source = raw_source
-                    else:
-                        raise ValueError("source must be 'localhost_web_ui' or 'mcp_app_ui'")
-                    protocol = body.get("protocol_version")
-                    if approval_source == "mcp_app_ui" and (type(protocol) is not int or protocol != 2):
-                        raise ValueError("请刷新 Ajia Harness 侧边栏后重试。")
-                except (ValueError, UnicodeError) as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                    return
-                ok, res = state.dispatcher.resolve_approval(
-                    task_id=task_id, approval_id=approval_id, decision=decision,
-                    source=approval_source, trusted=True, steer_note=body.get("steer_note"),
-                    **subject_args,
-                )
-                if ok:
-                    state.dispatcher.poll_and_dispatch()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "task": res})
-                else:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(res)})
-                return
+            if path == "/api/approve":
+                return self._decision("approve", None)
+            if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] in {"approve", "rollback"}:
+                return self._decision(parts[3], unquote(parts[2]))
 
             if path in {"/tasks/prune", "/prune-form"}:
                 pruned = state.prune_terminal_tasks()

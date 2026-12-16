@@ -181,20 +181,21 @@ def resolve_cli_spec(
     if isinstance(raw_timeout, bool) or resolved_timeout <= 0:
         return False, f"Invalid timeout_sec: {raw_timeout!r}"
 
-    for field_name, val in (("allowed_paths", allowed_paths), ("forbidden_paths", forbidden_paths)):
-        if val is not None:
-            if not isinstance(val, list) or any(not isinstance(item, str) or not item.strip() for item in val):
-                return False, f"Invalid {field_name}: must be a list of non-empty path patterns"
+    def string_list(value: Any) -> bool:
+        return isinstance(value, list) and all(isinstance(part, str) and part.strip() for part in value)
 
-    if verify_commands is not None:
-        if not isinstance(verify_commands, list) or any(
-            not (
-                (isinstance(cmd, str) and cmd.strip())
-                or (isinstance(cmd, list) and cmd and all(isinstance(part, str) and part.strip() for part in cmd))
-            )
-            for cmd in verify_commands
-        ):
-            return False, "Invalid verify_commands: must be a list of non-empty commands"
+    def valid_commands(commands: Any) -> bool:
+        return isinstance(commands, list) and all(
+            (isinstance(cmd, str) and cmd.strip()) or (cmd and string_list(cmd)) for cmd in commands
+        )
+
+    for field_name, val in (("allowed_paths", allowed_paths), ("forbidden_paths", forbidden_paths)):
+        if val is not None and not string_list(val):
+            return False, f"Invalid {field_name}: must be a list of non-empty path patterns"
+
+    invalid_commands = "Invalid verify_commands: must be a list of non-empty commands"
+    if verify_commands is not None and not valid_commands(verify_commands):
+        return False, invalid_commands
     if review_policy is not None and not isinstance(review_policy, dict):
         return False, "Invalid review_policy: must be an object"
     if isinstance(review_policy, dict):
@@ -208,34 +209,22 @@ def resolve_cli_spec(
                     return False, f"Invalid review_policy.{field}: invalid integer limit"
         for field in ("allowed_paths", "forbidden_paths", "protected_paths"):
             paths = review_policy.get(field)
-            if paths is not None and (not isinstance(paths, list) or
-                                      any(not isinstance(path, str) or not path.strip() for path in paths)):
+            if paths is not None and not string_list(paths):
                 return False, f"Invalid review_policy.{field}: expected a list of non-empty path patterns"
-        if "prechecks" in review_policy or "repo_prechecks" in review_policy:
-            return False, "Invalid review_policy: prechecks and repo_prechecks can only be configured in trusted agents.json"
-        if "hooks" in review_policy or "repo_hooks" in review_policy:
-            return False, "Invalid review_policy: hooks and repo_hooks can only be configured in trusted agents.json"
-        if "worktree_include" in review_policy or "repo_worktree_include" in review_policy:
-            return False, "Invalid review_policy: worktree_include and repo_worktree_include can only be configured in trusted agents.json"
+        for key in ("prechecks", "hooks", "worktree_include"):
+            if key in review_policy or f"repo_{key}" in review_policy:
+                return False, f"Invalid review_policy: {key} and repo_{key} can only be configured in trusted agents.json"
         if "repo_verify_commands" in review_policy or "allowed_verify_commands" in review_policy:
             return False, "Invalid review_policy: host verify command whitelist can only be configured in trusted agents.json"
-        rp_verify = review_policy.get("verify_commands")
-        if rp_verify is not None:
-            if not isinstance(rp_verify, list) or any(
-                not (
-                    (isinstance(cmd, str) and cmd.strip())
-                    or (isinstance(cmd, list) and cmd and all(isinstance(part, str) and part.strip() for part in cmd))
-                )
-                for cmd in rp_verify
-            ):
-                return False, "Invalid verify_commands: must be a list of non-empty commands"
-            ok_auth, auth_err = authorize_verify_commands(rp_verify, repo_root, roles_file=roles_file, role=role)
+
+    policy_commands = (review_policy or {}).get("verify_commands")
+    if policy_commands is not None and not valid_commands(policy_commands):
+        return False, invalid_commands
+    for commands in (policy_commands, verify_commands):
+        if commands is not None:
+            ok_auth, auth_err = authorize_verify_commands(commands, repo_root, roles_file=roles_file, role=role)
             if not ok_auth:
                 return False, auth_err
-    if verify_commands is not None:
-        ok_auth, auth_err = authorize_verify_commands(verify_commands, repo_root, roles_file=roles_file, role=role)
-        if not ok_auth:
-            return False, auth_err
 
     spec: dict[str, Any] = {
         **handoff,
@@ -263,6 +252,27 @@ def resolve_cli_spec(
         if with_auto_review or preset.get("review_policy") or policy_overrides:
             spec["review_policy"] = load_review_policy(roles_file, policy_overrides, role=role)
     return True, spec
+
+
+def cli_task_options(body: dict[str, Any]) -> dict[str, Any]:
+    """Resolve only public dispatch fields. Never pass host credentials or config paths to the worker."""
+    fields = (
+        "role", "agent", "sandbox", "model", "effort", "timeout_sec", "auto_review", "review_policy",
+        "allowed_paths", "forbidden_paths", "verify_commands", "handoff_mode", "acceptance_criteria",
+    )
+    ok, spec = resolve_cli_spec(
+        prompt=body["prompt"], repo_root=str(body.get("repo_root") or BASE_DIR),
+        **{key: body[key] for key in fields if key in body},
+    )
+    if not ok:
+        raise ValueError(spec)
+    assert isinstance(spec, dict)
+    label = body.get("label")
+    if label is None:
+        label = spec.get("role") or f"{spec['agent']}-job"
+    if spec["sandbox"] == "workspace-write":
+        resolve_commit_subject(label)
+    return {**spec, "label": str(label), "depends_on": body.get("depends_on")}
 
 
 def _build_contract(spec: dict[str, Any]) -> dict[str, Any]:

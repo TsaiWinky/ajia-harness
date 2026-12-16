@@ -314,30 +314,18 @@ function formatFileDiffForContext(taskId: string, file: ParsedDiffFile): string 
   return full.length > 6000 ? full.slice(0, 6000) + "\n... [truncated]" : full;
 }
 
-export interface LazyDiffState {
-  taskId: string;
-  scope: string;
-  round?: number;
+export class LazyDiffState {
   changedFiles: string[];
   selectedFile: string | null;
-  viewMode: "unified" | "split";
-  loading: Set<string | null>;
-  errors: Map<string | null, string>;
-  cache: Map<string | null, DiffPayload>;
-}
+  viewMode: "unified" | "split" = "unified";
+  loading = new Set<string | null>();
+  errors = new Map<string | null, string>();
+  cache = new Map<string | null, DiffPayload>();
 
-export function createLazyDiffState(taskId: string, changedFiles: string[], scope: string, round?: number): LazyDiffState {
-  return {
-    taskId,
-    scope,
-    round,
-    changedFiles: [...changedFiles],
-    selectedFile: changedFiles.length > 0 ? changedFiles[0] : null,
-    viewMode: "unified",
-    loading: new Set(),
-    errors: new Map(),
-    cache: new Map(),
-  };
+  constructor(public taskId: string, files: string[], public scope: string, public round?: number) {
+    this.changedFiles = [...files];
+    this.selectedFile = files[0] ?? null;
+  }
 }
 
 export interface DiffHostOptions {
