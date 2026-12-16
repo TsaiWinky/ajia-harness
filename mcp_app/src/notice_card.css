@@ -124,4 +124,3 @@ body {
 }
 
 .notice-task-id:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
-.notice-copy-buffer { position: fixed; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }

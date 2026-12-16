@@ -1,3 +1,4 @@
+import { copyText } from "./clipboard";
 import { getLocale, t, toggleLocale, type Locale } from "./i18n";
 
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -45,14 +46,8 @@ function createLocalFileChip(
       await onFileClick(target);
       return;
     }
-    let fb = t("copyFailed");
-    try {
-      await navigator.clipboard.writeText(target);
-      fb = t("copied");
-    } catch {
-      // clipboard blocked in sandbox
-    }
-    chip.textContent = fb;
+    const result = await copyText(target, chip);
+    chip.textContent = t(result === "copied" ? "copied" : "copyFailed");
     window.clearTimeout(timer);
     timer = window.setTimeout(() => {
       chip.textContent = chipLabel;

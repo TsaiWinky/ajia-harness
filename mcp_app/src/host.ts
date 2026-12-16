@@ -1,3 +1,4 @@
+import { copyText } from "./clipboard";
 import type { McpClient } from "./mcp";
 
 export type FileOpenOutcome = "opened" | "copied" | "failed";
@@ -86,11 +87,7 @@ export class HostBridge {
       }
     }
 
-    try {
-      await navigator.clipboard.writeText(displayPath);
-      return { outcome: "copied", displayPath };
-    } catch {
-      return { outcome: "failed", displayPath };
-    }
+    const result = await copyText(displayPath);
+    return { outcome: result === "copied" ? "copied" : "failed", displayPath };
   }
 }

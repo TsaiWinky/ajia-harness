@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { descendants, harness } = require('./dom_harness.cjs');
+const { descendants, harness, mockLegacyCopy } = require('./dom_harness.cjs');
 
 const html = fs.readFileSync(path.join(__dirname, '../notice_card.html'), 'utf8');
 const css = html.match(/<style>([\s\S]+)<\/style>/)[1];
@@ -15,9 +15,10 @@ const card = {
   task_title: '完善通知卡片', task_id: 'task_example', meta: 'R1 → R2 · 3 个文件', created_at: date.getTime() / 1000,
 };
 
-function mount({ clipboardBlocked = false } = {}) {
+function mount({ clipboardBlocked = false, frameOrigin = 'https://app.example' } = {}) {
   const { window, document, context, timers } = harness();
   const root = document.getElementById('notice-root');
+  document.body.append(root);
   const styles = new Map();
   document.documentElement.style.setProperty = (key, value) => styles.set(key, value);
   document.documentElement.getBoundingClientRect = () => ({ height: root.firstChild?.tag === 'article' ? 95.5 : 40 });
@@ -25,22 +26,7 @@ function mount({ clipboardBlocked = false } = {}) {
   const observed = [];
   let onResize;
   const messages = [];
-  const copied = [];
-  if (clipboardBlocked) {
-    const create = document.createElement;
-    let selection;
-    document.createElement = tag => {
-      const element = create(tag);
-      element.select = () => { selection = element.value; };
-      element.remove = () => { document.body.replaceChildren(); };
-      return element;
-    };
-    document.execCommand = command => {
-      assert.equal(command, 'copy');
-      copied.push(selection);
-      return true;
-    };
-  }
+  const clipboardWrites = [];
   const origin = 'https://host.example';
   const receive = message => window.message({ source: window.parent, origin, data: { jsonrpc: '2.0', ...message } });
   window.parent = {
@@ -56,11 +42,13 @@ function mount({ clipboardBlocked = false } = {}) {
     },
   };
   Object.assign(window, {
+    origin: frameOrigin,
     innerWidth: 540,
     setTimeout: context.setTimeout,
     clearTimeout: context.clearTimeout,
     removeEventListener(name) { delete this[name]; },
   });
+  window.location.origin = 'https://app.example';
   Object.assign(context, {
     requestAnimationFrame(callback) { frames.push(callback); },
     ResizeObserver: class {
@@ -68,13 +56,13 @@ function mount({ clipboardBlocked = false } = {}) {
       observe(element) { observed.push(element); }
     },
     navigator: { clipboard: { async writeText(text) {
-      if (clipboardBlocked) throw new Error('Clipboard API denied by host');
-      copied.push(text);
+      clipboardWrites.push(text);
+      if (clipboardBlocked) throw new DOMException('Clipboard API denied by host', 'NotAllowedError');
     } } },
   });
   bundle.runInContext(context, { displayErrors: false });
   return {
-    root, document, timers, styles, copied, messages, observed, origin,
+    root, document, timers, styles, clipboardWrites, messages, observed, origin,
     flush: () => new Promise(resolve => setImmediate(resolve)),
     runFrame: () => frames.splice(0).forEach(callback => callback()),
     resize: () => onResize(),
@@ -181,7 +169,7 @@ test('inline tool result renders the timeline, reports its size, follows host th
 
   id.fire('click');
   await ui.flush();
-  assert.deepEqual(ui.copied, [card.task_id]);
+  assert.deepEqual(ui.clipboardWrites, [card.task_id]);
   assert.equal(id.textContent, '已复制');
   [...ui.timers.values()].find(timer => timer.ms === 1400).fn();
   assert.equal(id.textContent, card.task_id);
@@ -194,18 +182,58 @@ function assertSize(message, width, height, origin) {
   assert.deepEqual({ ...message.params }, { width, height });
 }
 
-test('card accepts a result without tool input and copies when the Clipboard API is blocked', async () => {
+for (const [reason, frameOrigin] of [['permission denied', 'https://app.example'], ['opaque origin', 'null']]) {
+  test(`card copies through a focused textarea when Clipboard API access is blocked by ${reason}`, async () => {
+    const ui = mount({ clipboardBlocked: true, frameOrigin });
+    const steps = mockLegacyCopy(ui.document);
+    await ui.flush();
+    ui.notify('tool-result', { content: [], structuredContent: { notice_card: card } });
+    await ui.flush();
+    const id = descendants(ui.root).find(node => node.tag === 'button');
+    id.fire('click');
+    if (frameOrigin === 'null') assert.equal(steps.at(-1)?.[0], 'copy');
+    await ui.flush();
+
+    assert.deepEqual(ui.clipboardWrites, frameOrigin === 'null' ? [] : [card.task_id]);
+    assert.deepEqual(steps.slice(0, -1), [
+      ['focus', true], ['select'], ['setSelectionRange', 0, card.task_id.length],
+    ]);
+    const [command, textarea] = steps.at(-1);
+    assert.equal(command, 'copy');
+    assert.equal(textarea.tag, 'textarea');
+    assert.equal(textarea.value, card.task_id);
+    assert.equal(textarea.readOnly, true);
+    assert.deepEqual(textarea.style, {
+      position: 'fixed', top: '0', left: '-9999px', opacity: '0', pointerEvents: 'none',
+    });
+    assert.equal(ui.document.activeElement, id);
+    assert.equal(id.focusOptions.preventScroll, true);
+    assert.equal(id.textContent, '已复制');
+    assert.deepEqual(ui.document.body.children, [ui.root]);
+  });
+}
+
+test('card keeps the task ID visible when both clipboard methods are blocked', async () => {
   const ui = mount({ clipboardBlocked: true });
+  const steps = mockLegacyCopy(ui.document, false);
   await ui.flush();
   ui.notify('tool-result', { content: [], structuredContent: { notice_card: card } });
   await ui.flush();
   const id = descendants(ui.root).find(node => node.tag === 'button');
   id.fire('click');
   await ui.flush();
-  assert.deepEqual(ui.copied, [card.task_id]);
+  assert.deepEqual(ui.clipboardWrites, [card.task_id]);
+  assert.equal(steps.at(-1)[0], 'copy');
   assert.equal(ui.document.activeElement, id);
-  assert.equal(id.textContent, '已复制');
-  assert.equal(ui.document.body.children.length, 0);
+  assert.equal(id.textContent, card.task_id);
+  assert.deepEqual(ui.document.body.children, [ui.root]);
+
+  delete ui.document.execCommand;
+  id.fire('click');
+  await ui.flush();
+  assert.deepEqual(ui.clipboardWrites, [card.task_id, card.task_id]);
+  assert.equal(id.textContent, card.task_id);
+  assert.ok(![...ui.timers.values()].some(timer => timer.ms === 1400));
 
   ui.notify('tool-result', { content: [], isError: true });
   await ui.flush();

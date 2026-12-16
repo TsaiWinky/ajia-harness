@@ -1,3 +1,4 @@
+import { copyText } from "./clipboard";
 import { logoDataUrl } from "./icons";
 import { el } from "./markdown";
 import { McpClient } from "./mcp";
@@ -17,28 +18,6 @@ function isNoticeCard(value: unknown): value is NoticeCard {
   const card = value as NoticeCard;
   return tones.includes(card.tone) && textFields.every(field => typeof card[field] === "string") &&
     typeof card.created_at === "number" && Number.isFinite(new Date(card.created_at * 1000).getTime());
-}
-
-async function copyTaskId(button: HTMLButtonElement, taskId: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(taskId);
-    return true;
-  } catch {
-    // A sandboxed host may deny the Clipboard API while permitting a selection copy.
-    const input = el("textarea", "notice-copy-buffer");
-    input.readOnly = true;
-    input.value = taskId;
-    document.body.append(input);
-    try {
-      input.select();
-      return document.execCommand("copy");
-    } catch {
-      return false;
-    } finally {
-      input.remove();
-      button.focus({ preventScroll: true });
-    }
-  }
 }
 
 function render(card: NoticeCard) {
@@ -65,9 +44,13 @@ function render(card: NoticeCard) {
   copy.setAttribute("aria-live", "polite");
   let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
   copy.addEventListener("click", async () => {
-    if (!await copyTaskId(copy, card.task_id)) return;
-    copy.textContent = "已复制";
+    const result = await copyText(card.task_id, copy);
     clearTimeout(feedbackTimer);
+    if (result !== "copied") {
+      copy.textContent = card.task_id;
+      return;
+    }
+    copy.textContent = "已复制";
     feedbackTimer = setTimeout(() => { copy.textContent = card.task_id; }, 1400);
   });
   const meta = el("span", "notice-meta");

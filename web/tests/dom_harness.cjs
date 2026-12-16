@@ -46,6 +46,13 @@ class Element {
     this.text = '';
     nodes.forEach(node => this.appendChild(node));
   }
+  remove() {
+    if (!this.parent) return;
+    const document = this.ownerDocument;
+    if (document && descendants(this).includes(document.activeElement)) document.activeElement = document.body;
+    this.parent.children = this.parent.children.filter(child => child !== this);
+    this.parent = null;
+  }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
   getClientRects() {
@@ -78,6 +85,28 @@ class Element {
 
 const descendants = node => [node, ...node.children.flatMap(descendants)];
 
+function mockLegacyCopy(document, result = true) {
+  const steps = [];
+  const create = document.createElement;
+  document.createElement = tag => {
+    const element = create(tag);
+    if (tag === 'textarea') {
+      element.focus = options => {
+        steps.push(['focus', options.preventScroll]);
+        Element.prototype.focus.call(element, options);
+      };
+      element.select = () => steps.push(['select']);
+      element.setSelectionRange = (start, end) => steps.push(['setSelectionRange', start, end]);
+    }
+    return element;
+  };
+  document.execCommand = command => {
+    steps.push([command, document.activeElement]);
+    return result;
+  };
+  return steps;
+}
+
 function harness() {
   const nodes = new Map();
   const timers = new Map();
@@ -107,7 +136,8 @@ function harness() {
   };
   document.activeElement = document.body;
   const context = vm.createContext({
-    window, document, URLSearchParams, Node: { TEXT_NODE: 3 }, localStorage: { getItem: () => null, setItem() {} },
+    window, document, URLSearchParams, HTMLElement: Element, Node: { TEXT_NODE: 3 },
+    localStorage: { getItem: () => null, setItem() {} },
     setTimeout: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
     clearTimeout: id => timers.delete(id),
     setInterval: (fn, ms) => { const id = ++timerId; intervals.set(id, { fn, ms }); return id; },
@@ -117,4 +147,4 @@ function harness() {
   return { context, nodes, timers, intervals, window, document, navigations };
 }
 
-module.exports = { Element, descendants, harness };
+module.exports = { Element, descendants, harness, mockLegacyCopy };

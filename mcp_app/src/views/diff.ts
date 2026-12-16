@@ -1,3 +1,4 @@
+import { copyText } from "../clipboard";
 import type { HostBridge } from "../host";
 import { message, t, translateTaskError } from "../i18n";
 import * as icons from "../icons";
@@ -463,12 +464,8 @@ export function renderLazyDiffPanel(
   copyBtn.disabled = !currentPayload?.diff;
   copyBtn.addEventListener("click", async () => {
     if (!currentPayload?.diff) return;
-    try {
-      await navigator.clipboard.writeText(currentPayload.diff);
-      copyBtn.textContent = t("copied");
-    } catch {
-      copyBtn.textContent = t("clipboardBlocked");
-    }
+    const result = await copyText(currentPayload.diff, copyBtn);
+    copyBtn.textContent = t(result === "copied" ? "copied" : "clipboardBlocked");
     window.setTimeout(() => {
       copyBtn.textContent = t("diffCopy");
     }, 1200);

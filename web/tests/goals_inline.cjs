@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const { descendants, harness } = require('./dom_harness.cjs');
+const { descendants, harness, mockLegacyCopy } = require('./dom_harness.cjs');
 
 function mcpHarness(bundle, task, {
   hostContext = {}, hostCapabilities = {}, hostOrigin, dashboardTasks = [task],
@@ -57,11 +57,6 @@ function mcpHarness(bundle, task, {
         this.selectionDirection = direction;
       };
     }
-    element.remove = () => {
-      if (!element.parent) return;
-      element.parent.children = element.parent.children.filter(child => child !== element);
-      element.parent = null;
-    };
     return element;
   };
   const createElementNS = document.createElementNS;
@@ -308,29 +303,38 @@ test('Brief Diff totals handle one-sided changes and skip unrecognized or count-
 test('Brief Diff shows archive warnings only for the affected selection and copies its patch', async () => {
   const changed_files = ['icons.ts', 'large.ts', 'missing.ts'];
   const task = { task_id: 'archive-preview', status: 'completed', approval: { changed_files } };
-  const copied = [];
   const app = mcpHarness(bundle, task, {
-    clipboard: { async writeText(text) { copied.push(text); } },
     getDiff({ file_path }) {
       const missing = file_path === 'missing.ts';
       const parsedFiles = file_path ? [file_path] : changed_files.slice(0, 2);
       return {
         archive_status: file_path === 'large.ts' ? 'partial' : missing ? 'missing' : 'complete',
-        diff: missing ? '' : `patch:${file_path ?? 'all'}`,
+        diff: missing ? '' : `patch:${file_path ?? 'all'}\n-old\n+new`,
         truncated: !file_path || file_path === 'large.ts',
         parsed_diff: { files: missing ? [] : parsedFiles.map(path => ({ path, status: 'modified', hunks: [] })) },
       };
     },
   });
+  const steps = mockLegacyCopy(app.document);
   await app.flush();
   app.result({ view: 'brief', task });
   await app.flush();
   app.document.getElementById('brief-tab-diff').fire('click');
   await app.flush();
   assert.doesNotMatch(app.root.textContent, /已截断|可能不完整/);
-  app.button('复制 Diff').fire('click');
+  const copy = app.button('复制 Diff');
+  copy.fire('click');
   await app.flush();
-  assert.deepEqual(copied, ['patch:icons.ts']);
+  const [command, textarea] = steps.at(-1);
+  assert.equal(command, 'copy');
+  assert.equal(textarea.value, 'patch:icons.ts\n-old\n+new');
+  assert.equal(copy.textContent, '已复制');
+  assert.equal(app.document.activeElement, copy);
+
+  app.document.execCommand = () => false;
+  copy.fire('click');
+  await app.flush();
+  assert.equal(copy.textContent, '复制受限');
 
   app.button('large.ts').fire('click');
   await app.flush();
@@ -1264,12 +1268,22 @@ test('Brief header shows coder and reviewer pills in order and keeps usage in th
 test('Brief header copies the task ID and shows a success or warning toast', async () => {
   const task = { task_id: 'copy-<task>', label: '复制任务编号', status: 'completed' };
   const copied = [];
-  for (const [clipboard, tone, message] of [
-    [{ async writeText(text) { copied.push(text); } }, 'ok', `已复制任务 ID：${task.task_id}`],
-    [undefined, 'warn', '当前环境不支持剪贴板，请手动复制任务 ID。'],
-    [{ async writeText() { throw new Error('Clipboard permission denied'); } }, 'warn', '复制失败，请手动复制任务 ID。'],
+  const available = { async writeText(text) { copied.push(text); } };
+  const blocked = { async writeText() { throw new DOMException('Clipboard permission denied', 'NotAllowedError'); } };
+  const success = `已复制任务 ID：${task.task_id}`;
+  const failed = '复制失败，请手动复制任务 ID。';
+  const unavailable = '当前环境不支持剪贴板，请手动复制任务 ID。';
+  for (const [clipboard, legacyResult, tone, message] of [
+    [available, true, 'ok', success],
+    [blocked, true, 'ok', success],
+    [undefined, true, 'ok', success],
+    [blocked, false, 'warn', failed],
+    [undefined, false, 'warn', failed],
+    [blocked, undefined, 'warn', failed],
+    [undefined, undefined, 'warn', unavailable],
   ]) {
     const app = mcpHarness(bundle, task, { clipboard });
+    const steps = legacyResult === undefined ? [] : mockLegacyCopy(app.document, legacyResult);
     await app.flush();
     app.result({ view: 'brief', task });
     await app.flush();
@@ -1282,11 +1296,21 @@ test('Brief header copies the task ID and shows a success or warning toast', asy
     assert.equal(button.getAttribute('aria-label'), `复制任务 ID：${task.task_id}`);
     assert.equal(button.textContent, task.task_id);
     assertLineIcon(button.firstChild);
+    button.focus();
     button.fire('click');
     await app.flush();
     const [toast] = byClass(app.root, 'toast-banner');
     assert.ok(toast.classList.contains(`tone-${tone}`));
     assert.equal(byClass(toast, 'toast-message')[0].textContent.trim(), message);
+    if (clipboard !== available && legacyResult !== undefined) {
+      const [command, textarea] = steps.at(-1);
+      assert.equal(command, 'copy');
+      assert.equal(textarea.value, task.task_id);
+    } else {
+      assert.deepEqual(steps, []);
+    }
+    assert.equal(app.document.activeElement, byClass(app.root, 'brief-copy-id')[0]);
+    assert.equal(app.document.body.children.length, 0);
   }
   assert.deepEqual(copied, [task.task_id]);
 });

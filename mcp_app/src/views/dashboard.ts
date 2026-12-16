@@ -1,3 +1,4 @@
+import { copyText } from "../clipboard";
 import { getLocale, message, reviewSummaryLabels, t, translateActivitySummary, translateReviewSummary, translateTaskError, type Locale } from "../i18n";
 import * as icons from "../icons";
 import { cleanPrompt, el, formatDateTime, formatFullDateTime, renderLocaleToggle, renderTaskProgress, statusTone, taskStatusLabel } from "../markdown";
@@ -581,12 +582,10 @@ function renderTaskFilters(root: HTMLElement, state: DashboardViewState, cb: Das
       copy.append(icons.copy(), document.createTextNode(t("copyExample")));
       const prompt = example.appendChild(el("p", "", t("examplePrompt")));
       copy.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(prompt.textContent!);
-          state.notice = { tone: "ok", text: message("exampleCopied") };
-        } catch {
-          state.notice = { tone: "warn", text: message("exampleCopyFallback") };
-        }
+        const result = await copyText(prompt.textContent!, copy);
+        state.notice = result === "copied"
+          ? { tone: "ok", text: message("exampleCopied") }
+          : { tone: "warn", text: message("exampleCopyFallback") };
         cb.onRerender();
       });
     } else {

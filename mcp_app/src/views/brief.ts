@@ -1,3 +1,4 @@
+import { copyText } from "../clipboard";
 import type { HostBridge } from "../host";
 import {
   getLocale, message, reviewRiskLabel, reviewVerdictLabel, t, translateActivitySummary,
@@ -1562,17 +1563,15 @@ export function renderBriefView(
   copyId.title = t("copyTaskIdTitle");
   copyId.setAttribute("aria-label", t("copyTaskId", { taskId: task.task_id }));
   copyId.appendChild(icons.copy());
+  if (focused?.classList.contains("brief-copy-id") && focused.textContent === task.task_id) {
+    copyId.focus({ preventScroll: true });
+  }
   copyId.addEventListener("click", async () => {
-    try {
-      const copy = navigator.clipboard?.writeText?.(task.task_id);
-      if (!copy) {
-        setNotice("warn", message("copyTaskIdUnavailable"));
-        return;
-      }
-      await copy;
+    const result = await copyText(task.task_id, copyId);
+    if (result === "copied") {
       setNotice("ok", message("taskIdCopied", { taskId: task.task_id }));
-    } catch {
-      setNotice("warn", message("copyTaskIdFailed"));
+    } else {
+      setNotice("warn", message(result === "unavailable" ? "copyTaskIdUnavailable" : "copyTaskIdFailed"));
     }
   });
   const agentTag = [spec.role, spec.model || spec.agent, spec.effort].filter(Boolean).join(" · ");
