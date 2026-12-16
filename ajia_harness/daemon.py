@@ -363,7 +363,7 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
             engine = state.engine
             scope = state.origin_host_scope
             token = self.headers.get(DELIVERY_TOKEN_HEADER)
-            hook_only = {"binding-ticket", "notice-ticket", "accept-notice"}
+            hook_only = {"binding-ticket", "notice-ticket", "accept-notice", "display-notices"}
             channels = ("hook",) if action in hook_only else ("hook", "sidecar")
             channel = next((name for name in channels if state.authorized_delivery(name, token)), None)
             mcp_receipt = action == "accept-notice" and token is None
@@ -376,7 +376,9 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                 if mcp_receipt and not isinstance(body.get("notice_receipt_ticket"), str):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Trusted Hook receipt ticket required"}, no_store=True)
                     return
-                if body.get("origin_host_scope", scope) != scope:
+                request_scope = (_required_delivery_text(body, "origin_host_scope") if action == "display-notices"
+                                 else body.get("origin_host_scope", scope))
+                if request_scope != scope:
                     raise ValueError("origin_host_scope does not match this daemon")
                 conversation_id = None
                 if action != "claim" or channel == "hook" or "conversation_id" in body:
@@ -396,6 +398,8 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                     ):
                         raise ValueError("invocation_num must be a non-negative integer for Hook claims")
                     result = {"event": engine.claim_outbox(scope, conversation_id, channel, invocation_num=invocation_num)}
+                elif action == "display-notices":
+                    result = {"events": engine.claim_display_notices(scope, conversation_id)}
                 elif action in {"notice-ticket", "accept-notice"}:
                     event_id = _required_delivery_text(body, "event_id")
                     attempt_id = _required_delivery_text(body, "attempt_id")
@@ -1010,7 +1014,7 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
             path = parsed.path
             if path.startswith(OUTBOX_PREFIX):
                 action = path.removeprefix(OUTBOX_PREFIX)
-                if action in {"binding-ticket", "notice-ticket", "claim", "ack", "nack", "accept-notice"}:
+                if action in {"binding-ticket", "notice-ticket", "claim", "ack", "nack", "accept-notice", "display-notices"}:
                     self._handle_outbox(action)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown Outbox operation"}, no_store=True)

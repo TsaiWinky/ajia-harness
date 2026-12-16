@@ -96,10 +96,8 @@ _DAEMON_CONFLICT_ERROR: str | None = None
 _CLI_EXECUTION_ROUTE = re.compile(r"/(?:cli-tasks|tasks/[^/]+/(?:rework|resume))\Z")
 
 APP_URI = "ui://ajia-harness/app.html"
-NOTICE_CARD_URI = "ui://ajia-harness/notice-card.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_APP_HTML_PATH = BASE_DIR / "web" / "mcp_app.html"
-DEFAULT_NOTICE_CARD_HTML_PATH = BASE_DIR / "web" / "notice_card.html"
 HARNESS_PANE_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -425,12 +423,6 @@ def _load_app_html() -> str:
     )
 
 
-def _load_notice_card_html() -> str:
-    override = os.environ.get("AJIA_HARNESS_NOTICE_CARD_HTML", "").strip()
-    path = Path(override) if override else DEFAULT_NOTICE_CARD_HTML_PATH
-    return path.read_text(encoding="utf-8")
-
-
 CLI_ONLY_EXCLUDED_TOOLS = {"cancel_cli_task", "steer_cli_task"}
 
 
@@ -498,7 +490,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
                 "origin_conversation_id": hook_field,
                 "notice_receipt_ticket": hook_field,
             }, ("event_id", "attempt_id"),
-            idempotent=True, meta={"ui": {"resourceUri": NOTICE_CARD_URI}},
+            idempotent=True,
         ),
         tool(
             "wait_cli_task",
@@ -1355,13 +1347,6 @@ async def run_server(
                     mime_type=APP_MIME,
                     meta={"ui": {"prefersBorder": False}},
                 ),
-                types.Resource(
-                    uri=NOTICE_CARD_URI,
-                    name="Ajia Harness Notice",
-                    description="Historical task notification for the originating conversation.",
-                    mime_type=APP_MIME,
-                    meta={"ui": {"prefersBorder": False}},
-                ),
             ]
         )
 
@@ -1371,8 +1356,6 @@ async def run_server(
         uri_str = str(params.uri)
         if uri_str == APP_URI:
             html = _load_app_html()
-        elif uri_str == NOTICE_CARD_URI:
-            html = _load_notice_card_html()
         else:
             raise ValueError(f"Unknown resource URI: {uri_str}")
         return types.ReadResourceResult(

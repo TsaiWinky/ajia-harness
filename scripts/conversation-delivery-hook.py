@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,10 +20,56 @@ DELIVERY_TOOLS = ("start_cli_task", "accept_cli_task_notice")
 EAGER_DELIVERY_TOOLS = {f"mcp_{server}_{tool}": tool for server in HARNESS_SERVERS for tool in DELIVERY_TOOLS}
 TASK_ID = re.compile(r"task_[A-Za-z0-9_-]{1,100}")
 ATTEMPT_ID = re.compile(r"att_[A-Za-z0-9_-]{1,100}")
+NOTICE_ALERTS = {"info": "NOTE", "warn": "WARNING", "ok": "TIP", "danger": "CAUTION"}
 
 
 def nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def _notice_text(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join("".join(char if char.isprintable() else " " for char in value).split())
+
+
+def _escape_notice_text(value):
+    escaped = re.sub(r"([\\`*_~\[\]<>&|])", r"\\\1", value)
+    return re.sub(r"^([0-9]{1,9})?([-+#=.)])", r"\1\\\2", escaped)
+
+
+def _notice_code(value):
+    return f"`{value.replace('`', '｀')}`"
+
+
+def format_notice_markdown(card: dict) -> str:
+    """Render a notice snapshot as a single GFM alert or blockquote."""
+    if not isinstance(card, dict):
+        return ""
+    headline, status, summary, task_title, task_id, meta = (
+        _notice_text(card.get(key)) for key in ("headline", "status_label", "summary", "task_title", "task_id", "meta")
+    )
+    created_at = card.get("created_at")
+    if not headline or not task_id or type(created_at) not in (int, float):
+        return ""
+    try:
+        local_time = datetime.fromtimestamp(created_at).strftime("%H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+    alert = NOTICE_ALERTS.get(_notice_text(card.get("tone")))
+    lines = [f"> [!{alert}]"] if alert else []
+    heading = f"> **{_escape_notice_text(headline)}**"
+    if status and status != headline:
+        heading += f" · {_notice_code(status)}"
+    lines.append(heading + "  ")
+    if summary:
+        lines.append(f"> {_escape_notice_text(summary)}  ")
+    footer = [
+        "Ajia Harness", _escape_notice_text(task_title), _notice_code(task_id), _escape_notice_text(meta), f"`{local_time}`",
+    ]
+    lines.append("> " + " · ".join(part for part in footer if part))
+    return "\n".join(lines)
 
 
 class OutboxClient:
@@ -109,12 +156,18 @@ def pre_invocation(data, client_factory):
     conversation = data.get("conversationId")
     if not nonempty_text(conversation):
         return {}
+    client = client_factory()
+    steps = []
+    display_events = client.post("display-notices", {"conversation_id": conversation}).get("events")
+    if isinstance(display_events, list):
+        for event in display_events:
+            if isinstance(event, dict) and (markdown := format_notice_markdown(event.get("notice_card"))):
+                steps.append({"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": markdown}}})
+
     request = {"conversation_id": conversation}
     invocation_num = data.get("invocationNum")
     if type(invocation_num) is int and invocation_num >= 0:
         request["invocation_num"] = invocation_num
-    client = client_factory()
-    steps = []
     for _ in range(MAX_CLAIMS):
         event = client.post("claim", request).get("event")
         if not isinstance(event, dict) or event.get("origin_conversation_id") != conversation:
@@ -128,7 +181,10 @@ def pre_invocation(data, client_factory):
             f"Ajia Harness 通知。event_id={event_id}，attempt_id={attempt_id}，task_id={task_id}。"
             "请先用上述 event_id 和 attempt_id 调用 accept_cli_task_notice 显式收讫，再查询当前任务状态。"
         )
-        steps.append({"systemMessage": {"systemMessage": message}})
+        system_message = {"systemMessage": message}
+        if event.get("should_display_markdown") is True and (markdown := format_notice_markdown(event.get("notice_card"))):
+            system_message["metadata"] = {"user_markdown": markdown}
+        steps.append({"systemMessage": system_message})
     # A lease remains outstanding until the originating conversation explicitly accepts the notice.
     return {"injectSteps": steps} if steps else {}
 

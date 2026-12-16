@@ -7,12 +7,10 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
-if (args.length > 1 || (args.length === 1 && !["--notice-only", "--app"].includes(args[0]))) {
-  throw new Error("Usage: node build.mjs [--notice-only | --app]");
+if (args.length > 1 || (args.length === 1 && args[0] !== "--app")) {
+  throw new Error("Usage: node build.mjs [--app]");
 }
-const noticeOnly = args[0] === "--notice-only";
-const entry = noticeOnly ? "src/notice_card.ts" : "src/main.ts";
-const outHtml = resolve(here, noticeOnly ? "../web/notice_card.html" : "../web/mcp_app.html");
+const outHtml = resolve(here, "../web/mcp_app.html");
 
 // Linked worktrees can share the primary checkout's build tools.
 async function esbuildPath() {
@@ -36,20 +34,12 @@ async function esbuildPath() {
 
 const esbuild = await esbuildPath();
 const { stdout: js } = await run(esbuild, [
-  entry, "--bundle", "--format=iife", "--platform=browser", "--target=es2022",
+  "src/main.ts", "--bundle", "--format=iife", "--platform=browser", "--target=es2022",
   "--loader:.svg=dataurl", "--charset=utf8", "--minify",
 ], { cwd: here, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
 const jsBundle = js.replace(/<\/script>/gi, "<\\/script>");
-const css = noticeOnly
-  ? (await run(esbuild, ["src/notice_card.css", "--minify", "--target=es2022"], { cwd: here, encoding: "utf8" })).stdout.trim()
-  : readFileSync(resolve(here, "src/styles.css"), "utf8");
+const css = readFileSync(resolve(here, "src/styles.css"), "utf8");
 const cssText = css.replace(/<\/style>/gi, "<\\/style>");
-const title = noticeOnly ? "Ajia Harness Notice" : "Ajia Harness";
-const markup = noticeOnly
-  ? `<div id="notice-root"><p class="notice-placeholder" role="status">正在接收任务通知…</p></div>`
-  : `<main id="app-root" class="app-root">
-    <div class="loading-shell">正在连接 Ajia Harness...</div>
-  </main>`;
 
 const html = `<!doctype html>
 <!-- Ajia Harness MCP App — MIT License (Copyright (c) 2026 Ajia Harness Contributors) -->
@@ -57,11 +47,13 @@ const html = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${title}</title>
+  <title>Ajia Harness</title>
   <style>${cssText}</style>
 </head>
 <body>
-  ${markup}
+  <main id="app-root" class="app-root">
+    <div class="loading-shell">正在连接 Ajia Harness...</div>
+  </main>
   <script>${jsBundle}</script>
 </body>
 </html>

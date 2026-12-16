@@ -59,7 +59,7 @@ CLI 子进程启动后，若写入 PID、流式事件或执行收尾状态失败
 
 daemon 在同一锁下按宿主范围与会话筛选候选，优先取到期可投递的较早事件，原子地认领并保存后才返回。Sidecar 与 Hook 共用一份租约。`ack` 是比较并更新操作，核对收件会话、`event_id`、当前 `claim_token` 和成功凭证。同一有效确认重放返回成功，过期令牌无法覆盖新租约。**取出事件时严禁标记 `delivered`。** 进程退出或确认丢失时，租约到期后重投原事件。任务清理不得删除未确认事件或其必要查询信息，可在未确认时延后清除对应任务记录。已确认条目清理后也须保留可覆盖重试范围的去重键。 [现有任务清理入口](../ajia_harness/task_engine.py#L1453)
 
-传输采用至少一次语义。宿主收到消息后到 daemon 保存确认前存在崩溃窗口，A 可能看到相同 `event_id` 的两份通知。`accept_cli_task_notice(event_id, attempt_id)` 验证 A 的宿主身份与已发尝试标记，在同一提交内按 `(origin_host_scope, origin_conversation_id, event_id)` 唯一写入收件记录和一条续推意图，重放返回原有记录。即使 A 在租约到期后才收讫，可信的收件记录仍可用于后续核销。daemon 在下次认领时检查该记录，已经收讫的条目直接核销并跳过发送。
+传输采用至少一次语义。宿主收到消息后到 daemon 保存确认前存在崩溃窗口，同一 `event_id` 的模型通知可能重投。`accept_cli_task_notice(event_id, attempt_id)` 验证 A 的宿主身份与已发尝试标记，在同一提交内按 `(origin_host_scope, origin_conversation_id, event_id)` 唯一写入收件记录和一条续推意图，重放返回原有记录。即使 A 在租约到期后才收讫，可信的收件记录仍可用于后续核销。daemon 在下次认领时检查该记录，已经收讫的条目直接核销并跳过发送。
 
 投递确认与续推执行分别记账。所有由通知自动触发的变更都从持久化意图发起，执行前复查当前审批 ID、轮次和状态，防止迟到的旧通知触发失效操作。下游以 `event_id` 或 `(event_id, action_kind)` 做幂等键。同库操作在执行时原子去重，跨系统操作须由下游支持同键重试或通过可验证结果对账。未经入口验证的通知文本只用于提示和查询。模型记忆、提示词和 `get_cli_task` 的游标均无法保证去重。对无法幂等或对账的外部动作保留人工决策，避免消息重放触发第二次执行。
 
@@ -82,7 +82,8 @@ Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`
 | 操作 | 凭据 | 请求与结果 |
 | --- | --- | --- |
 | `binding-ticket` | Hook | 提交 `conversation_id`、`tool_name=start_cli_task` 与原始 `arguments` 对象。返回有效期为 300 秒的 `origin_binding_ticket` 和 `origin_host_scope`。 |
-| `claim` | Hook 或 Sidecar | Hook 须提交 `conversation_id`，Sidecar 可省略以扫描当前宿主范围。返回一条有效期为 120 秒的事件租约，或 `event: null`。若已有可信收件，直接核销该事件并继续查找。 |
+| `claim` | Hook 或 Sidecar | Hook 须提交 `conversation_id`，Sidecar 可省略以扫描当前宿主范围。返回一条有效期为 120 秒的事件租约，或 `event: null`。Hook 认领时另返回 `notice_card` 与 `should_display_markdown`。若已有可信收件，直接核销该事件并继续查找。 |
+| `display-notices` | Hook | 必须提交 `origin_host_scope` 与 `conversation_id`。返回最多三条仍处于 Sidecar 租约内、未收讫且未展示的事件，并原子记录 `user_markdown_displayed`。租约和收件记录独立处理。 |
 | `ack` | Hook 或 Sidecar | 提交 `conversation_id`、`event_id`、`claim_token`。当前租约须有已落盘的可信收件。成功回执可用原确认令牌重放。 |
 | `nack` | Hook 或 Sidecar | 提交与 `ack` 相同的字段及 `error`。撤销租约并返回本通道的 `next_attempt_at`。 |
 | `accept-notice` | Hook | 提交 `conversation_id`、`event_id`、`attempt_id`。返回同一事件的收件、续推意图和 `notice_card`，收件匹配当前有效尝试时同时核销。 |
@@ -108,21 +109,26 @@ Sidecar 与 Hook 通过本机 daemon 的独立投递接口执行 `claim`、`ack`
 
 ### 5.2 补投通道：A 的 PreInvocation Hook
 
-Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话尚未确认且无有效租约的事件。B 的 Hook 即使知道任务 ID 也取不到 A 的通知。对有有效 Sidecar 租约的条目等待超时或由 A 已收到的事件走可信收讫路径。Hook 采用短超时与有界批次，daemon 不可用时让当前模型调用继续。Sidecar 关闭时，A 在下一次模型调用补投。A 一直空闲时条目留在 Outbox，Hook 自身不会发起模型调用。 [PreInvocation 与注入格式](https://antigravity.google/docs/hooks/#preinvocation)
+Hook 于模型调用前读取 stdin 的宿主 `conversationId`，先通过 `display-notices` 领取该会话 Sidecar 租约内的新展示，再通过 `claim` 补投无有效租约的事件。B 的 Hook 即使知道任务 ID 也取不到 A 的通知。Hook 采用短超时与有界批次，daemon 不可用时让当前模型调用继续。Sidecar 关闭时，A 在下一次模型调用补投。A 一直空闲时条目留在 Outbox，Hook 自身不会发起模型调用。 [PreInvocation 与注入格式](https://antigravity.google/docs/hooks/#preinvocation)
 
 ```json
 {
   "injectSteps": [
     {
       "systemMessage": {
-        "systemMessage": "Ajia Harness 通知。event_id=v1:task_123:42，attempt_id=att_02，任务 task_123 已批准并合入。请通过 accept_cli_task_notice 接收通知后读取任务状态。"
+        "systemMessage": "",
+        "metadata": {
+          "user_markdown": "> [!TIP]\n> **任务已完成** · `已完成`  \n> 本轮执行已结束。  \n> Ajia Harness · `task_123` · R1 · `09:07`"
+        }
       }
     }
   ]
 }
 ```
 
-`systemMessage` 使用固定模板。按探针 B 实测，宿主 protojson 会静默丢弃自定义 `metadata` 键。将 `event_id` 与 `attempt_id` 放入消息文本，省略 `metadata`。**打印 `injectSteps` 前后均不得凭 stdout 写入或 Hook 退出码直接核销。** 实现时先持久化 A 的租约与 `attempt_id`，并关联 `invocationNum`。`PostInvocation` 只有在能从宿主轨迹或可靠收讫信号验证本次注入确实进入 A 的调用时才确认，匹配会话、调用与尝试标记。`PostInvocation` 被触发本身不足以证明注入成功。A 调用 `accept_cli_task_notice` 时，`PreToolUse` 为该调用注入与来源、事件和尝试绑定的凭据。daemon 校验后登记收件及续推意图，对当前租约可在同一提交内核销。没有可靠 PostInvocation 证据的宿主使用这条显式收讫路径。宿主中止、确认调用没发生、或回执无法匹配时，租约到期并按同一 `event_id` 重投。 [PostInvocation 输入和时机](https://antigravity.google/docs/hooks/#postinvocation)
+上例用于 Sidecar 已发模型通知时的纯展示，空 `systemMessage` 不会向模型重复注入。Hook 补投仍使用固定模板发送 `event_id`、`attempt_id` 与显式收讫指令，仅在 `should_display_markdown` 为真时附加同样的展示。daemon 在返回展示前持久化 `user_markdown_displayed`，跨调用和重领去重。若宿主在展示前中止，模型通知仍可重投，已领取的展示不会重发。
+
+**打印 `injectSteps` 前后均不得凭 stdout 写入或 Hook 退出码直接核销。** Hook 补投时先持久化租约与 `attempt_id`，并关联 `invocationNum`。A 调用 `accept_cli_task_notice` 时，`PreToolUse` 注入与来源、事件和尝试绑定的凭据。daemon 校验后登记收件及续推意图，对当前租约可在同一提交内核销。宿主中止、确认调用没发生、或回执无法匹配时，租约到期并按同一 `event_id` 重投。 [PostInvocation 输入和时机](https://antigravity.google/docs/hooks/#postinvocation)
 
 ### 5.3 兜底通道：wait_cli_task
 
@@ -148,13 +154,13 @@ Hook 于模型调用前读 stdin 的宿主 `conversationId`，只认领该会话
   - 会话 A 不调用 `wait_cli_task` 派单（`conversation_delivery_bound=true`）后关闭侧边栏并空闲；用户切到并停留在前台会话 B，在 B 控制塔批准合入 `task_0164907912`；
   - Sidecar 通过 `agentapi send-message --as-user` 先后两次（`v1:task_0164907912:12` `waiting_for_approval` 与 `v1:task_0164907912:13` `approval_granted`）精准唤醒后台空闲的 A，A 均在 1 秒内通过 `accept_cli_task_notice` 完成显式收讫核销；`approval_granted` 与 `completed` 未双发；前台 B 零续推消息、零模型唤醒、零焦点干扰。
   - 另实测发现：Antigravity 在 `PreToolUse` 签发凭据之后才会执行工具调用与人工确认，因此已将 `NOTICE_TICKET_TTL_SEC` 与 `BINDING_TTL_SEC` 放宽至 300 秒、`OUTBOX_LEASE_SEC` 放宽至 120 秒，避免交互确认期间误过期。
-- **静默唤醒与内联卡片探针**。真实 Antigravity 宿主中，`agentapi send-message --title=…` 以 `SYSTEM_MESSAGE` 在 1 秒内唤醒空闲会话，无用户消息气泡。`accept_cli_task_notice` 仅声明 MCP Apps 资源 `ui://ajia-harness/notice-card.html` 时，宿主在会话消息流内渲染卡片。卡片取自事件落盘时的 `notice_card`，旧条目在收讫时按原事件补齐。运行 `node mcp_app/build.mjs --notice-only` 构建卡片，`node mcp_app/build.mjs --app` 构建控制塔。
+- **静默唤醒**。真实 Antigravity 宿主中，`agentapi send-message --title=…` 以 `SYSTEM_MESSAGE` 在 1 秒内唤醒空闲会话，无用户消息气泡。
 
 ### 探针 B 实测记录
 
 - **PreToolUse 输入**。真实 A、B 会话的 stdin 顶层均携带 `conversationId` 和 `rootConversationId`，两会话清晰区分。拦截 ajia-harness MCP 派单时，`toolCall.name` 实值为 `call_mcp_tool`。`toolCall.args` 使用 PascalCase，形状为 `{"ServerName":"ajia-harness_ajia-harness","ToolName":"start_cli_task","Arguments":{…}}`。派单使用顶层 `conversationId` 判定收件会话。
 - **PreToolUse 浅覆盖**。复制完整的原 `Arguments` 再合并新增字段，原参数完整保留，新增字段真实透传到 MCP Server。宿主在工具结果前附带参数改写提示。
-- **PreInvocation 注入**。含 `event_id`、`attempt_id` 等自定义键的 `systemMessage.metadata` 被宿主 protojson 静默丢弃。使用纯 `{"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}` 时成功注入，目标会话收到消息。第 5.2 节采用该格式，将两个标识写入消息文本。
+- **PreInvocation 注入**。`systemMessage.metadata.user_markdown`（snake_case）在模型思考前以 0ms 展示延迟渲染，并持续位于可折叠的 `Worked for Xs >` 轨迹之外。宿主支持 GFM 的 `NOTE`（蓝）、`WARNING`（琥珀）、`TIP`（绿）、`CAUTION`（红）、普通引用（灰）与行末双空格换行。`userMarkdown` 和自定义元数据键会被忽略。原先 `accept_cli_task_notice` 的 MCP App iframe 延后出现且会随轨迹折叠，因此展示已移到 Hook。展示仍取自落盘的 `notice_card`，旧条目按原事件补齐。
 - **实测范围**。本次记录未附宿主版本号。直连工具形态、PostInvocation 收讫证据及中止语义仍待验证。
 
 ## 7. 分阶段实施、兼容回滚与验收

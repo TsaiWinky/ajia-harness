@@ -6,8 +6,9 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -18,6 +19,15 @@ SPEC = importlib.util.spec_from_file_location("conversation_delivery_hook", SCRI
 hook = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(hook)
 HARNESS_SERVER_NAMES = ("ajia-harness", "ajia-harness_ajia-harness")
+NOTICE_CARD = {
+    "tone": "ok", "headline": "Task completed", "status_label": "Done", "summary": "Checks passed.",
+    "task_title": "Repair worker", "task_id": "task_123", "meta": "R1 · +3 / -2",
+    "created_at": datetime(2026, 1, 2, 9, 7).timestamp(),
+}
+CLAIMED_EVENT = {
+    "origin_conversation_id": "A", "task_id": "task_123", "event_id": "v1:task_123:42",
+    "attempt_id": "att_02", "notice_card": NOTICE_CARD, "should_display_markdown": True,
+}
 
 
 def test_root_hook_registration():
@@ -132,9 +142,71 @@ def test_pre_tool_use_ignores_non_targets_and_unknown_input(data):
     factory.assert_not_called()
 
 
-def test_pre_invocation_is_bounded_and_only_emits_system_messages():
+@pytest.mark.parametrize(("tone", "header"), [
+    ("info", "> [!NOTE]\n"), ("warn", "> [!WARNING]\n"), ("ok", "> [!TIP]\n"),
+    ("danger", "> [!CAUTION]\n"), ("muted", ""), ("unknown", ""),
+])
+def test_format_notice_markdown_tones_and_hard_breaks(tone, header):
+    assert hook.format_notice_markdown(NOTICE_CARD | {"tone": tone}) == header + (
+        "> **Task completed** · `Done`  \n"
+        "> Checks passed.  \n"
+        "> Ajia Harness · Repair worker · `task_123` · R1 · +3 / -2 · `09:07`"
+    )
+
+
+def test_format_notice_markdown_omits_repeated_status_and_empty_segments():
+    card = NOTICE_CARD | {"headline": "Done\t", "summary": "\n", "task_title": None, "meta": "   "}
+    assert hook.format_notice_markdown(card) == "> [!TIP]\n> **Done**  \n> Ajia Harness · `task_123` · `09:07`"
+
+
+def test_format_notice_markdown_neutralizes_control_chars_and_markup():
+    card = NOTICE_CARD | {
+        "tone": "muted", "headline": "> **Spoof**\n[!CAUTION]", "status_label": "`x`\x1b\r> y",
+        "summary": "# Heading\u2028> `code` <img> ![img](url) \\end",
+        "task_title": "Row\x00title", "task_id": "task_`123`", "meta": "a\u202eb",
+    }
+    markdown = hook.format_notice_markdown(card)
+    assert markdown.splitlines() == [
+        r"> **\> \*\*Spoof\*\* \[!CAUTION\]** · `｀x｀ > y`" + "  ",
+        r"> \# Heading \> \`code\` \<img\> !\[img\](url) \\end" + "  ",
+        "> Ajia Harness · Row title · `task_｀123｀` · a b · `09:07`",
+    ]
+
+
+def test_pre_invocation_displays_sidecar_notice_before_hook_claim():
     client = Mock()
+    sidecar_card = NOTICE_CARD | {"tone": "warn"}
     client.post.side_effect = [
+        {"events": [None, {"notice_card": {}}, {"notice_card": sidecar_card}]},
+        {"event": CLAIMED_EVENT},
+        {"event": None},
+    ]
+    result = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 7}, lambda: client)
+    display, claim = (step["systemMessage"] for step in result["injectSteps"])
+    assert display == {"systemMessage": "", "metadata": {"user_markdown": hook.format_notice_markdown(sidecar_card)}}
+    assert claim["metadata"] == {"user_markdown": hook.format_notice_markdown(NOTICE_CARD)}
+    assert "event_id=v1:task_123:42" in claim["systemMessage"] and "attempt_id=att_02" in claim["systemMessage"]
+    assert "Checks passed" not in claim["systemMessage"]
+    assert client.post.call_args_list == [
+        call("display-notices", {"conversation_id": "A"}),
+        call("claim", {"conversation_id": "A", "invocation_num": 7}),
+        call("claim", {"conversation_id": "A", "invocation_num": 7}),
+    ]
+
+
+@pytest.mark.parametrize("changes", [{"should_display_markdown": False}, {"notice_card": {}}, {"notice_card": []}])
+def test_pre_invocation_omits_markdown_for_already_displayed_or_invalid_card(changes):
+    client = Mock()
+    client.post.side_effect = [{"events": []}, {"event": CLAIMED_EVENT | changes}, {"event": None}]
+    result = hook.handle("PreInvocation", {"conversationId": "A"}, lambda: client)
+    step, = result["injectSteps"]
+    assert set(step["systemMessage"]) == {"systemMessage"}
+    assert "accept_cli_task_notice" in step["systemMessage"]["systemMessage"]
+
+
+def test_pre_invocation_claim_loop_is_bounded():
+    client = Mock()
+    client.post.side_effect = [{"events": []}] + [
         {"event": {
             "event_id": f"v1:task_123:{n}", "attempt_id": f"att_{n}", "task_id": "task_123",
             "origin_conversation_id": "A", "claim_token": "must not be output",
@@ -151,8 +223,8 @@ def test_pre_invocation_is_bounded_and_only_emits_system_messages():
         for value in (f"event_id=v1:task_123:{n}", f"attempt_id=att_{n}", "task_id=task_123", "accept_cli_task_notice"):
             assert value in message
         assert "must not be output" not in message and "untrusted text" not in message
-    assert client.post.call_args_list == [
-        (("claim", {"conversation_id": "A", "invocation_num": 7}), {})
+    assert client.post.call_args_list == [call("display-notices", {"conversation_id": "A"})] + [
+        call("claim", {"conversation_id": "A", "invocation_num": 7}),
     ] * hook.MAX_CLAIMS
 
 
@@ -162,9 +234,11 @@ def test_pre_invocation_is_bounded_and_only_emits_system_messages():
 }])
 def test_pre_invocation_rejects_empty_foreign_or_malformed_events(event):
     client = Mock()
-    client.post.return_value = {"event": event}
+    client.post.side_effect = [{"events": []}, {"event": event}]
     assert hook.handle("PreInvocation", {"conversationId": "A"}, lambda: client) == {}
-    client.post.assert_called_once_with("claim", {"conversation_id": "A"})
+    assert client.post.call_args_list == [
+        call("display-notices", {"conversation_id": "A"}), call("claim", {"conversation_id": "A"}),
+    ]
 
 
 def test_hook_discovers_local_daemon_and_fails_open_on_timeout(tmp_path, monkeypatch):
@@ -195,7 +269,20 @@ def test_hook_discovers_local_daemon_and_fails_open_on_timeout(tmp_path, monkeyp
     connection.getresponse.side_effect = TimeoutError
     assert hook.handle("PreToolUse", tool_input("start_cli_task", args)) == {"decision": "allow"}
     assert hook.handle("PreInvocation", {"conversationId": "A"}) == {}
-    assert connection.close.call_count == 3
+    assert connection.close.call_count == 4
+
+    for unavailable in (Mock(status=404), TimeoutError()):
+        connection.request.reset_mock()
+        connection.getresponse.side_effect = [unavailable, Mock(status=200, **{
+            "read.return_value": json.dumps({"event": CLAIMED_EVENT}).encode(),
+        }), Mock(status=200, **{"read.return_value": b'{"event":null}'})]
+        result = hook.handle("PreInvocation", {"conversationId": "A"})
+        step, = result["injectSteps"]
+        assert step["systemMessage"]["metadata"] == {"user_markdown": hook.format_notice_markdown(NOTICE_CARD)}
+        display_request = connection.request.call_args_list[0].args
+        assert display_request[:2] == ("POST", "/internal/outbox/display-notices")
+        assert json.loads(display_request[2]) == {"conversation_id": "A", "origin_host_scope": "host-scope"}
+        assert display_request[3]["X-Harness-Delivery-Token"] == "hook-key"
 
 
 @pytest.mark.parametrize(("event", "expected"), [("PreToolUse", {"decision": "allow"}), ("PreInvocation", {})])

@@ -112,16 +112,10 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
                     result = await session.list_tools()
                     assert all(tool.annotations is not None for tool in result.tools)
                     notice = next(tool for tool in result.tools if tool.name == "accept_cli_task_notice")
-                    uri = "ui://ajia-harness/notice-card.html"
-                    assert notice.meta == {"ui": {"resourceUri": uri}}
+                    assert notice.meta is None
                     resources = await session.list_resources()
-                    card, = (resource for resource in resources.resources if str(resource.uri) == uri)
-                    assert card.mime_type == "text/html;profile=mcp-app"
-                    assert card.meta == {"ui": {"prefersBorder": False}}
-                    result = await session.read_resource(uri)
-                    html, = result.contents
-                    assert str(html.uri) == uri and html.mime_type == card.mime_type and html.meta == card.meta
-                    assert 'id="notice-root"' in html.text
+                    app, = resources.resources
+                    assert str(app.uri) == server.APP_URI and app.mime_type == server.APP_MIME
                     accepted = await session.call_tool("accept_cli_task_notice", {
                         "event_id": receipt["event_id"], "attempt_id": "att_example",
                         "origin_conversation_id": "A", "notice_receipt_ticket": "test-ticket",
@@ -132,7 +126,6 @@ def test_mcp_list_tools_serializes_annotations_and_wait_schema(tmp_path, monkeyp
                         "receipt": receipt["event_id"], "event_kind": "completed", "task_id": "task_example",
                     }
 
-    monkeypatch.delenv("AJIA_HARNESS_NOTICE_CARD_HTML", raising=False)
     monkeypatch.setattr(server, "_http_json", accept_notice)
     monkeypatch.setattr(server.anyio.to_thread, "run_sync", run_sync)
     anyio.run(run)

@@ -116,6 +116,7 @@ class OutboxEntry:
     ack_evidence: str | None = None
     # The entry's immutable host, conversation and event key also identifies its receipt.
     receipt: dict[str, Any] | None = None
+    user_markdown_displayed: bool = False
 
 
 def _sum_usage(*buckets: dict[str, Any]) -> dict[str, Any]:
@@ -1745,12 +1746,47 @@ class TaskEngine:
                 if channel == "hook" and invocation_num is not None:
                     entry.hook_invocations[entry.attempt_id] = invocation_num
                 entry.attempt_count += 1
+                should_display_markdown = not entry.user_markdown_displayed
+                if channel == "hook":
+                    self._backfill_notice_card(entry)
+                    entry.user_markdown_displayed = True
                 self._save_state()
-                return {key: value for key, value in asdict(entry).items()
-                        if key not in {"issued_attempt_ids", "hook_invocations"}}
+                event = {key: value for key, value in asdict(entry).items()
+                         if key not in {"issued_attempt_ids", "hook_invocations"}}
+                if channel == "hook":
+                    event.update(
+                        should_display_markdown=should_display_markdown,
+                        notice_card=event["payload"]["notice_card"],
+                    )
+                return event
             if changed:
                 self._save_state()
             return None
+
+    def claim_display_notices(self, host_scope: str, conversation_id: str, limit: int = 3) -> list[dict]:
+        """Reserve Markdown display for active Sidecar attempts without settling delivery."""
+        with self._lock:
+            self._require_delivery_state()
+            now = self._delivery_clock()
+            events = []
+            for entry in sorted(self._outbox.values(), key=lambda item: item.created_at):
+                if len(events) >= limit:
+                    break
+                if ((entry.origin_host_scope, entry.origin_conversation_id) != (host_scope, conversation_id)
+                        or entry.state != "claimed" or entry.claim_channel != "sidecar"
+                        or entry.lease_expires_at is None or entry.lease_expires_at <= now
+                        or entry.receipt is not None or entry.user_markdown_displayed):
+                    continue
+                self._backfill_notice_card(entry)
+                entry.user_markdown_displayed = True
+                events.append({
+                    "event_id": entry.event_id, "attempt_id": entry.attempt_id,
+                    "task_id": entry.task_id, "event_kind": entry.event_kind,
+                    "notice_card": copy.deepcopy(entry.payload["notice_card"]),
+                })
+            if events:
+                self._save_state()
+            return events
 
     def _outbox_entry(self, host_scope: str, conversation_id: str, event_id: str) -> OutboxEntry:
         entry = self._outbox.get(event_id)
@@ -1821,6 +1857,15 @@ class TaskEngine:
             self._require_delivery_state()
             self._notice_attempt(host_scope, conversation_id, event_id, attempt_id)
 
+    def _backfill_notice_card(self, entry: OutboxEntry) -> bool:
+        if "notice_card" in entry.payload:
+            return False
+        rec = self._tasks.get(entry.task_id)
+        event = next((ev for ev in reversed(rec.events) if ev.seq == entry.task_event_seq
+                      and ev.event_type == entry.event_kind), None) if rec else None
+        entry.payload["notice_card"] = _notice_card(entry, rec, event)
+        return True
+
     def accept_cli_task_notice(
         self, host_scope: str, conversation_id: str, event_id: str, attempt_id: str,
     ) -> dict[str, Any]:
@@ -1828,12 +1873,7 @@ class TaskEngine:
         with self._lock:
             self._require_delivery_state()
             entry = self._notice_attempt(host_scope, conversation_id, event_id, attempt_id)
-            legacy_entry = "notice_card" not in entry.payload
-            if legacy_entry:
-                rec = self._tasks.get(entry.task_id)
-                event = next((ev for ev in reversed(rec.events) if ev.seq == entry.task_event_seq
-                              and ev.event_type == entry.event_kind), None) if rec else None
-                entry.payload["notice_card"] = _notice_card(entry, rec, event)
+            legacy_entry = self._backfill_notice_card(entry)
             now = self._delivery_clock()
             ack_current = entry.state == "claimed" and entry.attempt_id == attempt_id and entry.lease_expires_at > now
             new_receipt = entry.receipt is None

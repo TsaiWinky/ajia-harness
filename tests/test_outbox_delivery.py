@@ -558,6 +558,120 @@ def test_task_view_is_detached_from_private_snapshot_after_restart(harness):
     assert restored["cli_spec"] == row["cli_spec"] and restored["events"] == row["events"]
 
 
+def test_display_notices_requires_loopback_hook_credentials_and_explicit_scope(harness, monkeypatch):
+    action = "display-notices"
+    path = daemon.OUTBOX_PREFIX + action
+    scope = harness.state.origin_host_scope
+    body = {"origin_host_scope": scope, "conversation_id": "A"}
+    headers = {daemon.DELIVERY_TOKEN_HEADER: harness.state.delivery_tokens["hook"]}
+    assert harness.post(path, body)[0] == 403
+    assert harness.post(path, body, {"X-Approval-Token": "approver"})[0] == 403
+    assert harness.delivery(action, body, "sidecar")[0] == 403
+    for invalid in ({"conversation_id": "A"}, {"origin_host_scope": scope},
+                    body | {"origin_host_scope": "other"}, body | {"conversation_id": " "}):
+        assert harness.delivery(action, invalid)[0] == 400
+    assert harness.delivery(action, body) == (200, {"events": []})
+
+    class RemoteHandler(daemon.make_handler(harness.state)):
+        def do_POST(self):
+            self.client_address = ("192.0.2.1", 0)
+            super().do_POST()
+
+    monkeypatch.setattr(daemon, "make_handler", lambda _: RemoteHandler)
+    remote_request = in_memory_requests(harness.state)
+    assert remote_request("POST", path, json.dumps(body).encode(), headers)[0] == 403
+
+
+def test_claim_display_notices_is_bounded_scoped_and_durable(harness):
+    scope = harness.state.origin_host_scope
+    events = []
+    for conversation in ("A", "B", "A", "A", "A"):
+        tid = harness.start(conversation)
+        assert harness.engine.complete_cli_task(tid)[0]
+        events.append(harness.claim(conversation, "sidecar"))
+    first, foreign, second, third, fourth = events
+    targets = [first, second, third, fourth]
+    before = harness.snapshot()["outbox"]
+    assert harness.engine.claim_display_notices("other", "A") == []
+    assert harness.engine.claim_display_notices(scope, "A", limit=0) == []
+
+    barrier = Barrier(2)
+
+    def claim_display():
+        barrier.wait(timeout=5)
+        return harness.engine.claim_display_notices(scope, "A")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(claim_display) for _ in range(2)]
+        last, batch = sorted((future.result(timeout=5) for future in futures), key=len)
+    assert [event["event_id"] for event in batch] == [event["event_id"] for event in targets[:3]]
+    assert [event["event_id"] for event in last] == [fourth["event_id"]]
+    after = harness.snapshot()["outbox"]
+    for claimed, displayed in zip(targets, batch + last, strict=True):
+        event_id = claimed["event_id"]
+        assert displayed == {key: claimed[key] for key in ("event_id", "attempt_id", "task_id", "event_kind")} | {
+            "notice_card": claimed["payload"]["notice_card"],
+        }
+        assert after[event_id] == before[event_id] | {"user_markdown_displayed": True}
+    assert after[foreign["event_id"]] == before[foreign["event_id"]]
+
+    harness.restart()
+    assert harness.engine.claim_display_notices(scope, "A") == []
+    harness.clock.advance(OUTBOX_LEASE_SEC)
+    retry = harness.claim()
+    assert retry["event_id"] == first["event_id"] and retry["attempt_id"] != first["attempt_id"]
+    assert retry["should_display_markdown"] is False
+    assert retry["notice_card"] == first["payload"]["notice_card"]
+
+
+def test_display_notices_excludes_pending_expired_hook_claimed_and_received_events(harness):
+    scope = harness.state.origin_host_scope
+    tid = harness.start()
+    assert harness.engine.complete_cli_task(tid)[0]
+    assert harness.engine.claim_display_notices(scope, "A") == []
+    original = harness.claim("A", "sidecar")
+    harness.clock.advance(OUTBOX_LEASE_SEC)
+    assert harness.engine.claim_display_notices(scope, "A") == []
+    current = harness.claim("A", "sidecar")
+    assert harness.delivery("accept-notice", harness.notice(original, attempt_id=original["attempt_id"]))[0] == 200
+    tid = harness.start()
+    assert harness.engine.complete_cli_task(tid)[0]
+    claimed = harness.claim()
+    assert claimed["should_display_markdown"] is True
+    assert claimed["notice_card"] == claimed["payload"]["notice_card"]
+    assert harness.engine.claim_display_notices(scope, "A") == []
+    entries = harness.snapshot()["outbox"]
+    received = entries[current["event_id"]]
+    assert received["state"] == "claimed" and received["receipt"] is not None
+    assert received["user_markdown_displayed"] is False
+    assert entries[claimed["event_id"]]["user_markdown_displayed"] is True
+
+
+@pytest.mark.parametrize("channel", ["hook", "sidecar"])
+def test_display_claim_backfills_legacy_entry(harness, channel):
+    scope = harness.state.origin_host_scope
+    tid = harness.start(label="fix: Repair worker")
+    assert harness.engine.fail_cli_task(tid, "original failure")[0]
+    if channel == "sidecar":
+        harness.claim("A", "sidecar")
+
+    snapshot = harness.snapshot()
+    legacy, = snapshot["outbox"].values()
+    expected = legacy["payload"].pop("notice_card")
+    del legacy["user_markdown_displayed"]
+    harness.path.write_text(json.dumps(snapshot))
+    harness.restart()
+
+    if channel == "sidecar":
+        displayed, = harness.engine.claim_display_notices(scope, "A")
+    else:
+        displayed = harness.claim()
+        assert displayed["should_display_markdown"] is True
+    assert displayed["notice_card"] == expected
+    entry, = harness.entries(tid)
+    assert entry["user_markdown_displayed"] is True and entry["payload"]["notice_card"] == expected
+
+
 def test_restart_and_resume_preserve_the_original_recipient(harness):
     tid = harness.start()
     assert harness.engine.mark_cli_running(tid)[0]
@@ -719,19 +833,28 @@ def test_receipt_ticket_is_local_scoped_and_short_lived(harness, monkeypatch):
     assert harness.path.read_bytes() == before
 
 
-def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(harness):
+@pytest.mark.parametrize("channel", ["hook", "sidecar"])
+def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(harness, channel):
     class HookClient:
         def post(self, action, data):
-            status, result = harness.delivery(action, data)
+            status, result = harness.delivery(action, {**data, "origin_host_scope": harness.state.origin_host_scope})
             return result if status == 200 else {}
 
     tid = harness.start()
     assert harness.engine.complete_cli_task(tid)[0]
+    if channel == "sidecar":
+        harness.claim("A", "sidecar")
     assert hook.handle("PreInvocation", {"conversationId": "B", "invocationNum": 1}, HookClient) == {}
     initial = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 1}, HookClient)
     first, = harness.entries(tid)
     assert first["state"] == "claimed" and first["receipt"] is None
-    assert first["attempt_id"] in json.dumps(initial)
+    step, = initial["injectSteps"]
+    model_message = step["systemMessage"]["systemMessage"]
+    if channel == "sidecar":
+        assert model_message == ""
+    else:
+        assert first["attempt_id"] in model_message
+    assert step["systemMessage"]["metadata"]["user_markdown"].startswith("> [!TIP]\n")
     assert hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 2}, HookClient) == {}
 
     harness.clock.advance(OUTBOX_LEASE_SEC - 1)
@@ -740,8 +863,10 @@ def test_hook_redelivers_unaccepted_notice_only_to_origin_after_lease_expiry(har
     recovered = hook.handle("PreInvocation", {"conversationId": "A", "invocationNum": 4}, HookClient)
     latest, = harness.entries(tid)
     assert latest["event_id"] == first["event_id"] and latest["attempt_id"] != first["attempt_id"]
-    assert latest["attempt_id"] in json.dumps(recovered)
-    assert latest["hook_invocations"] == {first["attempt_id"]: 1, latest["attempt_id"]: 4}
+    step, = recovered["injectSteps"]
+    assert set(step["systemMessage"]) == {"systemMessage"}
+    assert latest["attempt_id"] in step["systemMessage"]["systemMessage"]
+    assert latest["hook_invocations"] == first["hook_invocations"] | {latest["attempt_id"]: 4}
     ids = {key: latest[key] for key in ("event_id", "attempt_id")}
     assert hook.handle("PreToolUse", tool_input("accept_cli_task_notice", ids, conversation="B"), HookClient) == {
         "decision": "allow",
