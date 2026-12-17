@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 from urllib.parse import quote, urlencode, urlparse
 
 import anyio
@@ -114,19 +114,6 @@ APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
 MODEL_SUMMARY_TOOLS = {
     "list_cli_tasks", "get_cli_task", "wait_cli_task", "start_cli_task",
     "rework_cli_task", "resume_cli_task", "list_cli_roles",
-}
-APP_ONLY_TOOLS = {
-    "app_list_tasks",
-    "app_watch_task",
-    "app_get_task_brief",
-    "app_get_task_diff",
-    "app_resolve_approval",
-    "app_rollback_round",
-    "app_prune_tasks",
-    "app_retry_task",
-    "app_resume_task",
-    "app_cancel_task",
-    "app_set_ui_preferences",
 }
 
 
@@ -1097,6 +1084,586 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     return tools
 
 
+@dataclass(frozen=True)
+class _ToolCall:
+    """Per-request state shared by the in-process and daemon implementations."""
+
+    name: str
+    args: dict[str, Any]
+    ctx: ServerRequestContext[Any]
+    progress_token: Any
+    engine: TaskEngine | None
+    dispatcher: CliTaskDispatcher | None
+    daemon_url: str
+
+    @property
+    def mode_tag(self) -> str:
+        return "a_inproc" if self.engine is not None else "b_adapter"
+
+    @property
+    def detail(self) -> str:
+        return self.args.get("detail", "summary")
+
+    @property
+    def task_path(self) -> str:
+        return "/tasks/" + quote(str(self.args.get("task_id", "")), safe="")
+
+    async def daemon_request(
+        self, path: str, body: dict[str, Any] | None = None, **options: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        method = "GET" if body is None else "POST"
+        request = partial(_http_json, method, f"{self.daemon_url}{path}", body, **options)
+        return await anyio.to_thread.run_sync(request)
+
+    async def task_status(self, tid: str) -> tuple[int, dict[str, Any]]:
+        if self.engine is None:
+            return await self.daemon_request(f"/tasks/{quote(tid, safe='')}/status")
+        state = self.engine.get_task_status(tid)
+        return (200, state) if state else (404, {"error": "Task not found"})
+
+    def model_result(self, body: dict, is_error: bool = False) -> types.CallToolResult:
+        if is_error:
+            return _text_result(body, is_error=True)
+        try:
+            validate_tool_payload(self.name, body)
+            if self.name in {"get_cli_task", "wait_cli_task"}:
+                task = body["task"]
+                approval = task.get("approval") or {}
+                if approval_is_pending(task):
+                    tid = task["task_id"]
+                    if self.engine is None:
+                        query = urlencode({"task_id": tid, "approval_id": approval["approval_id"]})
+                        body["approval_url"] = f"{self.daemon_url}/approve?{query}"
+                    elif self.name == "wait_cli_task":
+                        body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
+            result = body if self.detail == "full" else summarize_tool_result(self.name, body)
+            if self.name == "start_cli_task":
+                result = {**result, "conversation_delivery_bound": body.get("conversation_delivery_bound", False)}
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return _text_result({"error": f"Invalid response for {self.name}: {exc}"}, is_error=True)
+        return _text_result(result, compact=self.detail != "full")
+
+    async def forward(self, path: str, body: dict[str, Any] | None = None) -> types.CallToolResult:
+        code, data = await self.daemon_request(path, body)
+        respond = self.model_result if self.name in MODEL_SUMMARY_TOOLS else _text_result
+        return respond({"mode": self.mode_tag, **data}, is_error=code >= 400)
+
+    def app_error(self, message: str) -> types.CallToolResult:
+        payload = {"mode": self.mode_tag, "ok": False, "error": message}
+        return _text_result(payload, is_error=True, structured=True)
+
+    def task_response(self, code: int, body: dict[str, Any]) -> types.CallToolResult:
+        payload = {"mode": self.mode_tag, **body}
+        if code < 400 and isinstance(body.get("task"), dict):
+            payload["task"] = _compact_task(body["task"])
+        return _text_result(payload, is_error=code >= 400, structured=True)
+
+    def daemon_error_payload(self, view: str, code: int, body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **body,
+            "view": view,
+            "mode": self.mode_tag,
+            "daemon_unreachable": code == 503 and not bool(body.get("daemon_conflict")),
+            "daemon_url": self.daemon_url,
+        }
+
+    async def _fetch_dashboard(self, status_filter: str | None = None) -> tuple[int, dict[str, Any]]:
+        if self.engine is not None:
+            daemon = {"pid": os.getpid(), "base_url": None, "uptime_sec": 0.0}
+            return 200, dashboard_payload(
+                self.engine.list_tasks(include_events=False), self.mode_tag, daemon, read_ui_preferences(), status=status_filter,
+            )
+        qs = f"?status={quote(status_filter, safe='')}" if status_filter else ""
+        code, data = await self.daemon_request(f"/api/tasks{qs}")
+        if code >= 400:
+            return code, self.daemon_error_payload("dashboard", code, data)
+        return 200, dashboard_payload(
+            data.get("tasks") or [], self.mode_tag, data.get("daemon"), data.get("ui_preferences"),
+            counts=data.get("counts"),
+        )
+
+    async def _fetch_brief(self, tid: str, aid: str | None = None) -> tuple[int, dict[str, Any]]:
+        if self.engine is not None:
+            task = self.engine.get_task(tid)
+            if not task:
+                return 404, {"error": f"Task not found: {tid}"}
+            return 200, brief_payload(task, self.mode_tag, read_ui_preferences())
+
+        # A click can race a decision. A stale approval ID falls back to the current task for reads only.
+        if aid:
+            q = urlencode({"task_id": tid, "approval_id": aid, "include_diff": "0"})
+            code, data = await self.daemon_request(f"/api/approve?{q}")
+        if not aid or code == 400:
+            code, data = await self.daemon_request(
+                f"/tasks/{quote(tid, safe='')}?include_worktree=1&include_ui_preferences=1"
+            )
+        if code >= 400:
+            return code, self.daemon_error_payload("brief", code, data)
+        if not isinstance(data.get("task"), dict):
+            return 502, self.daemon_error_payload("brief", 502, {"error": "Invalid task response"})
+        return 200, brief_payload(
+            data["task"], self.mode_tag, data.get("ui_preferences"), self.daemon_url, has_diff=bool(data.get("has_diff")),
+        )
+
+
+async def get_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        rec = call.engine.get_task(str(args["task_id"]), after_seq=int(args.get("after_seq", 0)))
+        if not rec:
+            return _text_result({"error": f"Task not found: {args['task_id']}"}, is_error=True)
+        return call.model_result({"mode": "a_inproc", "task": rec})
+    return await call.forward(f"{call.task_path}?after_seq={int(args.get('after_seq', 0))}")
+
+
+async def accept_cli_task_notice(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        return _text_result({"error": "Notice receipts require Mode B. Use wait_cli_task in Mode A."}, is_error=True)
+    fields = ("event_id", "attempt_id", "origin_conversation_id", "notice_receipt_ticket")
+    if any(not isinstance(args.get(key), str) or not args[key].strip() for key in fields):
+        return _text_result({"error": "A notice and trusted Hook receipt credentials are required."}, is_error=True)
+    payload = {key: args[key] for key in fields}
+    payload["conversation_id"] = payload.pop("origin_conversation_id")
+    code, body = await call.daemon_request(
+        "/internal/outbox/accept-notice", payload, timeout=3.0, _allow_auto_start=False,
+    )
+    if code != 200:
+        return _text_result(body, is_error=True, structured=True, compact=True)
+    receipt = body["receipt"]
+    intent = receipt["intent"]
+    return _text_result({
+        "receipt": receipt["event_id"], "event_kind": intent["event_kind"], "task_id": intent["task_id"],
+    }, structured=body, compact=True)
+
+
+async def wait_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    legacy_watch_id = args.get("watch_id")
+    after_seq = int(args.get("after_seq", 0))
+    statuses = args.get("statuses", WATCH_STATUSES)
+    target_statuses = set(statuses)
+    default_statuses = target_statuses == set(WATCH_STATUSES)
+    initial_wait = legacy_watch_id is None and after_seq == 0 and default_statuses
+    timeout_sec = args.get("timeout_sec")
+    if timeout_sec is None:
+        timeout_sec = INITIAL_WAIT_SEC if initial_wait else LONG_WAIT_SEC
+    wait_sec = float(timeout_sec)
+    if not 1 <= wait_sec <= 300:
+        return _text_result({"error": "timeout_sec must be between 1 and 300"}, is_error=True)
+    if call.engine is not None:
+        ok, result = await anyio.to_thread.run_sync(partial(
+            call.engine.wait_for_task, tid, target_statuses=target_statuses,
+            after_seq=after_seq, timeout_sec=wait_sec,
+        ))
+        code, body = (200, result) if ok else (404, {"error": result})
+    else:
+        query = urlencode({
+            "after_seq": after_seq, "wait_sec": wait_sec, "statuses": ",".join(statuses), "include_worktree": 1,
+        })
+        code, body = await call.daemon_request(f"/tasks/{quote(tid, safe='')}?{query}", timeout=wait_sec + 15)
+    return call.model_result({"mode": call.mode_tag, **body}, is_error=code >= 400)
+
+
+async def list_cli_tasks(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        tasks = call.engine.list_tasks(status=args.get("status"))
+        return call.model_result({"mode": "a_inproc", "tasks": tasks})
+    status = args.get("status")
+    return await call.forward("/tasks?" + urlencode({"status": status}) if status else "/tasks")
+
+
+async def cancel_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        ok, res = call.dispatcher.cancel_and_cleanup(
+            str(args["task_id"]), reason=str(args.get("reason", "user_requested"))
+        )
+        return _text_result({"mode": "a_inproc", "ok": ok, "result": res}, is_error=not ok)
+    return await call.forward(call.task_path + "/cancel", {"reason": args.get("reason", "user_requested")})
+
+
+async def steer_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        ok, res = call.engine.steer_task(str(args["task_id"]), instruction=str(args["instruction"]))
+        return _text_result({"mode": "a_inproc", "ok": ok, "result": res}, is_error=not ok)
+    return await call.forward(call.task_path + "/steer", {"instruction": str(args["instruction"])})
+
+
+async def start_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        if args.get("origin_binding_ticket") is not None:
+            return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
+        try:
+            rec = call.engine.start_cli_task(**cli_task_options(args))
+        except ValueError as exc:
+            return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
+        call.dispatcher.poll_and_dispatch()
+        return call.model_result({"mode": "a_inproc", "task": rec})
+    keys = (*CLI_START_ARGUMENTS, "origin_conversation_id", "origin_binding_ticket")
+    payload = {key: args[key] for key in keys if args.get(key) is not None}
+    if payload.get("origin_binding_ticket") is None:
+        # Preserve the existing Mode B request defaults for legacy callers.
+        defaults = dict.fromkeys(("role", "label", "agent", "sandbox", "model", "effort",
+                                  "timeout_sec", "auto_review", "review_policy"))
+        payload = {**defaults, "repo_root": args.get("repo_root", str(BASE_DIR)),
+                   "depends_on": [], **payload}
+    return await call.forward("/cli-tasks", payload)
+
+
+async def rework_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        tid = str(args["task_id"])
+        ok, res = call.dispatcher.resolve_approval(
+            task_id=tid, approval_id=args.get("approval_id"), decision="rework",
+            source="mcp_mode_a", trusted=False, steer_note=args["feedback"],
+        )
+        if ok:
+            call.dispatcher.poll_and_dispatch()
+        return call.model_result({"mode": call.mode_tag, "ok": ok, "task" if ok else "error": res}, is_error=not ok)
+    return await call.forward(call.task_path + "/rework", {
+        "approval_id": args.get("approval_id"), "feedback": args["feedback"],
+        "source": "mcp_mode_b", "trusted": False,
+    })
+
+
+async def resume_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        tid = str(args["task_id"])
+        ok, res = call.dispatcher.resume_cli_task(
+            task_id=tid, instruction=args.get("instruction"),
+            timeout_sec=args.get("timeout_sec"), source="mcp_mode_a",
+        )
+        if ok:
+            call.dispatcher.poll_and_dispatch()
+        return call.model_result({"mode": call.mode_tag, "ok": ok, "task" if ok else "error": res}, is_error=not ok)
+    return await call.forward(call.task_path + "/resume", {
+        "instruction": args.get("instruction"), "timeout_sec": args.get("timeout_sec"), "source": "mcp_mode_b",
+    })
+
+
+async def inspect_cli_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        rec = call.engine.get_task(str(args["task_id"]))
+        if not rec:
+            return _text_result({"error": f"Task not found: {args['task_id']}"}, is_error=True)
+        ok, res = WorktreeManager.inspect_task_content(
+            rec,
+            mode=str(args.get("mode", "diff")),
+            file_path=args.get("file_path"),
+            start_line=args.get("start_line"),
+            end_line=args.get("end_line"),
+            offset=int(args.get("offset", 0)),
+            max_chars=int(args.get("max_chars", 30000)),
+        )
+        return _text_result(
+            {"mode": "a_inproc", **res} if ok and isinstance(res, dict) else {"mode": "a_inproc", "error": res},
+            is_error=not ok,
+        )
+    query = {
+        "mode": str(args.get("mode", "diff")), "offset": int(args.get("offset", 0)),
+        "max_chars": int(args.get("max_chars", 30000)),
+    }
+    query.update({k: args[k] for k in ("file_path", "start_line", "end_line") if args.get(k) is not None})
+    return await call.forward(f"{call.task_path}/inspect?{urlencode(query)}")
+
+
+async def list_cli_roles(call: _ToolCall) -> types.CallToolResult:
+    if call.engine is not None:
+        return call.model_result({"mode": "a_inproc", **cli_roles_payload(full=call.detail == "full")})
+    return await call.forward("/roles?detail=full" if call.detail == "full" else "/roles")
+
+
+async def open_harness_ui(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid_opt = args.get("task_id")
+    req_view = args.get("view")
+    legacy = "watch" in args or "notify_after_merge" in args
+    if isinstance(tid_opt, str) and tid_opt.strip() and req_view != "dashboard":
+        if legacy:
+            # The host may discard large UI tool results. Send the compact
+            # result and let the pane load its brief separately.
+            code_u, state = await call.task_status(tid_opt.strip())
+            if code_u == 200:
+                payload_u = {"view": "brief", "task": state, "load_brief": True}
+            elif code_u >= 400:
+                payload_u = call.daemon_error_payload("brief", code_u, state)
+            else:
+                payload_u = state
+        else:
+            code_u, payload_u = await call._fetch_brief(tid_opt.strip())
+        summary = (
+            f"Opened Ajia Harness Brief for task {tid_opt.strip()}."
+            if code_u < 400
+            else f"Ajia Harness UI error ({code_u}): {payload_u.get('error', 'unknown')}"
+        )
+    else:
+        code_u, payload_u = await call._fetch_dashboard()
+        counts = payload_u.get("counts") or {}
+        daemon_state = "conflict" if payload_u.get("daemon_conflict") else "unreachable"
+        summary = (
+            f"Opened Ajia Harness Control Tower ({counts.get('total', 0)} tasks, "
+            f"{counts.get('waiting_for_approval', 0)} waiting for approval)."
+            if code_u < 400
+            else f"Ajia Harness UI daemon {daemon_state} ({code_u}): {payload_u.get('error', 'unknown')}"
+        )
+    if code_u < 400 and legacy:
+        summary += " Use wait_cli_task to follow task progress."
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=summary)],
+        structured_content=payload_u,
+        isError=False if code_u == 503 else code_u >= 400,
+    )
+
+
+async def app_watch_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    code_w, status = await call.task_status(tid)
+    body_w = {**status, "accepted": False}
+    return _text_result(body_w, is_error=code_w >= 400, structured=True)
+
+
+async def app_list_tasks(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    code_l, payload_l = await call._fetch_dashboard(args.get("status"))
+    return _text_result(payload_l, is_error=code_l >= 400, structured=True)
+
+
+async def app_get_task_brief(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    code_b, payload_b = await call._fetch_brief(str(args["task_id"]), args.get("approval_id"))
+    return _text_result(payload_b, is_error=code_b >= 400, structured=True)
+
+
+async def app_get_task_diff(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    file_path = args.get("file_path")
+    offset = int(args.get("offset", 0))
+    max_chars = int(args.get("max_chars", 50000))
+    round_num = args.get("round")
+    if call.engine is not None:
+        rec = call.engine.get_task(tid)
+        if not rec:
+            err = {"mode": call.mode_tag, "error": f"Task not found: {tid}"}
+            return _text_result(err, is_error=True, structured=True)
+        ok, data = parsed_task_diff(rec, file_path, offset, max_chars, round_num)
+    else:
+        query = {"mode": "diff", "parsed": "1", "offset": offset, "max_chars": max_chars}
+        if file_path:
+            query["file_path"] = str(file_path)
+        if round_num is not None:
+            query["round"] = round_num
+        code, data = await call.daemon_request(f"/tasks/{quote(tid, safe='')}/inspect?{urlencode(query)}")
+        ok = code < 400
+    return _text_result({"mode": call.mode_tag, **data}, is_error=not ok, structured=True)
+
+
+async def app_resolve_approval(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    aid = str(args["approval_id"])
+    decision = str(args["decision"])
+    steer_note = args.get("steer_note")
+    approve = decision in {"approve", "approved"}
+    if not approve and decision not in {"reject", "rework", "continue_review"}:
+        return call.app_error(f"Invalid decision: {decision}")
+    try:
+        subject_args = approval_options(args, approve=approve)
+    except ValueError as exc:
+        return call.app_error(str(exc))
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        ok_r, res_r = await anyio.to_thread.run_sync(partial(
+            call.dispatcher.resolve_approval,
+            task_id=tid,
+            approval_id=aid,
+            decision=decision,
+            source="mcp_app_ui",
+            trusted=True,
+            steer_note=steer_note,
+            **subject_args,
+        ))
+        if ok_r:
+            call.dispatcher.poll_and_dispatch()
+            return call.task_response(200, {"ok": True, "task": res_r})
+        return call.app_error(str(res_r))
+    request = partial(
+        _http_json,
+        "POST",
+        f"{call.daemon_url.rstrip('/')}/api/approve",
+        {
+            "task_id": tid,
+            "approval_id": aid,
+            "decision": decision,
+            "steer_note": steer_note,
+            "source": "mcp_app_ui",
+            "protocol_version": PANE_PROTOCOL_VERSION,
+            **subject_args,
+        },
+    )
+    if approve and type(call.progress_token) in (str, int):
+        code_r, body_r = await _approval_with_progress(call.ctx, call.progress_token, request)
+    else:
+        code_r, body_r = await anyio.to_thread.run_sync(request)
+    return call.task_response(code_r, body_r)
+
+
+async def app_rollback_round(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = args.get("task_id")
+    target_round, rollback_mode = args.get("target_round"), args.get("mode")
+    steer_note = args.get("steer_note")
+    request_id, expected_seq = args.get("request_id"), args.get("expected_event_seq")
+    if not isinstance(tid, str) or not tid.strip():
+        error = "task_id must be a non-empty string"
+    else:
+        error = rollback_request_error(target_round, rollback_mode, steer_note, request_id, expected_seq)
+    if error:
+        return call.app_error(error)
+
+    source = "mcp_app_ui"
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        ok, result = await anyio.to_thread.run_sync(partial(
+            call.dispatcher.rollback_round, tid, target_round,
+            mode=rollback_mode, steer_note=steer_note, source=source, request_id=request_id,
+            expected_event_seq=expected_seq, dispatch_rework=True,
+        ))
+        code, body = (200, {"ok": True, "task": result}) if ok else (400, {"ok": False, "error": result})
+    else:
+        code, body = await call.daemon_request(
+            f"/api/tasks/{quote(tid, safe='')}/rollback",
+            {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note,
+             "source": source, "protocol_version": PANE_PROTOCOL_VERSION,
+             "request_id": request_id, "expected_event_seq": expected_seq},
+            timeout=120.0,
+        )
+    return call.task_response(code, body)
+
+
+async def app_prune_tasks(call: _ToolCall) -> types.CallToolResult:
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        pruned = await anyio.to_thread.run_sync(prune_terminal_tasks, call.engine, call.dispatcher)
+        payload_p = {"mode": call.mode_tag, "ok": True, "pruned_count": len(pruned)}
+        return _text_result(payload_p, structured=True)
+    code_p, body_p = await call.daemon_request("/tasks/prune", {})
+    pruned_list = body_p.get("pruned") if isinstance(body_p.get("pruned"), list) else []
+    payload_p = {"mode": call.mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
+    return _text_result(payload_p, is_error=code_p >= 400, structured=True)
+
+
+async def app_cancel_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = args.get("task_id")
+    try:
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError("task_id must be a non-empty string")
+        reason = normalize_cancel_reason(args.get("reason"))
+    except ValueError as exc:
+        return call.app_error(str(exc))
+
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        try:
+            ok, result = await anyio.to_thread.run_sync(
+                partial(call.dispatcher.cancel_and_cleanup, tid, reason=reason),
+            )
+        except StateCommitError:
+            ok, result = False, "Task state could not be committed"
+        body = {"task": result} if ok else {"error": result}
+    else:
+        code, body = await call.daemon_request(f"/tasks/{quote(tid, safe='')}/cancel", {"reason": reason})
+        ok = code < 400
+    return call.task_response(200 if ok else 400, {**body, "mode": call.mode_tag, "ok": ok})
+
+
+async def app_retry_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        ok, result = call.engine.retry_cli_task(tid)
+        if not ok:
+            return call.app_error(str(result))
+        call.dispatcher.poll_and_dispatch()
+        return call.task_response(200, {"ok": True, "task": result})
+    code, body = await call.daemon_request(f"/tasks/{quote(tid, safe='')}/retry", {})
+    return call.task_response(code, {"ok": code < 400, **body})
+
+
+async def app_resume_task(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    tid = str(args["task_id"])
+    options = {"instruction": args.get("instruction"), "source": "mcp_app_ui"}
+    if call.engine is not None:
+        assert call.dispatcher is not None
+        ok, result = call.dispatcher.resume_cli_task(tid, **options)
+        if not ok:
+            return call.app_error(str(result))
+        call.dispatcher.poll_and_dispatch()
+        return call.task_response(200, {"ok": True, "task": result})
+    code, body = await call.daemon_request(f"/tasks/{quote(tid, safe='')}/resume", options)
+    return call.task_response(code, {"ok": code < 400, **body})
+
+
+async def app_set_ui_preferences(call: _ToolCall) -> types.CallToolResult:
+    args = call.args
+    if call.engine is not None:
+        try:
+            prefs = write_ui_preferences({"locale": args.get("locale")})
+        except (TypeError, ValueError) as exc:
+            return call.app_error(str(exc))
+        except OSError:
+            return call.app_error("UI preferences could not be saved")
+        payload_up = {"mode": call.mode_tag, "ok": True, "ui_preferences": prefs}
+        return _text_result(payload_up, structured=True)
+    code_up, body_up = await call.daemon_request("/api/ui-preferences", {"locale": args.get("locale")})
+    ok_up = code_up < 400 and body_up.get("ok") is not False
+    payload_up = {**body_up, "mode": call.mode_tag, "ok": ok_up}
+    return _text_result(payload_up, is_error=not ok_up, structured=True)
+
+
+TOOL_HANDLERS: dict[str, Callable[[_ToolCall], Awaitable[types.CallToolResult]]] = {
+    "get_cli_task": get_cli_task,
+    "accept_cli_task_notice": accept_cli_task_notice,
+    "wait_cli_task": wait_cli_task,
+    "list_cli_tasks": list_cli_tasks,
+    "cancel_cli_task": cancel_cli_task,
+    "steer_cli_task": steer_cli_task,
+    "start_cli_task": start_cli_task,
+    "rework_cli_task": rework_cli_task,
+    "resume_cli_task": resume_cli_task,
+    "inspect_cli_task": inspect_cli_task,
+    "list_cli_roles": list_cli_roles,
+    "open_harness_ui": open_harness_ui,
+    "app_watch_task": app_watch_task,
+    "app_list_tasks": app_list_tasks,
+    "app_get_task_brief": app_get_task_brief,
+    "app_get_task_diff": app_get_task_diff,
+    "app_resolve_approval": app_resolve_approval,
+    "app_rollback_round": app_rollback_round,
+    "app_prune_tasks": app_prune_tasks,
+    "app_cancel_task": app_cancel_task,
+    "app_retry_task": app_retry_task,
+    "app_resume_task": app_resume_task,
+    "app_set_ui_preferences": app_set_ui_preferences,
+}
+
+
 async def run_server(
     mode: str,
     daemon_url: str,
@@ -1116,21 +1683,6 @@ async def run_server(
 
     engine: TaskEngine | None = TaskEngine(mode="mode_a_inproc") if mode == "a" else None
     dispatcher: CliTaskDispatcher | None = CliTaskDispatcher(engine=engine) if engine is not None else None
-
-    mode_tag = "a_inproc" if engine is not None else "b_adapter"
-
-    async def daemon_request(
-        path: str, body: dict[str, Any] | None = None, **options: Any,
-    ) -> tuple[int, dict[str, Any]]:
-        method = "GET" if body is None else "POST"
-        request = partial(_http_json, method, f"{daemon_url}{path}", body, **options)
-        return await anyio.to_thread.run_sync(request)
-
-    async def task_status(tid: str) -> tuple[int, dict[str, Any]]:
-        if engine is None:
-            return await daemon_request(f"/tasks/{quote(tid, safe='')}/status")
-        state = engine.get_task_status(tid)
-        return (200, state) if state else (404, {"error": "Task not found"})
 
     @asynccontextmanager
     async def lifespan(_srv: Server[Any]) -> AsyncIterator[dict[str, Any]]:
@@ -1176,28 +1728,6 @@ async def run_server(
         if name in MODEL_SUMMARY_TOOLS and detail not in ("summary", "full"):
             return _text_result({"error": "detail must be summary or full"}, is_error=True)
 
-        def model_result(body: dict, is_error: bool = False) -> types.CallToolResult:
-            if is_error:
-                return _text_result(body, is_error=True)
-            try:
-                validate_tool_payload(name, body)
-                if name in {"get_cli_task", "wait_cli_task"}:
-                    task = body["task"]
-                    approval = task.get("approval") or {}
-                    if approval_is_pending(task):
-                        tid = task["task_id"]
-                        if engine is None:
-                            query = urlencode({"task_id": tid, "approval_id": approval["approval_id"]})
-                            body["approval_url"] = f"{daemon_url}/approve?{query}"
-                        elif name == "wait_cli_task":
-                            body["approval_ui"] = {"tool": "open_harness_ui", "arguments": {"task_id": tid}}
-                result = body if detail == "full" else summarize_tool_result(name, body)
-                if name == "start_cli_task":
-                    result = {**result, "conversation_delivery_bound": body.get("conversation_delivery_bound", False)}
-            except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                return _text_result({"error": f"Invalid response for {name}: {exc}"}, is_error=True)
-            return _text_result(result, compact=detail != "full")
-
         req_id = ctx.request_id
         if isinstance(ctx.meta, dict):
             progress_token = ctx.meta.get("progressToken", ctx.meta.get("progress_token"))
@@ -1211,446 +1741,18 @@ async def run_server(
             args=args,
         )
 
-        if name == "accept_cli_task_notice":
-            if engine is not None:
-                return _text_result({"error": "Notice receipts require Mode B. Use wait_cli_task in Mode A."}, is_error=True)
-            fields = ("event_id", "attempt_id", "origin_conversation_id", "notice_receipt_ticket")
-            if any(not isinstance(args.get(key), str) or not args[key].strip() for key in fields):
-                return _text_result({"error": "A notice and trusted Hook receipt credentials are required."}, is_error=True)
-            payload = {key: args[key] for key in fields}
-            payload["conversation_id"] = payload.pop("origin_conversation_id")
-            code, body = await daemon_request(
-                "/internal/outbox/accept-notice", payload, timeout=3.0, _allow_auto_start=False,
-            )
-            if code != 200:
-                return _text_result(body, is_error=True, structured=True, compact=True)
-            receipt = body["receipt"]
-            intent = receipt["intent"]
-            return _text_result({
-                "receipt": receipt["event_id"], "event_kind": intent["event_kind"], "task_id": intent["task_id"],
-            }, structured=body, compact=True)
-
-        if name == "wait_cli_task":
-            tid = str(args["task_id"])
-            legacy_watch_id = args.get("watch_id")
-            after_seq = int(args.get("after_seq", 0))
-            statuses = args.get("statuses", WATCH_STATUSES)
-            target_statuses = set(statuses)
-            default_statuses = target_statuses == set(WATCH_STATUSES)
-            initial_wait = legacy_watch_id is None and after_seq == 0 and default_statuses
-            timeout_sec = args.get("timeout_sec")
-            if timeout_sec is None:
-                timeout_sec = INITIAL_WAIT_SEC if initial_wait else LONG_WAIT_SEC
-            wait_sec = float(timeout_sec)
-            if not 1 <= wait_sec <= 300:
-                return _text_result({"error": "timeout_sec must be between 1 and 300"}, is_error=True)
-            if engine is not None:
-                ok, result = await anyio.to_thread.run_sync(partial(
-                    engine.wait_for_task, tid, target_statuses=target_statuses,
-                    after_seq=after_seq, timeout_sec=wait_sec,
-                ))
-                code, body = (200, result) if ok else (404, {"error": result})
-            else:
-                query = urlencode({
-                    "after_seq": after_seq, "wait_sec": wait_sec, "statuses": ",".join(statuses), "include_worktree": 1,
-                })
-                code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}?{query}", timeout=wait_sec + 15)
-            return model_result({"mode": mode_tag, **body}, is_error=code >= 400)
-
-        if name == "open_harness_ui" or name in APP_ONLY_TOOLS:
-            def app_error(message: str) -> types.CallToolResult:
-                payload = {"mode": mode_tag, "ok": False, "error": message}
-                return _text_result(payload, is_error=True, structured=True)
-
-            def task_response(code: int, body: dict[str, Any]) -> types.CallToolResult:
-                payload = {"mode": mode_tag, **body}
-                if code < 400 and isinstance(body.get("task"), dict):
-                    payload["task"] = _compact_task(body["task"])
-                return _text_result(payload, is_error=code >= 400, structured=True)
-
-            if name in {"app_resolve_approval", "app_rollback_round"} and (
-                type(args.get("protocol_version")) is not int or args["protocol_version"] != PANE_PROTOCOL_VERSION
-            ):
-                return app_error("请刷新 Ajia Harness 侧边栏后重试。")
-
-            def daemon_error_payload(view: str, code: int, body: dict[str, Any]) -> dict[str, Any]:
-                return {
-                    **body,
-                    "view": view,
-                    "mode": mode_tag,
-                    "daemon_unreachable": code == 503 and not bool(body.get("daemon_conflict")),
-                    "daemon_url": daemon_url,
-                }
-
-            async def _fetch_dashboard(status_filter: str | None = None) -> tuple[int, dict[str, Any]]:
-                if engine is not None:
-                    daemon = {"pid": os.getpid(), "base_url": None, "uptime_sec": 0.0}
-                    return 200, dashboard_payload(
-                        engine.list_tasks(include_events=False), mode_tag, daemon, read_ui_preferences(), status=status_filter,
-                    )
-                qs = f"?status={quote(status_filter, safe='')}" if status_filter else ""
-                code, data = await daemon_request(f"/api/tasks{qs}")
-                if code >= 400:
-                    return code, daemon_error_payload("dashboard", code, data)
-                return 200, dashboard_payload(
-                    data.get("tasks") or [], mode_tag, data.get("daemon"), data.get("ui_preferences"),
-                    counts=data.get("counts"),
-                )
-
-            async def _fetch_brief(tid: str, aid: str | None = None) -> tuple[int, dict[str, Any]]:
-                if engine is not None:
-                    task = engine.get_task(tid)
-                    if not task:
-                        return 404, {"error": f"Task not found: {tid}"}
-                    return 200, brief_payload(task, mode_tag, read_ui_preferences())
-
-                # A click can race a decision. A stale approval ID falls back to the current task for reads only.
-                if aid:
-                    q = urlencode({"task_id": tid, "approval_id": aid, "include_diff": "0"})
-                    code, data = await daemon_request(f"/api/approve?{q}")
-                if not aid or code == 400:
-                    code, data = await daemon_request(
-                        f"/tasks/{quote(tid, safe='')}?include_worktree=1&include_ui_preferences=1"
-                    )
-                if code >= 400:
-                    return code, daemon_error_payload("brief", code, data)
-                if not isinstance(data.get("task"), dict):
-                    return 502, daemon_error_payload("brief", 502, {"error": "Invalid task response"})
-                return 200, brief_payload(
-                    data["task"], mode_tag, data.get("ui_preferences"), daemon_url, has_diff=bool(data.get("has_diff")),
-                )
-
-            if name == "open_harness_ui":
-                tid_opt = args.get("task_id")
-                req_view = args.get("view")
-                legacy = "watch" in args or "notify_after_merge" in args
-                if isinstance(tid_opt, str) and tid_opt.strip() and req_view != "dashboard":
-                    if legacy:
-                        # The host may discard large UI tool results. Send the compact
-                        # result and let the pane load its brief separately.
-                        code_u, state = await task_status(tid_opt.strip())
-                        if code_u == 200:
-                            payload_u = {"view": "brief", "task": state, "load_brief": True}
-                        elif code_u >= 400:
-                            payload_u = daemon_error_payload("brief", code_u, state)
-                        else:
-                            payload_u = state
-                    else:
-                        code_u, payload_u = await _fetch_brief(tid_opt.strip())
-                    summary = (
-                        f"Opened Ajia Harness Brief for task {tid_opt.strip()}."
-                        if code_u < 400
-                        else f"Ajia Harness UI error ({code_u}): {payload_u.get('error', 'unknown')}"
-                    )
-                else:
-                    code_u, payload_u = await _fetch_dashboard()
-                    counts = payload_u.get("counts") or {}
-                    daemon_state = "conflict" if payload_u.get("daemon_conflict") else "unreachable"
-                    summary = (
-                        f"Opened Ajia Harness Control Tower ({counts.get('total', 0)} tasks, "
-                        f"{counts.get('waiting_for_approval', 0)} waiting for approval)."
-                        if code_u < 400
-                        else f"Ajia Harness UI daemon {daemon_state} ({code_u}): {payload_u.get('error', 'unknown')}"
-                    )
-                if code_u < 400 and legacy:
-                    summary += " Use wait_cli_task to follow task progress."
-                return types.CallToolResult(
-                    content=[types.TextContent(type="text", text=summary)],
-                    structured_content=payload_u,
-                    isError=False if code_u == 503 else code_u >= 400,
-                )
-
-            if name == "app_watch_task":
-                tid = str(args["task_id"])
-                code_w, status = await task_status(tid)
-                body_w = {**status, "accepted": False}
-                return _text_result(body_w, is_error=code_w >= 400, structured=True)
-
-            if name == "app_list_tasks":
-                code_l, payload_l = await _fetch_dashboard(args.get("status"))
-                return _text_result(payload_l, is_error=code_l >= 400, structured=True)
-
-            if name == "app_get_task_brief":
-                code_b, payload_b = await _fetch_brief(str(args["task_id"]), args.get("approval_id"))
-                return _text_result(payload_b, is_error=code_b >= 400, structured=True)
-
-            if name == "app_get_task_diff":
-                tid = str(args["task_id"])
-                file_path = args.get("file_path")
-                offset = int(args.get("offset", 0))
-                max_chars = int(args.get("max_chars", 50000))
-                round_num = args.get("round")
-                if engine is not None:
-                    rec = engine.get_task(tid)
-                    if not rec:
-                        err = {"mode": mode_tag, "error": f"Task not found: {tid}"}
-                        return _text_result(err, is_error=True, structured=True)
-                    ok, data = parsed_task_diff(rec, file_path, offset, max_chars, round_num)
-                else:
-                    query = {"mode": "diff", "parsed": "1", "offset": offset, "max_chars": max_chars}
-                    if file_path:
-                        query["file_path"] = str(file_path)
-                    if round_num is not None:
-                        query["round"] = round_num
-                    code, data = await daemon_request(f"/tasks/{quote(tid, safe='')}/inspect?{urlencode(query)}")
-                    ok = code < 400
-                return _text_result({"mode": mode_tag, **data}, is_error=not ok, structured=True)
-
-            if name == "app_resolve_approval":
-                tid = str(args["task_id"])
-                aid = str(args["approval_id"])
-                decision = str(args["decision"])
-                steer_note = args.get("steer_note")
-                approve = decision in {"approve", "approved"}
-                if not approve and decision not in {"reject", "rework", "continue_review"}:
-                    return app_error(f"Invalid decision: {decision}")
-                try:
-                    subject_args = approval_options(args, approve=approve)
-                except ValueError as exc:
-                    return app_error(str(exc))
-                if engine is not None:
-                    assert dispatcher is not None
-                    ok_r, res_r = await anyio.to_thread.run_sync(partial(
-                        dispatcher.resolve_approval,
-                        task_id=tid,
-                        approval_id=aid,
-                        decision=decision,
-                        source="mcp_app_ui",
-                        trusted=True,
-                        steer_note=steer_note,
-                        **subject_args,
-                    ))
-                    if ok_r:
-                        dispatcher.poll_and_dispatch()
-                        return task_response(200, {"ok": True, "task": res_r})
-                    return app_error(str(res_r))
-                request = partial(
-                    _http_json,
-                    "POST",
-                    f"{daemon_url.rstrip('/')}/api/approve",
-                    {
-                        "task_id": tid,
-                        "approval_id": aid,
-                        "decision": decision,
-                        "steer_note": steer_note,
-                        "source": "mcp_app_ui",
-                        "protocol_version": PANE_PROTOCOL_VERSION,
-                        **subject_args,
-                    },
-                )
-                if approve and type(progress_token) in (str, int):
-                    code_r, body_r = await _approval_with_progress(ctx, progress_token, request)
-                else:
-                    code_r, body_r = await anyio.to_thread.run_sync(request)
-                return task_response(code_r, body_r)
-
-            if name == "app_rollback_round":
-                tid = args.get("task_id")
-                target_round, rollback_mode = args.get("target_round"), args.get("mode")
-                steer_note = args.get("steer_note")
-                request_id, expected_seq = args.get("request_id"), args.get("expected_event_seq")
-                if not isinstance(tid, str) or not tid.strip():
-                    error = "task_id must be a non-empty string"
-                else:
-                    error = rollback_request_error(target_round, rollback_mode, steer_note, request_id, expected_seq)
-                if error:
-                    return app_error(error)
-
-                source = "mcp_app_ui"
-                if engine is not None:
-                    assert dispatcher is not None
-                    ok, result = await anyio.to_thread.run_sync(partial(
-                        dispatcher.rollback_round, tid, target_round,
-                        mode=rollback_mode, steer_note=steer_note, source=source, request_id=request_id,
-                        expected_event_seq=expected_seq, dispatch_rework=True,
-                    ))
-                    code, body = (200, {"ok": True, "task": result}) if ok else (400, {"ok": False, "error": result})
-                else:
-                    code, body = await daemon_request(
-                        f"/api/tasks/{quote(tid, safe='')}/rollback",
-                        {"target_round": target_round, "mode": rollback_mode, "steer_note": steer_note,
-                         "source": source, "protocol_version": PANE_PROTOCOL_VERSION,
-                         "request_id": request_id, "expected_event_seq": expected_seq},
-                        timeout=120.0,
-                    )
-                return task_response(code, body)
-
-            if name == "app_prune_tasks":
-                if engine is not None:
-                    assert dispatcher is not None
-                    pruned = await anyio.to_thread.run_sync(prune_terminal_tasks, engine, dispatcher)
-                    payload_p = {"mode": mode_tag, "ok": True, "pruned_count": len(pruned)}
-                    return _text_result(payload_p, structured=True)
-                code_p, body_p = await daemon_request("/tasks/prune", {})
-                pruned_list = body_p.get("pruned") if isinstance(body_p.get("pruned"), list) else []
-                payload_p = {"mode": mode_tag, "ok": code_p < 400, "pruned_count": len(pruned_list), **body_p}
-                return _text_result(payload_p, is_error=code_p >= 400, structured=True)
-
-            if name == "app_cancel_task":
-                tid = args.get("task_id")
-                try:
-                    if not isinstance(tid, str) or not tid.strip():
-                        raise ValueError("task_id must be a non-empty string")
-                    reason = normalize_cancel_reason(args.get("reason"))
-                except ValueError as exc:
-                    return app_error(str(exc))
-
-                if engine is not None:
-                    assert dispatcher is not None
-                    try:
-                        ok, result = await anyio.to_thread.run_sync(
-                            partial(dispatcher.cancel_and_cleanup, tid, reason=reason),
-                        )
-                    except StateCommitError:
-                        ok, result = False, "Task state could not be committed"
-                    body = {"task": result} if ok else {"error": result}
-                else:
-                    code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}/cancel", {"reason": reason})
-                    ok = code < 400
-                return task_response(200 if ok else 400, {**body, "mode": mode_tag, "ok": ok})
-
-            if name in {"app_retry_task", "app_resume_task"}:
-                tid = str(args["task_id"])
-                retry = name == "app_retry_task"
-                options = {} if retry else {"instruction": args.get("instruction"), "source": "mcp_app_ui"}
-                if engine is not None:
-                    assert dispatcher is not None
-                    if retry:
-                        ok, result = engine.retry_cli_task(tid)
-                    else:
-                        ok, result = dispatcher.resume_cli_task(tid, **options)
-                    if not ok:
-                        return app_error(str(result))
-                    dispatcher.poll_and_dispatch()
-                    return task_response(200, {"ok": True, "task": result})
-                action = "retry" if retry else "resume"
-                code, body = await daemon_request(f"/tasks/{quote(tid, safe='')}/{action}", options)
-                return task_response(code, {"ok": code < 400, **body})
-
-            if name == "app_set_ui_preferences":
-                if engine is not None:
-                    try:
-                        prefs = write_ui_preferences({"locale": args.get("locale")})
-                    except (TypeError, ValueError) as exc:
-                        return app_error(str(exc))
-                    except OSError:
-                        return app_error("UI preferences could not be saved")
-                    payload_up = {"mode": mode_tag, "ok": True, "ui_preferences": prefs}
-                    return _text_result(payload_up, structured=True)
-                code_up, body_up = await daemon_request("/api/ui-preferences", {"locale": args.get("locale")})
-                ok_up = code_up < 400 and body_up.get("ok") is not False
-                payload_up = {**body_up, "mode": mode_tag, "ok": ok_up}
-                return _text_result(payload_up, is_error=not ok_up, structured=True)
-
-        if mode == "a":
-            assert engine is not None and dispatcher is not None
-            if name == "list_cli_roles":
-                return model_result({"mode": "a_inproc", **cli_roles_payload(full=detail == "full")})
-            if name == "start_cli_task":
-                if args.get("origin_binding_ticket") is not None:
-                    return _text_result({"error": "Origin binding requires a local Mode B daemon"}, is_error=True)
-                try:
-                    rec = engine.start_cli_task(**cli_task_options(args))
-                except ValueError as exc:
-                    return _text_result({"mode": "a_inproc", "error": str(exc)}, is_error=True)
-                dispatcher.poll_and_dispatch()
-                return model_result({"mode": "a_inproc", "task": rec})
-            if name in {"rework_cli_task", "resume_cli_task"}:
-                tid = str(args["task_id"])
-                if name == "rework_cli_task":
-                    ok, res = dispatcher.resolve_approval(
-                        task_id=tid, approval_id=args.get("approval_id"), decision="rework",
-                        source="mcp_mode_a", trusted=False, steer_note=args["feedback"],
-                    )
-                else:
-                    ok, res = dispatcher.resume_cli_task(
-                        task_id=tid, instruction=args.get("instruction"),
-                        timeout_sec=args.get("timeout_sec"), source="mcp_mode_a",
-                    )
-                if ok:
-                    dispatcher.poll_and_dispatch()
-                return model_result({"mode": mode_tag, "ok": ok, "task" if ok else "error": res}, is_error=not ok)
-            if name == "get_cli_task":
-                rec = engine.get_task(str(args["task_id"]), after_seq=int(args.get("after_seq", 0)))
-                if not rec:
-                    return _text_result({"error": f"Task not found: {args['task_id']}"}, is_error=True)
-                return model_result({"mode": "a_inproc", "task": rec})
-            if name == "inspect_cli_task":
-                rec = engine.get_task(str(args["task_id"]))
-                if not rec:
-                    return _text_result({"error": f"Task not found: {args['task_id']}"}, is_error=True)
-                ok, res = WorktreeManager.inspect_task_content(
-                    rec,
-                    mode=str(args.get("mode", "diff")),
-                    file_path=args.get("file_path"),
-                    start_line=args.get("start_line"),
-                    end_line=args.get("end_line"),
-                    offset=int(args.get("offset", 0)),
-                    max_chars=int(args.get("max_chars", 30000)),
-                )
-                return _text_result(
-                    {"mode": "a_inproc", **res} if ok and isinstance(res, dict) else {"mode": "a_inproc", "error": res},
-                    is_error=not ok,
-                )
-            if name == "list_cli_tasks":
-                tasks = engine.list_tasks(status=args.get("status"))
-                return model_result({"mode": "a_inproc", "tasks": tasks})
-            if name == "cancel_cli_task":
-                ok, res = dispatcher.cancel_and_cleanup(
-                    str(args["task_id"]), reason=str(args.get("reason", "user_requested"))
-                )
-                return _text_result({"mode": "a_inproc", "ok": ok, "result": res}, is_error=not ok)
-            if name == "steer_cli_task":
-                ok, res = engine.steer_task(str(args["task_id"]), instruction=str(args["instruction"]))
-                return _text_result({"mode": "a_inproc", "ok": ok, "result": res}, is_error=not ok)
+        handler = TOOL_HANDLERS.get(name)
+        if handler is None:
             return _text_result({"error": f"Unknown tool: {name}"}, is_error=True)
-
-        # Mode B forwards the same public operations to the daemon.
-        async def forward(path: str, body: dict[str, Any] | None = None) -> types.CallToolResult:
-            code, data = await daemon_request(path, body)
-            respond = model_result if name in MODEL_SUMMARY_TOOLS else _text_result
-            return respond({"mode": mode_tag, **data}, is_error=code >= 400)
-
-        if name == "list_cli_roles":
-            return await forward("/roles?detail=full" if detail == "full" else "/roles")
-        if name == "start_cli_task":
-            keys = (*CLI_START_ARGUMENTS, "origin_conversation_id", "origin_binding_ticket")
-            payload = {key: args[key] for key in keys if args.get(key) is not None}
-            if payload.get("origin_binding_ticket") is None:
-                # Preserve the existing Mode B request defaults for legacy callers.
-                defaults = dict.fromkeys(("role", "label", "agent", "sandbox", "model", "effort",
-                                          "timeout_sec", "auto_review", "review_policy"))
-                payload = {**defaults, "repo_root": args.get("repo_root", str(BASE_DIR)),
-                           "depends_on": [], **payload}
-            return await forward("/cli-tasks", payload)
-        if name == "list_cli_tasks":
-            status = args.get("status")
-            return await forward("/tasks?" + urlencode({"status": status}) if status else "/tasks")
-
-        task_path = "/tasks/" + quote(str(args.get("task_id", "")), safe="")
-        if name == "rework_cli_task":
-            return await forward(task_path + "/rework", {
-                "approval_id": args.get("approval_id"), "feedback": args["feedback"],
-                "source": "mcp_mode_b", "trusted": False,
-            })
-        if name == "resume_cli_task":
-            return await forward(task_path + "/resume", {
-                "instruction": args.get("instruction"), "timeout_sec": args.get("timeout_sec"), "source": "mcp_mode_b",
-            })
-        if name == "get_cli_task":
-            return await forward(f"{task_path}?after_seq={int(args.get('after_seq', 0))}")
-        if name == "inspect_cli_task":
-            query = {
-                "mode": str(args.get("mode", "diff")), "offset": int(args.get("offset", 0)),
-                "max_chars": int(args.get("max_chars", 30000)),
-            }
-            query.update({k: args[k] for k in ("file_path", "start_line", "end_line") if args.get(k) is not None})
-            return await forward(f"{task_path}/inspect?{urlencode(query)}")
-        if name == "cancel_cli_task":
-            return await forward(task_path + "/cancel", {"reason": args.get("reason", "user_requested")})
-        if name == "steer_cli_task":
-            return await forward(task_path + "/steer", {"instruction": str(args["instruction"])})
-        return _text_result({"error": f"Unknown tool: {name}"}, is_error=True)
+        call = _ToolCall(
+            name=name, args=args, ctx=ctx, progress_token=progress_token,
+            engine=engine, dispatcher=dispatcher, daemon_url=daemon_url,
+        )
+        if name in {"app_resolve_approval", "app_rollback_round"} and (
+            type(args.get("protocol_version")) is not int or args["protocol_version"] != PANE_PROTOCOL_VERSION
+        ):
+            return call.app_error("请刷新 Ajia Harness 侧边栏后重试。")
+        return await handler(call)
 
     async def on_list_resources(
         _ctx: ServerRequestContext[Any], _params: types.PaginatedRequestParams | None

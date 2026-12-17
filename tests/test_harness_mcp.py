@@ -68,6 +68,42 @@ def _expected_tool_annotations(cli_only):
     }
 
 
+def test_every_tool_has_a_matching_top_level_handler():
+    names = [tool.name for tool in server.build_tools()]
+    assert sorted(server.TOOL_HANDLERS) == sorted(names)
+    for name, handler in server.TOOL_HANDLERS.items():
+        assert inspect.iscoroutinefunction(handler), name
+        assert handler.__qualname__ == name
+        assert getattr(server, name) is handler
+
+
+@pytest.mark.parametrize(("name", "arguments", "path", "body"), [
+    ("list_cli_roles", {"detail": "full"}, "/roles?detail=full", None),
+    ("app_retry_task", {"task_id": "a/b"}, "/tasks/a%2Fb/retry", {}),
+    ("app_resume_task", {"task_id": "a/b", "instruction": "continue"}, "/tasks/a%2Fb/resume",
+     {"instruction": "continue", "source": "mcp_app_ui"}),
+    ("rework_cli_task", {"task_id": "a/b", "feedback": "fix"}, "/tasks/a%2Fb/rework",
+     {"approval_id": None, "feedback": "fix", "source": "mcp_mode_b", "trusted": False}),
+    ("resume_cli_task", {"task_id": "a/b"}, "/tasks/a%2Fb/resume",
+     {"instruction": None, "timeout_sec": None, "source": "mcp_mode_b"}),
+])
+def test_handler_daemon_routes(monkeypatch, name, arguments, path, body):
+    requests = []
+
+    def fake_http(method, url, payload):
+        requests.append((method, url, payload))
+        return 404, {"error": "not found"}
+
+    monkeypatch.setattr(server, "_http_json", fake_http)
+    call = server._ToolCall(
+        name=name, args=arguments, ctx=None, progress_token=None,
+        engine=None, dispatcher=None, daemon_url="http://memory",
+    )
+    result = anyio.run(server.TOOL_HANDLERS[name], call)
+    assert result.is_error
+    assert requests == [("GET" if body is None else "POST", "http://memory" + path, body)]
+
+
 def test_tool_hints_are_visible_to_static_scanners():
     # M8ven reads literal declarations without following helper arguments.
     tree = ast.parse(inspect.getsource(server.build_tools))
