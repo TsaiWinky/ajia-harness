@@ -73,7 +73,7 @@ Filter tasks by state or press `/` to search across titles, IDs, and summaries i
 Ajia Harness is a **lightweight, on-demand governance plugin**, not a heavy standalone multi-agent desktop shell trying to replace your IDE:
 
 - **Invisible until needed**: Quick questions, small edits, and 1–3 file changes stay right in your main Antigravity chat—no unnecessary worktrees or wasted subscription quota. Dispatch only when a task actually needs isolation, cross-model review, or contract guardrails.
-- **Minimal footprint & attack surface**: No standalone Electron shell, no embedded browser, and no cloud relay—everything stays strictly on `127.0.0.1` loopback using your unmodified official CLIs.
+- **Local dispatch and approvals** run through a daemon listening on `127.0.0.1` by default, without a separate Electron shell or cloud relay. The host and CLIs may send task content to model providers. See the [Privacy Policy](PRIVACY.md#english).
 
 ---
 

@@ -569,12 +569,8 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         "continuation waits, or custom statuses."
     )
 
-    def tool(
-        name: str, description: str, properties: dict, required: tuple[str, ...] = (), *,
-        read_only: bool = False, destructive: bool = False, idempotent: bool = False,
-        open_world: bool = False, title: str | None = None, meta: dict[str, Any] | None = None,
-    ) -> types.Tool:
-        if name in MODEL_SUMMARY_TOOLS:
+    def input_schema(properties: dict, required: tuple[str, ...] = (), *, summary: bool = False) -> dict:
+        if summary:
             properties["detail"] = {
                 "type": "string", "enum": ["summary", "full"], "default": "summary",
                 "description": "Defaults to a compact summary. Use full for the original unabridged response.",
@@ -582,17 +578,7 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         schema = {"type": "object", "properties": properties}
         if required:
             schema["required"] = list(required)
-        if name == "open_harness_ui":
-            meta = HARNESS_PANE_META
-        elif name in APP_ONLY_TOOLS:
-            meta = APP_ONLY_META
-        return types.Tool(
-            name=name, title=title, description=description, inputSchema=schema, meta=meta,
-            annotations=types.ToolAnnotations(
-                readOnlyHint=read_only, destructiveHint=destructive,
-                idempotentHint=idempotent, openWorldHint=open_world,
-            ),
-        )
+        return schema
 
     string = {"type": "string"}
     nullable_string = {"type": ["string", "null"]}
@@ -608,306 +594,502 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     char_limit = {"type": "integer", "minimum": 100, "maximum": 100000}
     protocol = {"type": "integer", "description": "Required from current MCP Apps. Use 2."}
     tools = [
-        tool(
-            "get_cli_task",
-            "Read task status, approval and recent state changes since after_seq. Use detail=full for all "
-            "incremental events.",
-            {"task_id": string, "after_seq": after_seq}, ("task_id",),
-            read_only=True, idempotent=True,
+        types.Tool(
+            name="get_cli_task",
+            description=(
+                "Read task status, approval and recent state changes since after_seq. Use detail=full for all "
+                "incremental events."
+            ),
+            inputSchema=input_schema({"task_id": string, "after_seq": after_seq}, ("task_id",), summary=True),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "accept_cli_task_notice",
-            "Acknowledge an Ajia Harness notice injected into this conversation. Pass the event_id and "
-            "attempt_id from the notice. The trusted host hook supplies the receipt credentials. Read the "
-            "current task state after acceptance.",
-            {
-                "event_id": string,
-                "attempt_id": string,
-                "origin_conversation_id": hook_field,
-                "notice_receipt_ticket": hook_field,
-            }, ("event_id", "attempt_id"),
-            idempotent=True,
-        ),
-        tool(
-            "wait_cli_task",
-            "Block until a task enters waiting_for_approval / completed / failed / cancelled "
-            "(or custom statuses), or times out. Use this instead of repeatedly polling "
-            "get_cli_task with scheduled wakeups. "
-            f"{wait_timeout_description} "
-            "Continue with after_seq=last_event_seq after a timeout. "
-            "Returns status, decision and recent state changes. Queries do not acknowledge notices.",
-            {
-                "task_id": string,
-                "watch_id": {
-                    "type": "string",
-                    "description": "Legacy pane parameter. The call performs an ordinary read-only wait.",
+        types.Tool(
+            name="accept_cli_task_notice",
+            description=(
+                "Acknowledge an Ajia Harness notice injected into this conversation. Pass the event_id and "
+                "attempt_id from the notice. The trusted host hook supplies the receipt credentials. Read the "
+                "current task state after acceptance."
+            ),
+            inputSchema=input_schema(
+                {
+                    "event_id": string,
+                    "attempt_id": string,
+                    "origin_conversation_id": hook_field,
+                    "notice_receipt_ticket": hook_field,
                 },
-                "timeout_sec": {
-                    "type": ["number", "null"],
-                    "minimum": 1,
-                    "maximum": 300,
-                    "description": wait_timeout_description,
-                },
-                "after_seq": after_seq,
-                "statuses": {"type": "array", "items": string, "default": list(WATCH_STATUSES)},
-            }, ("task_id",),
-            read_only=True, idempotent=True,
+                ("event_id", "attempt_id"),
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "list_cli_tasks",
-            "Read-only list of CLI tasks.",
-            {"status": status},
-            read_only=True, idempotent=True,
-        ),
-        tool(
-            "cancel_cli_task",
-            "Explicitly cancel a running/queued/waiting task by task_id.",
-            {"task_id": string, "reason": {"type": "string", "default": "user_requested"}}, ("task_id",),
-            destructive=True, idempotent=True,
-        ),
-        tool(
-            "steer_cli_task",
-            "Append a steering instruction verbatim to a specific task_id.",
-            {"task_id": string, "instruction": string}, ("task_id", "instruction"),
-        ),
-        tool(
-            "start_cli_task",
-            "提交由任务引擎管理的异步本地 CLI 编码任务。"
-            "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
-            "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。",
-            {
-                "prompt": {
-                    "type": "string",
-                    "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands.",
+        types.Tool(
+            name="wait_cli_task",
+            description=(
+                "Block until a task enters waiting_for_approval / completed / failed / cancelled "
+                "(or custom statuses), or times out. Use this instead of repeatedly polling "
+                "get_cli_task with scheduled wakeups. "
+                f"{wait_timeout_description} "
+                "Continue with after_seq=last_event_seq after a timeout. "
+                "Returns status, decision and recent state changes. Queries do not acknowledge notices."
+            ),
+            inputSchema=input_schema(
+                {
+                    "task_id": string,
+                    "watch_id": {
+                        "type": "string",
+                        "description": "Legacy pane parameter. The call performs an ordinary read-only wait.",
+                    },
+                    "timeout_sec": {
+                        "type": ["number", "null"],
+                        "minimum": 1,
+                        "maximum": 300,
+                        "description": wait_timeout_description,
+                    },
+                    "after_seq": after_seq,
+                    "statuses": {"type": "array", "items": string, "default": list(WATCH_STATUSES)},
                 },
-                "role": {
-                    "type": ["string", "null"],
-                    "description": "Optional preset role from agents.json",
-                },
-                "label": {
-                    "type": ["string", "null"],
-                    "description": "workspace-write 任务最终单笔 squash 提交的单行主题。直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。",
-                },
-                "repo_root": {"type": "string", "default": str(BASE_DIR)},
-                "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
-                "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
-                "model": nullable_string,
-                "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
-                "timeout_sec": timeout,
-                "auto_review": {"type": ["boolean", "null"]},
-                "review_policy": {
-                    "type": ["object", "null"],
-                    "properties": {
-                        "auto_merge": {
-                            "type": "boolean",
-                            "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes).",
+                ("task_id",),
+                summary=True,
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="list_cli_tasks",
+            description="Read-only list of CLI tasks.",
+            inputSchema=input_schema({"status": status}, summary=True),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="cancel_cli_task",
+            description="Explicitly cancel a running/queued/waiting task by task_id.",
+            inputSchema=input_schema(
+                {"task_id": string, "reason": {"type": "string", "default": "user_requested"}},
+                ("task_id",),
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="steer_cli_task",
+            description="Append a steering instruction verbatim to a specific task_id.",
+            inputSchema=input_schema({"task_id": string, "instruction": string}, ("task_id", "instruction")),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="start_cli_task",
+            description=(
+                "提交由任务引擎管理的异步本地 CLI 编码任务。"
+                "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
+                "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。"
+            ),
+            inputSchema=input_schema(
+                {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands.",
+                    },
+                    "role": {
+                        "type": ["string", "null"],
+                        "description": "Optional preset role from agents.json",
+                    },
+                    "label": {
+                        "type": ["string", "null"],
+                        "description": "workspace-write 任务最终单笔 squash 提交的单行主题。直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。",
+                    },
+                    "repo_root": {"type": "string", "default": str(BASE_DIR)},
+                    "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
+                    "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
+                    "model": nullable_string,
+                    "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
+                    "timeout_sec": timeout,
+                    "auto_review": {"type": ["boolean", "null"]},
+                    "review_policy": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "auto_merge": {
+                                "type": "boolean",
+                                "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes).",
+                            },
                         },
                     },
+                    "allowed_paths": {
+                        "type": ["array", "null"],
+                        "items": string,
+                        "description": "Plan/Build contract whitelist of allowed file or directory patterns",
+                    },
+                    "forbidden_paths": {
+                        "type": ["array", "null"],
+                        "items": string,
+                        "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
+                    },
+                    "verify_commands": {
+                        "type": ["array", "null"],
+                        "items": {"anyOf": [nonempty, {"type": "array", "minItems": 1, "items": nonempty}]},
+                        "description": "Plan/Build contract verification commands to run on the host",
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": string,
+                        "default": [],
+                        "description": "Direct upstream task IDs. Wait for all to complete before starting.",
+                    },
+                    "handoff_mode": {
+                        "type": "string",
+                        "enum": ["summary", "none"],
+                        "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only.",
+                    },
+                    "acceptance_criteria": {
+                        "type": "array",
+                        "items": nonempty,
+                        "description": "Acceptance checks for this task, also available as reference to its dependents.",
+                    },
+                    "origin_conversation_id": hook_field,
+                    "origin_binding_ticket": hook_field,
                 },
-                "allowed_paths": {
-                    "type": ["array", "null"],
-                    "items": string,
-                    "description": "Plan/Build contract whitelist of allowed file or directory patterns",
-                },
-                "forbidden_paths": {
-                    "type": ["array", "null"],
-                    "items": string,
-                    "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
-                },
-                "verify_commands": {
-                    "type": ["array", "null"],
-                    "items": {"anyOf": [nonempty, {"type": "array", "minItems": 1, "items": nonempty}]},
-                    "description": "Plan/Build contract verification commands to run on the host",
-                },
-                "depends_on": {
-                    "type": "array",
-                    "items": string,
-                    "default": [],
-                    "description": "Direct upstream task IDs. Wait for all to complete before starting.",
-                },
-                "handoff_mode": {
-                    "type": "string",
-                    "enum": ["summary", "none"],
-                    "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only.",
-                },
-                "acceptance_criteria": {
-                    "type": "array",
-                    "items": nonempty,
-                    "description": "Acceptance checks for this task, also available as reference to its dependents.",
-                },
-                "origin_conversation_id": hook_field,
-                "origin_binding_ticket": hook_field,
-            }, ("prompt",),
-            open_world=True,
+                ("prompt",),
+                summary=True,
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
         ),
-        tool(
-            "rework_cli_task",
-            "Send a waiting_for_approval cli_exec task back to its isolated worktree with feedback, preserving "
-            "thread_id and existing changes. Omit approval_id to use the pending approval.",
-            {
-                "task_id": string,
-                "feedback": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Specific rework feedback for the CLI worker",
+        types.Tool(
+            name="rework_cli_task",
+            description=(
+                "Send a waiting_for_approval cli_exec task back to its isolated worktree with feedback, preserving "
+                "thread_id and existing changes. Omit approval_id to use the pending approval."
+            ),
+            inputSchema=input_schema(
+                {
+                    "task_id": string,
+                    "feedback": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Specific rework feedback for the CLI worker",
+                    },
+                    "approval_id": nullable_string,
                 },
-                "approval_id": nullable_string,
-            }, ("task_id", "feedback"),
-            open_world=True,
+                ("task_id", "feedback"),
+                summary=True,
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
         ),
-        tool(
-            "resume_cli_task",
-            "Resume a failed or cancelled cli_exec task in-place using its preserved worktree and thread_id "
-            "(e.g. after a timeout), optionally supplying a continuation instruction and larger timeout_sec.",
-            {"task_id": string, "instruction": nullable_string, "timeout_sec": timeout}, ("task_id",),
-            open_world=True,
+        types.Tool(
+            name="resume_cli_task",
+            description=(
+                "Resume a failed or cancelled cli_exec task in-place using its preserved worktree and thread_id "
+                "(e.g. after a timeout), optionally supplying a continuation instruction and larger timeout_sec."
+            ),
+            inputSchema=input_schema(
+                {"task_id": string, "instruction": nullable_string, "timeout_sec": timeout},
+                ("task_id",),
+                summary=True,
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
         ),
-        tool(
-            "inspect_cli_task",
-            "Read-only inspection of a cli_exec task's bound Git snapshot (full/per-file diff or file contents) "
-            "over MCP without reading cross-workspace worktree files directly.",
-            {
-                "task_id": string,
-                "mode": {"type": "string", "enum": ["diff", "file"], "default": "diff"},
-                "file_path": {
-                    "type": ["string", "null"],
-                    "description": "Relative path inside the task snapshot",
+        types.Tool(
+            name="inspect_cli_task",
+            description=(
+                "Read-only inspection of a cli_exec task's bound Git snapshot (full/per-file diff or file contents) "
+                "over MCP without reading cross-workspace worktree files directly."
+            ),
+            inputSchema=input_schema(
+                {
+                    "task_id": string,
+                    "mode": {"type": "string", "enum": ["diff", "file"], "default": "diff"},
+                    "file_path": {
+                        "type": ["string", "null"],
+                        "description": "Relative path inside the task snapshot",
+                    },
+                    "start_line": {"type": ["integer", "null"], "minimum": 1},
+                    "end_line": {"type": ["integer", "null"], "minimum": 1},
+                    "offset": offset,
+                    "max_chars": {**char_limit, "default": 30000},
                 },
-                "start_line": {"type": ["integer", "null"], "minimum": 1},
-                "end_line": {"type": ["integer", "null"], "minimum": 1},
-                "offset": offset,
-                "max_chars": {**char_limit, "default": 30000},
-            }, ("task_id",),
-            read_only=True, idempotent=True,
+                ("task_id",),
+            ),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "list_cli_roles",
-            "列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
-            {},
-            read_only=True, idempotent=True,
+        types.Tool(
+            name="list_cli_roles",
+            description="列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
+            inputSchema=input_schema({}, summary=True),
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "open_harness_ui",
-            "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App (supports side pane "
-            "aux_pane and global full-page view). Opens a view immediately. Use wait_cli_task for read-only "
-            "progress queries.",
-            {
-                "task_id": {
-                    "type": ["string", "null"],
-                    "description": "Optional task_id to open directly in Brief view",
-                },
-                "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
-                "watch": {
-                    "type": "boolean",
-                    "description": "Legacy option to open a compact brief. Use wait_cli_task to follow progress.",
-                },
-                "notify_after_merge": {
-                    "type": "boolean",
-                    "description": "Legacy option accepted for compatibility. Notices are routed by the daemon.",
-                },
-            },
+        types.Tool(
+            name="open_harness_ui",
             title="Ajia Harness",
-        ),
-        tool(
-            "app_watch_task",
-            "App-only: read compact task status. Pane notification claims have been retired.",
-            {
-                "task_id": string,
-                "watch_id": string,
-                "client_id": nonempty,
-                "release": {"type": "boolean"},
-            }, ("task_id",),
-            read_only=True, idempotent=True,
-        ),
-        tool(
-            "app_list_tasks",
-            "App-only: list tasks, status counts, and daemon info for the MCP App UI.",
-            {"status": status},
-            read_only=True, idempotent=True, title="App List Tasks",
-        ),
-        tool(
-            "app_get_task_brief",
-            "App-only: fetch compact decision brief for a task without raw large diff payload.",
-            {"task_id": string, "approval_id": nullable_string}, ("task_id",),
-            read_only=True, idempotent=True, title="App Get Task Brief",
-        ),
-        tool(
-            "app_get_task_diff",
-            "App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
-            {
-                "task_id": string,
-                "file_path": nullable_string,
-                "offset": offset,
-                "max_chars": {**char_limit, "default": 50000},
-                "round": {"type": "integer", "minimum": 1},
-            }, ("task_id",),
-            read_only=True, idempotent=True, title="App Get Task Diff",
-        ),
-        tool(
-            "app_resolve_approval",
-            "App-only: human-triggered approve, reject, rework, or continue_review decision from the MCP App "
-            "UI.",
-            {
-                "protocol_version": protocol,
-                "task_id": string,
-                "approval_id": string,
-                "decision": {
-                    "type": "string",
-                    "enum": ["approve", "approved", "reject", "rework", "continue_review"],
+            description=(
+                "Open or update the native Ajia Harness Control Tower & Approval Brief MCP App (supports side pane "
+                "aux_pane and global full-page view). Opens a view immediately. Use wait_cli_task for read-only "
+                "progress queries."
+            ),
+            inputSchema=input_schema(
+                {
+                    "task_id": {
+                        "type": ["string", "null"],
+                        "description": "Optional task_id to open directly in Brief view",
+                    },
+                    "view": {"type": ["string", "null"], "enum": ["dashboard", "brief", None]},
+                    "watch": {
+                        "type": "boolean",
+                        "description": "Legacy option to open a compact brief. Use wait_cli_task to follow progress.",
+                    },
+                    "notify_after_merge": {
+                        "type": "boolean",
+                        "description": "Legacy option accepted for compatibility. Notices are routed by the daemon.",
+                    },
                 },
-                "steer_note": nullable_string,
-                "commit_subject": {"type": ["string", "null"], "description": "人工批准合入时可选的单行 Squash 提交主题"},
-                "confirm_skip_review": {"type": "boolean", "description": "人工二次确认跳过剩余验证与审查"},
-            }, ("task_id", "approval_id", "decision"),
-            destructive=True, open_world=True, title="App Resolve Approval",
+            ),
+            meta=HARNESS_PANE_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "app_rollback_round",
-            "App-only: restore a CLI round checkpoint for rework or a new human approval.",
-            {
-                "protocol_version": protocol,
-                "task_id": string,
-                "target_round": {"type": "integer", "minimum": 1},
-                "mode": {"type": "string", "enum": ["rework", "prepare_approval"]},
-                "steer_note": nullable_string,
-                "request_id": {
-                    "type": ["string", "null"],
-                    "minLength": 1,
-                    "description": "Stable ID for retries, 1–128 characters after trimming.",
+        types.Tool(
+            name="app_watch_task",
+            description="App-only: read compact task status. Pane notification claims have been retired.",
+            inputSchema=input_schema(
+                {
+                    "task_id": string,
+                    "watch_id": string,
+                    "client_id": nonempty,
+                    "release": {"type": "boolean"},
                 },
-                "expected_event_seq": {"type": ["integer", "null"], "minimum": 0},
-            }, ("task_id", "target_round", "mode"),
-            destructive=True, open_world=True, title="App Rollback Round",
+                ("task_id",),
+            ),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "app_prune_tasks",
-            "App-only: prune terminal tasks and clean up their worktrees.",
-            {},
-            destructive=True, idempotent=True, title="App Prune Tasks",
+        types.Tool(
+            name="app_list_tasks",
+            title="App List Tasks",
+            description="App-only: list tasks, status counts, and daemon info for the MCP App UI.",
+            inputSchema=input_schema({"status": status}),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "app_cancel_task",
-            "App-only: human-triggered cancellation that preserves the task's worktree.",
-            {"task_id": string, "reason": nullable_string}, ("task_id",),
-            destructive=True, title="App Stop and Cancel Task",
+        types.Tool(
+            name="app_get_task_brief",
+            title="App Get Task Brief",
+            description="App-only: fetch compact decision brief for a task without raw large diff payload.",
+            inputSchema=input_schema({"task_id": string, "approval_id": nullable_string}, ("task_id",)),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "app_retry_task",
-            "App-only: retry a failed or cancelled CLI task in a fresh worktree.",
-            {"task_id": string}, ("task_id",),
-            open_world=True, title="App Retry Task",
+        types.Tool(
+            name="app_get_task_diff",
+            title="App Get Task Diff",
+            description="App-only: fetch parsed diff for a task or file, optionally from a recorded round snapshot.",
+            inputSchema=input_schema(
+                {
+                    "task_id": string,
+                    "file_path": nullable_string,
+                    "offset": offset,
+                    "max_chars": {**char_limit, "default": 50000},
+                    "round": {"type": "integer", "minimum": 1},
+                },
+                ("task_id",),
+            ),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
-        tool(
-            "app_resume_task",
-            "App-only: resume a failed or cancelled CLI task in its preserved worktree.",
-            {"task_id": string, "instruction": nullable_string}, ("task_id",),
-            open_world=True, title="App Resume Task",
+        types.Tool(
+            name="app_resolve_approval",
+            title="App Resolve Approval",
+            description=(
+                "App-only: human-triggered approve, reject, rework, or continue_review decision from the MCP App "
+                "UI."
+            ),
+            inputSchema=input_schema(
+                {
+                    "protocol_version": protocol,
+                    "task_id": string,
+                    "approval_id": string,
+                    "decision": {
+                        "type": "string",
+                        "enum": ["approve", "approved", "reject", "rework", "continue_review"],
+                    },
+                    "steer_note": nullable_string,
+                    "commit_subject": {"type": ["string", "null"], "description": "人工批准合入时可选的单行 Squash 提交主题"},
+                    "confirm_skip_review": {"type": "boolean", "description": "人工二次确认跳过剩余验证与审查"},
+                },
+                ("task_id", "approval_id", "decision"),
+            ),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
         ),
-        tool(
-            "app_set_ui_preferences",
-            "App-only: persist console UI preferences such as display language.",
-            {"locale": {"type": "string", "enum": ["zh", "en"]}}, ("locale",),
-            idempotent=True, title="App Set UI Preferences",
+        types.Tool(
+            name="app_rollback_round",
+            title="App Rollback Round",
+            description="App-only: restore a CLI round checkpoint for rework or a new human approval.",
+            inputSchema=input_schema(
+                {
+                    "protocol_version": protocol,
+                    "task_id": string,
+                    "target_round": {"type": "integer", "minimum": 1},
+                    "mode": {"type": "string", "enum": ["rework", "prepare_approval"]},
+                    "steer_note": nullable_string,
+                    "request_id": {
+                        "type": ["string", "null"],
+                        "minLength": 1,
+                        "description": "Stable ID for retries, 1–128 characters after trimming.",
+                    },
+                    "expected_event_seq": {"type": ["integer", "null"], "minimum": 0},
+                },
+                ("task_id", "target_round", "mode"),
+            ),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
+        ),
+        types.Tool(
+            name="app_prune_tasks",
+            title="App Prune Tasks",
+            description="App-only: prune terminal tasks and clean up their worktrees.",
+            inputSchema=input_schema({}),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="app_cancel_task",
+            title="App Stop and Cancel Task",
+            description="App-only: human-triggered cancellation that preserves the task's worktree.",
+            inputSchema=input_schema({"task_id": string, "reason": nullable_string}, ("task_id",)),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=True,
+                idempotentHint=False,
+                openWorldHint=False,
+            ),
+        ),
+        types.Tool(
+            name="app_retry_task",
+            title="App Retry Task",
+            description="App-only: retry a failed or cancelled CLI task in a fresh worktree.",
+            inputSchema=input_schema({"task_id": string}, ("task_id",)),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
+        ),
+        types.Tool(
+            name="app_resume_task",
+            title="App Resume Task",
+            description="App-only: resume a failed or cancelled CLI task in its preserved worktree.",
+            inputSchema=input_schema({"task_id": string, "instruction": nullable_string}, ("task_id",)),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=False,
+                openWorldHint=True,
+            ),
+        ),
+        types.Tool(
+            name="app_set_ui_preferences",
+            title="App Set UI Preferences",
+            description="App-only: persist console UI preferences such as display language.",
+            inputSchema=input_schema({"locale": {"type": "string", "enum": ["zh", "en"]}}, ("locale",)),
+            meta=APP_ONLY_META,
+            annotations=types.ToolAnnotations(
+                readOnlyHint=False,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
         ),
     ]
     if cli_only:

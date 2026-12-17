@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import io
 import json
 import os
@@ -64,6 +66,25 @@ def _expected_tool_annotations(cli_only):
         for name, hints in TOOL_HINTS.items()
         if not cli_only or name not in {"cancel_cli_task", "steer_cli_task"}
     }
+
+
+def test_tool_hints_are_visible_to_static_scanners():
+    # M8ven reads literal declarations without following helper arguments.
+    tree = ast.parse(inspect.getsource(server.build_tools))
+    declarations = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or ast.unparse(node.func) != "types.Tool":
+            continue
+        fields = {kw.arg: kw.value for kw in node.keywords}
+        name = ast.literal_eval(fields["name"])
+        annotations = fields["annotations"]
+        assert isinstance(annotations, ast.Call), name
+        assert ast.unparse(annotations.func) == "types.ToolAnnotations", name
+        hints = {kw.arg: kw.value for kw in annotations.keywords}
+        for field in HINT_FIELDS:
+            assert isinstance(hints[field], ast.Constant) and isinstance(hints[field].value, bool), (name, field)
+        declarations[name] = {field: hints[field].value for field in HINT_FIELDS}
+    assert declarations == _expected_tool_annotations(False)
 
 
 @pytest.mark.parametrize("cli_only", [False, True])
