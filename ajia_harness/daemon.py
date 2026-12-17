@@ -654,6 +654,7 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
                         "version": APP_VERSION,
                         "code_fingerprint": daemon_code_fingerprint(),
                         "active_tasks": state.active_task_count(),
+                        "idle_shutdown": True,
                         "data_dir": str(state.data_dir),
                         "pid": os.getpid(),
                         "uptime_sec": round(time.time() - state.started_at, 2),

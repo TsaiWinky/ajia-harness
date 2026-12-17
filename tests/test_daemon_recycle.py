@@ -13,10 +13,26 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ajia_harness import paths, server
+from ajia_harness import daemon, paths, server
+from ajia_harness.task_engine import TaskEngine
+from test_approval_api import in_memory_requests
 
 
 DAEMON_URL = "http://127.0.0.1:18923"
+
+
+def test_health_advertises_idle_shutdown(tmp_path):
+    engine = TaskEngine(mode="test", state_file=tmp_path / "state.json")
+    state = daemon.DaemonState(engine, Mock(), Mock(), "127.0.0.1", 18923)
+    engine.start_task(label="queued")
+
+    code, _, raw = in_memory_requests(state)("GET", "/health", headers={})
+
+    assert code == 200
+    health = json.loads(raw)
+    assert health["idle_shutdown"] is True
+    assert health["code_fingerprint"] == server._CODE_FINGERPRINT
+    assert health["active_tasks"] == 1
 
 
 def test_code_fingerprint_depends_on_relative_python_paths_and_bytes(tmp_path, monkeypatch):
@@ -58,18 +74,19 @@ class DaemonStub:
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.health = self.current_health()
-        self.tasks = {"tasks": []}
+        self.tasks = []
         self.calls = []
         self.shutdown_response = (200, {"ok": True})
         self.stopping = False
         self.stopped = False
         self.release_listener = True
         self.posts = []
+        self.submit_error = None
 
     def current_health(self):
         return {
             "ok": True, "version": server.APP_VERSION, "code_fingerprint": server._CODE_FINGERPRINT,
-            "data_dir": str(self.data_dir), "active_tasks": 0, "conversation_outbox": 1,
+            "data_dir": str(self.data_dir), "active_tasks": 0, "idle_shutdown": True, "conversation_outbox": 1,
         }
 
     def open(self, req, *, timeout):
@@ -84,20 +101,23 @@ class DaemonStub:
                 self.stopped = True
             body = self.health
         elif route == ("GET", "/tasks"):
-            if isinstance(self.tasks, Exception):
-                raise self.tasks
-            body = self.tasks
+            body = {"tasks": self.tasks}
         elif route == ("POST", "/shutdown"):
             assert server._DAEMON_START_LOCK.locked()
+            assert self.health.get("idle_shutdown") is True
             assert req.get_header("X-approval-token") == "old-daemon-token"
             assert json.loads(req.data) == {"if_idle": True}
             status, body = self.shutdown_response
             self.stopping = status == 200
-        elif route == ("POST", "/api/approve"):
+        elif route[0] == "POST" and route[1] in {"/api/approve", "/api/tasks/task-id/rollback", "/tasks/prune"}:
             self.posts.append(req.get_header("X-approval-token"))
             body = {"ok": True}
         elif route == ("POST", "/cli-tasks"):
+            if self.submit_error is not None:
+                raise self.submit_error
             status, body = 201, {"task": {"status": "queued"}}
+        elif route == ("POST", "/tasks/task-id/retry"):
+            status, body = 200, {"task": {"status": "queued"}}
         else:
             pytest.fail(f"Unexpected request {route}")
         response = io.BytesIO(json.dumps(body).encode("utf-8"))
@@ -135,27 +155,20 @@ def local_daemon(tmp_path, monkeypatch):
     return stub, spawn, tmp_path / "logs"
 
 
-@pytest.mark.parametrize("drift", ["version", "fingerprint", "legacy"])
+@pytest.mark.parametrize("drift", ["version", "fingerprint"])
 def test_recycles_stale_idle_daemon(local_daemon, monkeypatch, drift):
     stub, spawn, logs = local_daemon
     # Recycle uses the token belonging to the running daemon.
     monkeypatch.setenv("AJIA_HARNESS_APPROVAL_TOKEN", "new-config-token")
     if drift == "version":
         stub.health["version"] = "old"
-    elif drift == "fingerprint":
-        stub.health["code_fingerprint"] = "old"
     else:
-        stub.health.pop("code_fingerprint")
-        stub.health.pop("active_tasks")
-        stub.tasks = {"tasks": [{"status": "waiting_for_approval"}, {"status": "completed"}]}
+        stub.health["code_fingerprint"] = "old"
 
     assert server._ensure_local_daemon(DAEMON_URL, logs) == (True, None)
     spawn.assert_called_once()
-    expected = [("GET", "/health")]
-    if drift == "legacy":
-        expected.append(("GET", "/tasks"))
-    assert stub.calls == expected + [("POST", "/shutdown"), ("GET", "/health"),
-                                     ("GET", "/health"), ("GET", "/health")]
+    assert stub.calls == [("GET", "/health"), ("POST", "/shutdown"), ("GET", "/health"),
+                          ("GET", "/health"), ("GET", "/health")]
     assert server._ensure_local_daemon(DAEMON_URL, logs) == (True, None)
     spawn.assert_called_once()
 
@@ -176,32 +189,108 @@ def test_remote_daemon_prevents_auto_start(local_daemon):
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("active_field", [True, False], ids=["health", "legacy-tasks"])
-def test_busy_older_version_prevents_recycle(local_daemon, active_field):
+@pytest.mark.parametrize("capability", [{}, {"idle_shutdown": False}, {"idle_shutdown": 1}])
+def test_legacy_older_version_requires_manual_restart(local_daemon, capability):
+    stub, spawn, logs = local_daemon
+    stub.health.pop("idle_shutdown")
+    stub.health.update(capability, version="old")
+
+    ok, error = server._ensure_local_daemon(DAEMON_URL, logs)
+
+    assert not ok and "version mismatch" in error and "Restart the daemon manually" in error
+    assert stub.calls == [("GET", "/health")]
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("post_times_out", [False, True])
+def test_legacy_matching_version_allows_exactly_one_submission(local_daemon, monkeypatch, post_times_out):
+    stub, spawn, logs = local_daemon
+    stub.health = {"ok": True, "data_dir": str(stub.data_dir), "version": server.APP_VERSION}
+    if post_times_out:
+        stub.submit_error = TimeoutError("timed out after connect")
+    monkeypatch.setattr(server, "_AUTO_START_CONFIG", (DAEMON_URL, logs))
+
+    assert server._ensure_local_daemon(DAEMON_URL, logs) == (True, None)
+    code, body = server._http_json("POST", DAEMON_URL + "/cli-tasks", {"prompt": "once"}, timeout=0.1)
+
+    if post_times_out:
+        assert code == 503 and "timed out after connect" in body["error"]
+    else:
+        assert code == 201
+    assert stub.calls == [("GET", "/health"), ("GET", "/health"), ("POST", "/cli-tasks")]
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("active_tasks", [1, 0], ids=["busy", "idle"])
+def test_legacy_stale_fingerprint_preserves_reads_and_approvals(local_daemon, monkeypatch, active_tasks):
+    stub, spawn, logs = local_daemon
+    stub.health = {
+        "ok": True,
+        "mode": "b_daemon",
+        "version": server.APP_VERSION,
+        "code_fingerprint": "0123456789abcdef",
+        "active_tasks": active_tasks,
+        "data_dir": str(stub.data_dir),
+        "pid": 12345,
+        "uptime_sec": 12.5,
+        "base_url": DAEMON_URL,
+        "conversation_outbox": 1,
+    }
+    stub.tasks = [{"task_id": "approval-task", "status": "waiting_for_approval"}]
+    if active_tasks:
+        stub.tasks.append({"task_id": "active-task", "status": "running"})
+    approval = {"task_id": "approval-task", "approval_id": "approval", "decision": "reject", "source": "mcp_app_ui"}
+    monkeypatch.setattr(server, "_AUTO_START_CONFIG", (DAEMON_URL, logs))
+
+    assert server._ensure_local_daemon(DAEMON_URL, logs) == (True, None)
+    for path, payload in [("/cli-tasks", {"prompt": "test"}), ("/tasks/task-id/retry", {})]:
+        code, body = server._http_json("POST", DAEMON_URL + path, payload)
+        assert code == 503 and body["daemon_conflict"] is True
+        assert "code fingerprint mismatch" in body["error"]
+        assert "Restart the daemon manually" in body["error"]
+    assert server._http_json("GET", DAEMON_URL + "/tasks") == (200, {"tasks": stub.tasks})
+    assert server._http_json("POST", DAEMON_URL + "/api/approve", approval) == (200, {"ok": True})
+
+    assert [path for method, path in stub.calls if method == "POST"] == ["/api/approve"]
+    assert stub.posts == ["old-daemon-token"]
+    spawn.assert_not_called()
+
+
+def test_probe_daemon_health_keeps_two_value_version_mismatch(local_daemon):
+    stub, _, _ = local_daemon
+
+    status, error = server._probe_daemon_health(
+        DAEMON_URL, expected_data_dir=stub.data_dir, expected_version="9.9.9",
+    )
+
+    assert status == "mismatch" and "version mismatch" in error and "9.9.9" in error
+
+
+def test_busy_older_version_prevents_recycle(local_daemon):
     stub, spawn, logs = local_daemon
     stub.health.update(version="old", active_tasks=2)
-    if not active_field:
-        stub.health.pop("active_tasks")
-        stub.tasks = {"tasks": [{"status": status} for status in ["queued", "running", "completed"]]}
     ok, error = server._ensure_local_daemon(DAEMON_URL, logs)
     assert not ok and "version mismatch" in error
     assert "2 active task(s) running; wait for them to finish or restart the daemon" in error
-    assert stub.calls == ([("GET", "/health")] if active_field else [("GET", "/health"), ("GET", "/tasks")])
+    assert stub.calls == [("GET", "/health")]
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("tasks", [{}, {"tasks": [{"status": None}]}, TimeoutError("unavailable")])
-def test_unknown_legacy_task_count_prevents_recycle(local_daemon, tasks):
+@pytest.mark.parametrize("count", [None, False, -1])
+def test_unknown_active_task_count_prevents_recycle(local_daemon, count):
     stub, spawn, logs = local_daemon
-    stub.health.update(version="old", active_tasks=False)
-    stub.tasks = tasks
+    stub.health.update(version="old", active_tasks=count)
     ok, error = server._ensure_local_daemon(DAEMON_URL, logs)
     assert not ok and "could not verify the daemon is idle" in error
-    assert stub.calls == [("GET", "/health"), ("GET", "/tasks")]
+    assert stub.calls == [("GET", "/health")]
     spawn.assert_not_called()
 
 
-def test_same_version_busy_daemon_allows_reads_and_approvals_until_recycle(local_daemon, monkeypatch):
+@pytest.mark.parametrize("path, payload, success_code", [
+    ("/cli-tasks", {"prompt": "test"}, 201),
+    ("/tasks/task-id/retry", {}, 200),
+], ids=["submit", "retry"])
+def test_same_version_busy_daemon_blocks_execution_until_recycle(local_daemon, monkeypatch, path, payload, success_code):
     stub, spawn, logs = local_daemon
     stub.health.update(code_fingerprint="old", active_tasks=1)
     monkeypatch.setattr(server, "_AUTO_START_CONFIG", (DAEMON_URL, logs))
@@ -209,28 +298,34 @@ def test_same_version_busy_daemon_allows_reads_and_approvals_until_recycle(local
     assert server._ensure_local_daemon(DAEMON_URL, logs) == (True, None)
     assert "daemon_stale_active_tasks" in (logs / "lifecycle_mode_b.log").read_text()
     assert server._http_json("GET", DAEMON_URL + "/tasks")[0] == 200
-    assert server._http_json("POST", DAEMON_URL + "/api/approve", {"decision": "reject"},
-                             _use_approval_token=True)[0] == 200
+    assert server._http_json("POST", DAEMON_URL + "/api/approve", {"decision": "reject"})[0] == 200
     assert stub.posts == ["old-daemon-token"]
-    code, body = server._http_json("POST", DAEMON_URL + "/cli-tasks", {"prompt": "test"})
-    assert code == 503 and "code fingerprint mismatch" in body["error"]
-    assert ("POST", "/cli-tasks") not in stub.calls
+    code, body = server._http_json("POST", DAEMON_URL + path, payload)
+    assert code == 503 and body["daemon_conflict"] is True and "code fingerprint mismatch" in body["error"]
+    assert ("POST", path) not in stub.calls
     assert ("POST", "/shutdown") not in stub.calls
     spawn.assert_not_called()
 
     stub.health["active_tasks"] = 0
-    assert server._http_json("POST", DAEMON_URL + "/cli-tasks", {"prompt": "test"})[0] == 201
+    assert server._http_json("POST", DAEMON_URL + path, payload)[0] == success_code
+    assert [call for call in stub.calls if call[0] == "POST"] == [
+        ("POST", "/api/approve"), ("POST", "/shutdown"), ("POST", path),
+    ]
     spawn.assert_called_once()
 
 
-def test_approval_reads_fresh_token_after_deferred_restart(local_daemon, monkeypatch):
+@pytest.mark.parametrize("path, payload", [
+    ("/api/approve", {"decision": "reject"}),
+    ("/api/tasks/task-id/rollback", {"target_round": 1}),
+    ("/tasks/prune", {}),
+], ids=["approve", "rollback", "prune"])
+def test_approval_routes_read_fresh_token_after_deferred_restart(local_daemon, monkeypatch, path, payload):
     stub, spawn, logs = local_daemon
     stub.health.update(version="old", active_tasks=1)
     assert server._ensure_local_daemon(DAEMON_URL, logs)[0] is False
     stub.health["active_tasks"] = 0
     monkeypatch.setattr(server, "_AUTO_START_CONFIG", (DAEMON_URL, logs))
-    code, _ = server._http_json("POST", DAEMON_URL + "/api/approve", {"decision": "reject"},
-                                _use_approval_token=True)
+    code, _ = server._http_json("POST", DAEMON_URL + path, payload)
     assert code == 200 and stub.posts == ["new-daemon-token"]
     spawn.assert_called_once()
 
