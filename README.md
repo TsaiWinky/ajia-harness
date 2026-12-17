@@ -38,13 +38,13 @@
 <tr>
 <td width="44%" valign="middle">
 
-### 侧边栏一键定夺，合入即续推对话
+### 侧边栏一键定夺，0 延迟定向回传主对话
 
-在 Antigravity 侧边栏直接查看待定夺任务、验证结果与 Coder / Reviewer 账本。勾选「合入后通知主对话继续」并点击 **批准并合并**，代码合入目标分支并落章留痕，同时自动把结论回传给主会话继续推进后续步骤。
+在 Antigravity 侧边栏直接查看待定夺任务、验证结果与 Coder / Reviewer 账本。点击 **批准并合并** 即可将改动合入目标分支并落章留痕，同时通过持久化 Outbox 与 `PreInvocation` 自动在原主会话 0 延迟弹出四色语义通知块，续推后续步骤且绝不串线到其他会话。
 
 </td>
 <td width="56%">
-  <img src="assets/antigravity-approval-demo.gif" alt="Antigravity 主对话与 Ajia Harness 侧边栏协同演示：查看待定夺焦点、点击批准并合并并自动通知主会话继续" width="100%" />
+  <img src="assets/antigravity-approval-demo.gif" alt="Antigravity 主对话与 Ajia Harness v0.4.0 侧边栏协同演示：查看待定夺焦点、点击批准并合并、落章并 0 延迟弹出语义通知块续推主会话" width="100%" />
 </td>
 </tr>
 <tr>
@@ -120,7 +120,7 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 复制 [`agents.example.json`](agents.example.json) 到 `${PLUGIN_DATA}/agents.json` 即可配置自定义模型、仓库级验证命令、增量预检或生命周期钩子；端口与 CLI 路径可通过 `AJIA_HARNESS_PORT`、`CODEX_BIN`、`CLAUDE_BIN` 覆盖。
 
-旧配置若缺少 `researcher` 或 `reviewer`，升级会自动补齐对应角色并保持只读约束，已有角色的自定义模型、提示词与推理强度均会保留。从 `v0.3.2` 升级到 `v0.3.3` 后，请在当前任务结束后重启 daemon 与 MCP 服务，使两侧运行同一版本。
+旧配置若缺少 `researcher` 或 `reviewer`，升级会自动补齐对应角色并保持只读约束，已有角色的自定义模型、提示词与推理强度均会保留。升级后重启 Antigravity 时，若本机旧守护进程空闲会自动无感换血；有任务在跑时则保持运行直至收尾，绝不中断正在执行的任务。
 
 ---
 

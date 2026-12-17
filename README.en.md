@@ -38,13 +38,13 @@
 <tr>
 <td width="44%" valign="middle">
 
-### One-Click Approval That Keeps Chat Moving
+### One-Click Approval With Zero-Delay Chat Handoff
 
-Inspect pending decisions, check results, and Coder / Reviewer token ledgers right inside the Antigravity side pane. Click **Approve & Merge** to squash-merge into your branch, stamp the brief, and automatically notify the main conversation so Gemini picks up the next step.
+Inspect pending decisions, check results, and Coder / Reviewer token ledgers right inside the Antigravity side pane. Click **Approve & Merge** to squash-merge into your branch, stamp the brief, and automatically deliver a zero-delay semantic alert back to the originating conversation via the durable Outbox and `PreInvocation` hook—never leaking into other chats.
 
 </td>
 <td width="56%">
-  <img src="assets/antigravity-approval-demo.gif" alt="Antigravity main chat alongside the Ajia Harness side pane approving a task and syncing the decision back to the conversation" width="100%" />
+  <img src="assets/antigravity-approval-demo.gif" alt="Antigravity main chat alongside the Ajia Harness v0.4.0 side pane approving a task, stamping the brief, and rendering a zero-delay semantic alert in the originating conversation" width="100%" />
 </td>
 </tr>
 <tr>
@@ -120,7 +120,7 @@ By default, `coder` runs automatic review and can merge eligible low-risk edits.
 
 Copy [`agents.example.json`](agents.example.json) to `${PLUGIN_DATA}/agents.json` to customize models, per-repo verification commands, incremental prechecks, or lifecycle hooks. Override port/binary defaults via `AJIA_HARNESS_PORT`, `CODEX_BIN`, or `CLAUDE_BIN`.
 
-Upgrades supply the built-in `researcher` or `reviewer` role when either is missing from an older configuration, preserving existing custom models, prompts, and reasoning efforts while keeping both built-in roles read-only. When upgrading from `v0.3.2` to `v0.3.3`, let active tasks finish and restart the daemon and MCP server so both run the same version.
+Upgrades supply the built-in `researcher` or `reviewer` role when either is missing from an older configuration, preserving existing custom models, prompts, and reasoning efforts while keeping both built-in roles read-only. When restarting Antigravity after an upgrade, an idle local daemon is automatically recycled to the new version while active tasks remain protected until completion.
 
 ---
 
