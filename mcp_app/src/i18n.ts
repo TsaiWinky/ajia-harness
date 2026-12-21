@@ -112,6 +112,7 @@ const messages = {
   daemonConflict: ["服务冲突", "Service conflict"],
   daemonOnline: ["服务在线", "Online"],
   daemonOffline: ["服务离线", "Offline"],
+  dispatchCheck: ["派单前检查", "Dispatch check"],
   prune: ["清除历史", "Prune"],
   confirmPrune: ["确认清除", "Confirm prune"],
   pruneWarning: ["将清除所有可清理的历史任务和关联工作树，包括当前筛选之外的任务。此操作无法撤销。", "Remove all eligible finished tasks and their worktrees, including tasks outside this filter. This cannot be undone."],

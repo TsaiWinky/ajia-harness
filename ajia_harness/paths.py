@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -55,15 +56,45 @@ def resolve_roles_file(roles_file: str | Path | None = None) -> Path:
     return BASE_DIR / "agents.json"
 
 
-def resolve_codex_bin() -> str:
-    """Resolve the codex CLI binary without hardcoded user paths."""
-    override = os.environ.get("CODEX_BIN", "").strip()
+def resolve_cli_bin(agent: str) -> str:
+    """Use the same executable for dispatch and preflight, including GUI launches."""
+    if agent not in {"codex", "claude"}:
+        raise ValueError("Unsupported CLI")
+    override = os.environ.get(f"{agent.upper()}_BIN", "").strip()
     if override:
-        return override
-    found = shutil.which("codex")
+        path = os.path.expanduser(override)
+        return os.path.abspath(path) if os.path.dirname(path) else path
+    found = shutil.which(agent)
     if found:
-        return found
-    local_bin = Path.home() / ".local" / "bin" / "codex"
-    if local_bin.is_file():
-        return str(local_bin)
-    return "codex"
+        return os.path.abspath(found)
+    home = Path.home()
+    dirs = [home / ".local/bin", home / ".volta/bin", home / ".npm-global/bin"]
+    if os.name != "nt":
+        dirs.extend([
+            Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".nvm/current/bin",
+            home / ".local/share/fnm/aliases/default/bin", home / "Library/Application Support/fnm/aliases/default/bin",
+        ])
+        # Desktop launches often lack the PATH additions made by interactive shell startup files.
+        versions = home / ".nvm/versions/node"
+        try:
+            installed = [p for p in versions.iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", p.name)]
+        except OSError:
+            installed = []
+        for version in sorted(installed, key=lambda p: tuple(map(int, p.name[1:].split("."))), reverse=True):
+            dirs.append(version / "bin")
+    return shutil.which(agent, path=os.pathsep.join(map(str, dirs))) or agent
+
+
+def cli_environment(executable: str) -> dict[str, str] | None:
+    """Let npm launchers find a sibling Node runtime without changing the daemon's PATH."""
+    if os.name == "nt" or not os.path.isabs(executable) or shutil.which("node"):
+        return None
+    directory = os.path.dirname(executable)
+    if not shutil.which("node", path=directory):
+        return None
+    path = os.environ.get("PATH", os.defpath)
+    return {**os.environ, "PATH": os.pathsep.join(filter(None, [path, directory]))}
+
+
+def resolve_codex_bin() -> str:
+    return resolve_cli_bin("codex")

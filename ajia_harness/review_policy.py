@@ -30,6 +30,7 @@ DEFAULT_REVIEW_POLICY = {
         "ajia_harness/server.py",
         "ajia_harness/worktree_manager.py",
         "ajia_harness/cli_spec.py",
+        "ajia_harness/preflight.py",
         "ajia_harness/handoff.py",
         "ajia_harness/lifecycle_hooks.py",
         "ajia_harness/platform_support.py",

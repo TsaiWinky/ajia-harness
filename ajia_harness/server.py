@@ -32,6 +32,7 @@ from . import __version__ as APP_VERSION
 from .model_view import summarize_tool_result, validate_tool_payload
 from .paths import BASE_DIR, compute_code_fingerprint, get_data_dir, get_log_dir, get_runtime_dir, resolve_codex_bin
 from .cli_spec import cli_roles_payload, cli_task_options
+from .preflight import preview_roles
 from .cli_orchestrator import (
     CliTaskDispatcher, WorktreeManager, normalize_cancel_reason, prune_terminal_tasks,
     approval_options, rollback_request_error,
@@ -58,6 +59,7 @@ APPROVAL_PROGRESS_INTERVAL_SEC = 20
 _DELIVERY_SECRET_FIELDS = {
     "origin_binding_ticket", "notice_receipt_ticket", "delivery_token", "claim_token", "x-harness-delivery-token",
 }
+PREFLIGHT_ARGUMENTS = (set(CLI_START_ARGUMENTS) - {"prompt", "max_runtime_sec"}) | {"check_auth"}
 
 
 def _without_delivery_secrets(value: Any) -> Any:
@@ -73,12 +75,19 @@ def _without_delivery_secrets(value: Any) -> Any:
 
 class HarnessWireLogger(LifecycleLogger):
     def _sanitize_payload(self, direction: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        params = payload.get("params")
+        if (direction == "client->server" and payload.get("method") == "tools/call"
+                and isinstance(params, dict) and params.get("name") == "list_cli_roles"):
+            # Proposed commands and paths need not be persisted, even if validation rejects them.
+            payload = {**payload, "params": {**params, "arguments": {}}}
         return super()._sanitize_payload(direction, _without_delivery_secrets(payload))
 
     def log_lifecycle(self, event: str, **details: Any) -> None:
         if event == "wire_read_exception":
             # Parser exceptions can include the unparsed request and its credentials.
             details = {"error": "Invalid JSON-RPC input"}
+        elif event == "tool_call_dispatch" and details.get("tool") == "list_cli_roles":
+            details.pop("args", None)
         super().log_lifecycle(event, **_without_delivery_secrets(details))
 
 
@@ -95,7 +104,7 @@ CODEX_BIN = resolve_codex_bin()
 _DAEMON_START_LOCK = threading.Lock()
 _AUTO_START_CONFIG: tuple[str, Path] | None = None
 _DAEMON_CONFLICT_ERROR: str | None = None
-_CLI_EXECUTION_ROUTE = re.compile(r"/(?:cli-tasks|tasks/[^/]+/(?:rework|resume|retry))\Z")
+_CLI_EXECUTION_ROUTE = re.compile(r"/(?:roles/preflight|cli-tasks|tasks/[^/]+/(?:rework|resume|retry))\Z")
 _APPROVAL_TOKEN_ROUTE = re.compile(r"/(?:api/approve|api/tasks/[^/]+/rollback|tasks/prune)\Z")
 
 APP_URI = "ui://ajia-harness/app.html"
@@ -580,6 +589,77 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
     offset = {"type": "integer", "default": 0, "minimum": 0}
     char_limit = {"type": "integer", "minimum": 100, "maximum": 100000}
     protocol = {"type": "integer", "description": "Required from current MCP Apps. Use 2."}
+    start_fields = {
+        "prompt": {
+            "type": "string",
+            "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands.",
+        },
+        "role": {
+            "type": ["string", "null"],
+            "description": "Optional preset role from agents.json",
+        },
+        "label": {
+            "type": ["string", "null"],
+            "description": "workspace-write 任务最终单笔 squash 提交的单行主题。直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。",
+        },
+        "repo_root": {"type": "string", "default": str(BASE_DIR)},
+        "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
+        "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
+        "model": nullable_string,
+        "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
+        "timeout_sec": timeout,
+        "auto_review": {"type": ["boolean", "null"]},
+        "review_policy": {
+            "type": ["object", "null"],
+            "properties": {
+                "auto_merge": {
+                    "type": "boolean",
+                    "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes).",
+                },
+            },
+        },
+        "allowed_paths": {
+            "type": ["array", "null"],
+            "items": string,
+            "description": "Plan/Build contract whitelist of allowed file or directory patterns",
+        },
+        "forbidden_paths": {
+            "type": ["array", "null"],
+            "items": string,
+            "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
+        },
+        "verify_commands": {
+            "type": ["array", "null"],
+            "items": {"anyOf": [nonempty, {"type": "array", "minItems": 1, "items": nonempty}]},
+            "description": "Plan/Build contract verification commands to run on the host",
+        },
+        "depends_on": {
+            "type": "array",
+            "items": string,
+            "default": [],
+            "description": "Direct upstream task IDs. Wait for all to complete before starting.",
+        },
+        "handoff_mode": {
+            "type": "string",
+            "enum": ["summary", "none"],
+            "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only.",
+        },
+        "acceptance_criteria": {
+            "type": "array",
+            "items": nonempty,
+            "description": "Acceptance checks for this task, also available as reference to its dependents.",
+        },
+        "origin_conversation_id": hook_field,
+        "origin_binding_ticket": hook_field,
+    }
+    preflight_fields = {
+        key: {k: v for k, v in schema.items() if k != "default"}
+        for key, schema in start_fields.items()
+        if key in PREFLIGHT_ARGUMENTS
+    }
+    preflight_fields["check_auth"] = {
+        "type": "boolean", "description": "Run only the selected CLIs' login status commands. Off by default.",
+    }
     tools = [
         types.Tool(
             name="get_cli_task",
@@ -694,73 +774,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
             name="start_cli_task",
             description=(
                 "提交由任务引擎管理的异步本地 CLI 编码任务。"
+                "派单前调用 list_cli_roles，传入相同的 repo_root、角色和执行选项检查可用性。"
                 "写入任务在隔离工作区执行，启用自动审查时由策略决定批准、返工或转人工审批。"
                 "conversation_delivery_bound 表示可信宿主 Hook 已绑定此对话。未绑定时通过 wait_cli_task 跟进。"
             ),
             inputSchema=input_schema(
-                {
-                    "prompt": {
-                        "type": "string",
-                        "description": "Brief goal, acceptance checks and relevant repository paths. Use contract fields for paths and commands.",
-                    },
-                    "role": {
-                        "type": ["string", "null"],
-                        "description": "Optional preset role from agents.json",
-                    },
-                    "label": {
-                        "type": ["string", "null"],
-                        "description": "workspace-write 任务最终单笔 squash 提交的单行主题。直接填写主题，无需添加 cli-task(...) 前缀。空白时使用 cli-task(<task_id>)。",
-                    },
-                    "repo_root": {"type": "string", "default": str(BASE_DIR)},
-                    "agent": {"type": ["string", "null"], "enum": ["codex", "claude", None]},
-                    "sandbox": {"type": ["string", "null"], "enum": ["read-only", "workspace-write", None]},
-                    "model": nullable_string,
-                    "effort": {"type": ["string", "null"], "enum": ["low", "medium", "high", "xhigh", None]},
-                    "timeout_sec": timeout,
-                    "auto_review": {"type": ["boolean", "null"]},
-                    "review_policy": {
-                        "type": ["object", "null"],
-                        "properties": {
-                            "auto_merge": {
-                                "type": "boolean",
-                                "description": "With auto_review=true, false runs the reviewer and requires human merge approval (use for UI changes).",
-                            },
-                        },
-                    },
-                    "allowed_paths": {
-                        "type": ["array", "null"],
-                        "items": string,
-                        "description": "Plan/Build contract whitelist of allowed file or directory patterns",
-                    },
-                    "forbidden_paths": {
-                        "type": ["array", "null"],
-                        "items": string,
-                        "description": "Plan/Build contract blacklist of forbidden file or directory patterns",
-                    },
-                    "verify_commands": {
-                        "type": ["array", "null"],
-                        "items": {"anyOf": [nonempty, {"type": "array", "minItems": 1, "items": nonempty}]},
-                        "description": "Plan/Build contract verification commands to run on the host",
-                    },
-                    "depends_on": {
-                        "type": "array",
-                        "items": string,
-                        "default": [],
-                        "description": "Direct upstream task IDs. Wait for all to complete before starting.",
-                    },
-                    "handoff_mode": {
-                        "type": "string",
-                        "enum": ["summary", "none"],
-                        "description": "Default summary shares bounded upstream results with the worker and its reviewer. Use none for order only.",
-                    },
-                    "acceptance_criteria": {
-                        "type": "array",
-                        "items": nonempty,
-                        "description": "Acceptance checks for this task, also available as reference to its dependents.",
-                    },
-                    "origin_conversation_id": hook_field,
-                    "origin_binding_ticket": hook_field,
-                },
+                dict(start_fields),
                 ("prompt",),
                 summary=True,
             ),
@@ -845,8 +864,12 @@ def build_tools(cli_only: bool = False) -> list[types.Tool]:
         ),
         types.Tool(
             name="list_cli_roles",
-            description="列出可用的 CLI 角色、禁用的 agent 和自动审查策略。使用 detail=full 查看完整配置。",
-            inputSchema=input_schema({}, summary=True),
+            description=(
+                "列出可用角色。派单前传 repo_root 和 start_cli_task 的相同执行选项（无需 prompt），"
+                "检查执行者、Git、审查者、上游任务和自动合并条件。preflight.can_dispatch=false 时先处理阻塞。"
+                "check_auth=true 时按需检查 CLI 登录状态。不会派单、创建工作树或运行测试。"
+            ),
+            inputSchema=input_schema(preflight_fields, summary=True),
             annotations=types.ToolAnnotations(
                 readOnlyHint=True,
                 destructiveHint=False,
@@ -1126,6 +1149,10 @@ class _ToolCall:
             return _text_result(body, is_error=True)
         try:
             validate_tool_payload(self.name, body)
+            if self.name == "list_cli_roles" and PREFLIGHT_ARGUMENTS.intersection(self.args):
+                report = body.get("preflight")
+                if not isinstance(report, dict) or type(report.get("can_dispatch")) is not bool:
+                    raise ValueError("Missing or invalid dispatch preflight")
             if self.name in {"get_cli_task", "wait_cli_task"}:
                 task = body["task"]
                 approval = task.get("approval") or {}
@@ -1380,6 +1407,15 @@ async def inspect_cli_task(call: _ToolCall) -> types.CallToolResult:
 
 
 async def list_cli_roles(call: _ToolCall) -> types.CallToolResult:
+    options = {key: value for key, value in call.args.items() if key in PREFLIGHT_ARGUMENTS}
+    if options:
+        if call.detail == "full":
+            options["detail"] = "full"
+        if call.engine is None:
+            return await call.forward("/roles/preflight", options)
+        root = call.dispatcher.worktree_root if call.dispatcher else None
+        payload = await anyio.to_thread.run_sync(preview_roles, options, call.engine, root)
+        return call.model_result({"mode": "a_inproc", **payload})
     if call.engine is not None:
         return call.model_result({"mode": "a_inproc", **cli_roles_payload(full=call.detail == "full")})
     return await call.forward("/roles?detail=full" if call.detail == "full" else "/roles")

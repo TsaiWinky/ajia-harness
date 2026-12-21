@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .handoff import handoff_options
-from .paths import BASE_DIR, get_runtime_dir, resolve_codex_bin, resolve_roles_file
+from .paths import BASE_DIR, cli_environment, get_runtime_dir, resolve_cli_bin, resolve_codex_bin, resolve_roles_file
 from .platform_support import start_isolated_process
 from .review_policy import (
     _trusted_config_paths, authorize_verify_commands, load_review_policy, merge_review_policies, parse_reviewer_verdict,
@@ -545,7 +545,7 @@ def build_cli_command(
         # Persisted tasks can reach dispatch without going through resolve_cli_spec again.
         if sandbox != "workspace-write":
             raise ValueError(CLAUDE_READ_ONLY_ERROR)
-        claude_bin = os.environ.get("CLAUDE_BIN", "claude")
+        claude_bin = resolve_cli_bin("claude")
         cmd = [
             claude_bin,
             "-p",
@@ -625,6 +625,7 @@ def run_cli_subprocess(
         proc = start_isolated_process(
             cmd,
             cwd=cwd,
+            env=cli_environment(cmd[0]),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -10,6 +10,7 @@ function mcpHarness(bundle, task, {
   hostContext = {}, hostCapabilities = {}, hostOrigin, dashboardTasks = [task],
   clipboard, language, storage,
   getDashboard = () => ({ view: 'dashboard', tasks: dashboardTasks }),
+  getRoles = () => ({ roles: {} }),
   getBrief = () => ({ view: 'brief', task }),
   getDiff = () => ({}),
   rollbackRound = () => ({ ok: true, task }),
@@ -81,6 +82,7 @@ function mcpHarness(bundle, task, {
   const attachments = [];
   const messages = [];
   const toolHandlers = {
+    list_cli_roles: getRoles,
     app_list_tasks: () => getDashboard(),
     app_get_task_diff: getDiff,
     app_rollback_round: rollbackRound,
@@ -2507,13 +2509,13 @@ test('Turning dashboard auto-refresh back on refreshes immediately and resumes p
 
   const toolbarLabels = () => byClass(app.root, 'top-bar-right')[0].children.map(button => button.textContent.trim());
   assert.equal(byClass(byClass(app.root, 'top-bar')[0], 'brand-logo').length, 1);
-  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '', 'EN']);
+  assert.deepEqual(toolbarLabels(), ['派单前检查', '清除历史', '实时同步', '', 'EN']);
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
   const sync = () => app.button('实时同步');
   assert.equal(sync().getAttribute('aria-pressed'), 'true');
   assert.equal(sync().title, '自动刷新已开启');
   sync().fire('click');
-  assert.deepEqual(toolbarLabels(), ['清除历史', '实时同步', '', 'EN']);
+  assert.deepEqual(toolbarLabels(), ['派单前检查', '清除历史', '实时同步', '', 'EN']);
   assert.equal(sync().getAttribute('aria-pressed'), 'false');
   assert.equal(sync().title, '自动刷新已关闭');
   assert.equal(app.intervals.size, 0);
@@ -5709,4 +5711,151 @@ test('An incomplete prune keeps the task visible and does not offer resume for t
   assert.match(byClass(web.root, 'toast-message')[0].textContent, /记录已保留/);
   assert.match(byClass(web.root, 'history-row')[0].textContent, /清理待重试/);
   assert.equal(web.button('继续执行'), undefined);
+});
+
+test('Preflight defaults to all roles, checks only on request, preserves input on refresh and clears stale results', async () => {
+  const calls = [];
+  const app = mcpHarness(bundle, {}, {
+    getRoles(args) {
+      calls.push({ ...args });
+      if (!args.repo_root) return { roles: { reviewer: {}, coder: {}, custom: {} } };
+      if (args.role === 'reviewer') {
+        return { preflight: {
+          status: 'ready', can_dispatch: true, merge: 'not_applicable', sandbox: 'read-only',
+          worker: { agent: 'codex', available: true, auth: 'not_checked' },
+          issues: [],
+        } };
+      }
+      return { preflight: {
+        status: 'warning', can_dispatch: true, merge: 'manual', git: 'ready', sandbox: 'workspace-write', verify_command_count: 0,
+        worker: { agent: 'codex', available: true, auth: 'not_checked' },
+        issues: [{ code: 'verification_missing', level: 'warning', hint: '请配置 repo_verify_commands' }],
+      } };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [] });
+  await app.flush();
+  const field = name => byClass(app.root, 'preflight-' + name)[0];
+  assert.equal(field('toggle').getAttribute('aria-expanded'), 'false');
+  assert.deepEqual(calls, []);
+  field('toggle').fire('click');
+  await app.flush();
+  assert.deepEqual(calls, [{}]);
+  assert.equal(field('role').value, '__all__');
+  assert.equal(field('submit').disabled, true);
+  field('repo').value = '/my project';
+  field('repo').fire('input');
+  field('submit').fire('click');
+  await app.flush();
+  assert.deepEqual(calls.slice(1), [
+    { role: 'reviewer', repo_root: '/my project', check_auth: false },
+    { role: 'coder', repo_root: '/my project', check_auth: false },
+    { role: 'custom', repo_root: '/my project', check_auth: false },
+  ]);
+  assert.match(field('report').textContent, /全部角色可派单.*3\/3 可派单.*未查登录.*repo_verify_commands/);
+  assert.equal(byClass(app.root, 'preflight-role-item').length, 3);
+  assert.equal(byClass(app.root, 'preflight-issue').length, 1);
+  app.result({ view: 'dashboard', tasks: [] });
+  await app.flush();
+  assert.equal(field('repo').value, '/my project');
+  assert.ok(field('report'));
+  assert.equal(calls.length, 4);
+  field('role').value = 'coder';
+  field('role').fire('change');
+  assert.equal(field('report'), undefined);
+  field('submit').fire('click');
+  await app.flush();
+  assert.deepEqual(calls[4], { role: 'coder', repo_root: '/my project', check_auth: false });
+  assert.match(field('report').textContent, /可以派单，需人工审批.*未查登录.*repo_verify_commands/);
+  assert.equal(app.outgoing.length, 5);
+  assert.deepEqual(app.messages, []);
+});
+
+test('Standalone Web UI reports preflight blockers and sends login opt-in only with the preview', async () => {
+  const web = webHarness(bundle, {
+    language: 'en-US', bootstrap: { view: 'dashboard', tasks: [] },
+    fetchHandler: async url => ({ ok: true, status: 200, json: async () => {
+      if (url === '/roles') return { roles: { claude_coder: {} } };
+      if (url === '/roles/preflight') return { preflight: {
+        status: 'blocked', can_dispatch: false, merge: 'blocked',
+        worker: { agent: 'claude', available: true, auth: 'signed_out' },
+        issues: [{ code: 'signed_out', agent: 'claude' }],
+      } };
+      return { view: 'dashboard', tasks: [] };
+    } }),
+  });
+  await web.flush();
+  const field = name => byClass(web.root, 'preflight-' + name)[0];
+  const before = web.requests.length;
+  field('toggle').fire('click');
+  await web.flush();
+  field('repo').value = '/repo';
+  field('repo').fire('input');
+  const auth = field('auth').children[0];
+  auth.checked = true;
+  auth.fire('change');
+  field('repo').fire('keydown', { key: 'Enter' });
+  await web.flush();
+  assert.deepEqual(web.requests.slice(before), [
+    { url: '/roles', method: 'GET', body: null },
+    { url: '/roles/preflight', method: 'POST', body: { role: 'claude_coder', repo_root: '/repo', check_auth: true } },
+  ]);
+  assert.match(field('report').textContent, /Resolve blockers first.*signed out.*claude auth login/);
+});
+
+test('Preflight trigger lives in the header toolbar, prefills recent repo, toggles cleanly with prune, and sizes all panel icons', async () => {
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)[1];
+  for (const selector of [
+    '.preflight-icon svg',
+    '.preflight-close svg',
+    '.preflight-repo-chip svg',
+    '.preflight-submit svg',
+    '.preflight-headline svg',
+    '.preflight-role-icon svg',
+    '.preflight-issue-icon svg',
+  ]) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(css, new RegExp(`${escaped}\\s*\\{[^}]*width:\\s*\\d+px;[^}]*height:\\s*\\d+px;`));
+  }
+
+  const tasks = [
+    { task_id: 't-recent-1', status: 'completed', cli_spec: { repo_root: '/work/demo-repo' } },
+    { task_id: 't-recent-2', status: 'completed', cli_spec: { repo_root: '/work/other-repo' } },
+  ];
+  const app = mcpHarness(bundle, tasks[0], {
+    getRoles: () => ({ roles: { coder: {}, reviewer: {} } }),
+  });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks });
+  await app.flush();
+
+  const toolbar = byClass(app.root, 'top-bar-right')[0];
+  const toggle = byClass(toolbar, 'preflight-toggle')[0];
+  assert.ok(toggle, 'preflight toggle should live inside top-bar-right');
+  assert.equal(byClass(app.root, 'preflight-card').length, 0);
+
+  toggle.fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'preflight-card').length, 1);
+  assert.equal(byClass(app.root, 'preflight-repo')[0].value, '/work/demo-repo');
+  assert.equal(byClass(app.root, 'preflight-role')[0].value, '__all__');
+
+  const chips = byClass(app.root, 'preflight-repo-chip');
+  assert.equal(chips.length, 2);
+  assert.equal(chips[1].title, '/work/other-repo');
+  chips[1].fire('click');
+  assert.equal(byClass(app.root, 'preflight-repo')[0].value, '/work/other-repo');
+
+  app.button('清除历史').fire('click');
+  assert.equal(byClass(app.root, 'preflight-card').length, 0);
+  assert.equal(byClass(app.root, 'prune-prompt').length, 1);
+
+  byClass(byClass(app.root, 'top-bar-right')[0], 'preflight-toggle')[0].fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'prune-prompt').length, 0);
+  assert.equal(byClass(app.root, 'preflight-card').length, 1);
+
+  byClass(app.root, 'preflight-close')[0].fire('click');
+  assert.equal(byClass(app.root, 'preflight-card').length, 0);
 });

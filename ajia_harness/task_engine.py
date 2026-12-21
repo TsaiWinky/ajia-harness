@@ -1005,6 +1005,11 @@ class TaskEngine:
         dep = self._tasks.get(task_id)
         return dep.status if dep else self._pruned_dependency_statuses.get(task_id)
 
+    def dependency_statuses(self, task_ids: list[str]) -> dict[str, TaskStatus | None]:
+        """Snapshot the same live and pruned statuses used by the scheduler."""
+        with self._lock:
+            return {task_id: self._dependency_status(task_id) for task_id in task_ids}
+
     def _dependency_handoff(self, task_id: str) -> dict:
         dep = self._tasks.get(task_id)
         if dep is not None:

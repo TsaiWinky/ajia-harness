@@ -7,12 +7,14 @@ import type { DashboardPayload, TaskCounts, TaskRecord } from "../types";
 import { renderDiffStatSummary } from "./diff";
 import { renderNotice, signInNotice, type Notice } from "./notice";
 import { renderRecovery } from "./recovery";
+import { PreflightState, loadPreflightRoles, renderPreflightPanel } from "./preflight";
 import { appendCancelWarning, cancelTaskScope, renderCancelTask, type CancelTaskState } from "./cancel_task";
 import {
   formatActivitySummary, renderPhaseClock, resolveApprovalReason, resolveExplicitEscalationReason, taskPhaseLabel,
 } from "./observability";
 
 export class DashboardViewState {
+  preflight = new PreflightState();
   payload: DashboardPayload | null = null;
   filter = "all";
   searchQuery = "";
@@ -332,7 +334,7 @@ export function renderDashboardView(
   const restoreSelection = captureTaskSelection(root);
   const focused = document.activeElement as HTMLElement | null;
   const focusKey = focused?.dataset?.dashboardFocus;
-  const focusedSearch = focusKey === "search" ? focused as HTMLInputElement : null;
+  const focusedSearch = focusKey === "search" || focusKey === "preflight-repo" ? focused as HTMLInputElement : null;
   // A poll can wait for the input method to commit its text before replacing the field.
   if (focusedSearch?.dataset.composing === "true") return;
   const selectionStart = focusedSearch?.selectionStart;
@@ -356,7 +358,43 @@ export function renderDashboardView(
     ? `PID ${payload.daemon.pid ?? "-"} · ${payload.daemon.base_url || "Mode A"}`
     : payload?.daemon_url || payload?.mode || "";
 
+  const recentRepos: string[] = [];
+  if (online) {
+    const seen = new Set<string>();
+    for (const task of payload?.tasks ?? []) {
+      const repoRoot = task.cli_spec?.repo_root?.trim();
+      if (!repoRoot || seen.has(repoRoot)) continue;
+      seen.add(repoRoot);
+      recentRepos.push(repoRoot);
+      if (recentRepos.length >= 6) break;
+    }
+  }
+
   const right = header.appendChild(el("div", "top-bar-right"));
+  const preflightBtn = el("button", "btn btn-sm dashboard-action preflight-action preflight-toggle", t("dispatchCheck"));
+  preflightBtn.type = "button";
+  preflightBtn.id = "dashboard-preflight";
+  preflightBtn.dataset.dashboardFocus = "preflight-toggle";
+  preflightBtn.appendChild(icons.shieldCheck());
+  preflightBtn.title = t("dispatchCheck");
+  preflightBtn.setAttribute("aria-label", t("dispatchCheck"));
+  preflightBtn.setAttribute("aria-controls", "dashboard-preflight-panel");
+  preflightBtn.disabled = state.busy || !online;
+  if (!online) state.preflight.open = false;
+  preflightBtn.setAttribute("aria-expanded", String(state.preflight.open));
+  preflightBtn.addEventListener("click", () => {
+    if (state.busy || !online) return;
+    state.preflight.open = !state.preflight.open;
+    if (state.preflight.open) {
+      state.confirmPrune = false;
+      void loadPreflightRoles(state.preflight, cb, recentRepos[0]);
+      requestAnimationFrame(() => document.getElementById("preflight-repo")?.focus({ preventScroll: true }));
+    } else {
+      cb.onRerender();
+    }
+  });
+  right.appendChild(preflightBtn);
+
   const pruneBtn = el("button", "btn btn-sm dashboard-action prune-action", t("prune"));
   pruneBtn.type = "button";
   pruneBtn.id = "dashboard-prune";
@@ -370,6 +408,7 @@ export function renderDashboardView(
   pruneBtn.addEventListener("click", () => {
     if (state.busy || !online) return;
     state.confirmPrune = !state.confirmPrune;
+    if (state.confirmPrune) state.preflight.open = false;
     cb.onRerender();
     if (state.confirmPrune) document.getElementById("keep-history")?.focus();
   });
@@ -440,6 +479,10 @@ export function renderDashboardView(
         cb.onRerender();
       }
     });
+  }
+
+  if (online && state.preflight.open) {
+    renderPreflightPanel(root, state.preflight, cb, recentRepos);
   }
 
   if (payload?.daemon_conflict) {

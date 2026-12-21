@@ -74,7 +74,7 @@ export class HarnessRpc {
 
   private async http(path: string, body?: JsonObject) {
     // Only reads have a client deadline. Verification and merge use server timeouts.
-    const controller = body ? null : new AbortController();
+    const controller = body && path !== "/roles/preflight" ? null : new AbortController();
     const timeout = controller ? window.setTimeout(() => controller.abort(), 30_000) : null;
     try {
       const res = await fetch(this.baseUrl.replace(/\/+$/, "") + path, {
@@ -112,6 +112,11 @@ export class HarnessRpc {
       daemon_url: typeof data.daemon_url === "string" ? data.daemon_url : undefined,
       error: typeof data.error === "string" ? data.error : `HTTP ${status}`,
     };
+  }
+
+  async roles(options?: JsonObject): Promise<JsonObject> {
+    if (this.app) return this.call("list_cli_roles", options);
+    return (await this.http(options ? "/roles/preflight" : "/roles", options)).data;
   }
 
   listTasks(status?: string | null): Promise<DashboardPayload> {

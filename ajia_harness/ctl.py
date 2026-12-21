@@ -39,13 +39,14 @@ def http_req(
     *,
     headers: dict[str, str] | None = None,
     raise_on_refused: bool = False,
+    timeout: float = 3.0,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request_headers = {"Content-Type": "application/json"} if data is not None else {}
     request_headers.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as err:
@@ -242,8 +243,7 @@ def main() -> int:
     p_dashboard.add_argument("--task-id")
     p_dashboard.add_argument("--token-file", type=Path, default=default_token_file)
 
-    p_cli = sub.add_parser("start-cli")
-    p_cli.add_argument("--prompt", required=True)
+    p_cli = argparse.ArgumentParser(add_help=False)
     p_cli.add_argument("--role", default=None)
     p_cli.add_argument("--agent", choices=["codex", "claude"], default=None)
     p_cli.add_argument("--sandbox", choices=["read-only", "workspace-write"], default=None)
@@ -254,6 +254,10 @@ def main() -> int:
     p_cli.add_argument("--depends-on", action="append", default=[])
     p_cli.add_argument("--handoff-mode", choices=["summary", "none"], help="Upstream result summaries or execution order only")
     p_cli.add_argument("--acceptance-criterion", dest="acceptance_criteria", action="append", help="Acceptance check (repeatable)")
+
+    sub.add_parser("start-cli", parents=[p_cli]).add_argument("--prompt", required=True)
+    preview = sub.add_parser("preflight", parents=[p_cli], help="Check dispatch conditions without starting a task")
+    preview.add_argument("--check-auth", action="store_true", help="Probe CLI login status")
 
     p_get = sub.add_parser("get")
     p_get.add_argument("task_id")
@@ -302,24 +306,21 @@ def main() -> int:
         code, body = http_req("GET", f"{url}/roles")
         print(json.dumps(body, indent=2, ensure_ascii=False))
         return 0 if code == 200 else 1
-    if args.cmd == "start-cli":
-        code, body = http_req(
-            "POST",
-            f"{url}/cli-tasks",
-            {
-                "prompt": args.prompt,
-                "role": args.role,
-                "agent": args.agent,
-                "sandbox": args.sandbox,
-                "repo_root": args.repo_root,
-                "label": args.label,
-                "model": args.model,
-                "effort": args.effort,
-                "depends_on": args.depends_on,
-                "handoff_mode": args.handoff_mode,
-                "acceptance_criteria": args.acceptance_criteria,
-            },
-        )
+    if args.cmd in {"preflight", "start-cli"}:
+        options = {
+            key: getattr(args, key) for key in (
+                "role", "agent", "sandbox", "repo_root", "label", "model", "effort", "depends_on",
+                "handoff_mode", "acceptance_criteria",
+            )
+        }
+        if args.cmd == "preflight":
+            options["repo_root"] = str(Path(args.repo_root).expanduser().resolve())
+            options["check_auth"] = args.check_auth
+            code, body = http_req("POST", f"{url}/roles/preflight", options, timeout=15.0)
+            report = body.get("preflight", body)
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if code == 200 and report.get("can_dispatch") is True else 1
+        code, body = http_req("POST", f"{url}/cli-tasks", {"prompt": args.prompt, **options})
         print(json.dumps(body, indent=2, ensure_ascii=False))
         return 0 if code in {200, 201} else 1
     if args.cmd == "list":

@@ -102,6 +102,24 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 On first launch, the plugin automatically bootstraps an isolated Python environment and starts its localhost daemon. Open **Ajia Harness** from the Antigravity sidebar or ask your agent to dispatch a research, coding, or review task.
 
+### Check before dispatch
+
+Open **Dispatch check** in the Control Tower. Enter the absolute repository path on the host, select a role and click **Check**. This uses role defaults. Select **Check login** to run the relevant CLIs' login status commands. The preview creates no task or worktree and runs no tests.
+
+In conversation the agent calls `list_cli_roles` with the planned execution options, omitting the prompt. To preview a coding task, use these arguments.
+
+```json
+{"repo_root": "/path/to/repo", "role": "coder", "check_auth": true}
+```
+
+- When `preflight.can_dispatch=false`, follow `issues[].hint` to address blockers such as a missing CLI, an unavailable read-only reviewer or an empty Git repository.
+- A task with `status="waiting"` can queue now and starts after its dependencies finish.
+- Uncommitted changes to tracked files allow dispatch but leave `merge="blocked"`. The worker starts from HEAD. Resolve the local changes before merging.
+- With `merge="manual"`, you can dispatch and approve the changes manually. The default policy requires independent verification for auto-merge. Configure `review_policy.repo_verify_commands` in the trusted `agents.json` for your repository.
+- With `merge="eligible"`, the actual changes, review and checks still determine the result. The preview does not test model access, quotas or network connectivity.
+
+With the local daemon running, you can also run `python3 ctl.py preflight --repo-root /path/to/repo --role coder` from the plugin directory. Add `--check-auth` to check login.
+
 ### Queue dependent tasks
 
 Dispatch A with `start_cli_task`, then put the returned task ID in B's `depends_on`. Once all direct dependencies complete, B's worker receives a summary of the delivered rounds, including reports and any applicable merge commits and verification evidence. If B triggers a background review, the reviewer receives the same summary. Use `acceptance_criteria` for B's own checks and `handoff_mode: "none"` for ordering alone.
@@ -110,7 +128,7 @@ Call `get_cli_task(task_id=B.task_id, detail="full")` to inspect the exact hando
 
 ### Require Human Approval Before Merge
 
-By default, `coder` runs automatic review and can merge eligible low-risk edits. Pass `auto_review: false` to always review and approve manually:
+By default, `coder` runs automatic review and can merge low-risk edits after independent verification and policy checks. Pass `review_policy: {"auto_merge": false}` to keep automatic review and require manual approval. For fully manual review, use the following settings.
 
 ```json
 {"role": "coder", "auto_review": false, "repo_root": "/path/to/repo", "prompt": "Add a test for empty input"}

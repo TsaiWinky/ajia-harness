@@ -147,6 +147,16 @@ def test_list_cli_roles_and_rejected_dispatch_in_memory(plugin_config, monkeypat
                     for name, preset in config["roles"].items():
                         assert full["roles"][name] == preset
                     assert summarize_tool_result("list_cli_roles", full)["roles"] == summary["roles"]
+                    assert "preflight" not in summary and "preflight" not in full
+                    preview_result = await session.call_tool("list_cli_roles", {
+                        "role": "claude_coder", "repo_root": str(plugin_config.parent),
+                    })
+                    assert not preview_result.is_error
+                    preview = json.loads(preview_result.content[0].text)
+                    assert preview["roles"] == summary["roles"]
+                    assert preview["preflight"]["can_dispatch"] is False
+                    assert preview["preflight"]["issues"][0]["code"] == "role_unavailable"
+                    assert "Edit carefully." not in preview_result.content[0].text
                     for args, error in [({"agent": "claude"}, "Agent 'claude' is disabled"),
                                         ({"role": "local_edit"}, "Role 'local_edit' is disabled")]:
                         rejected = await session.call_tool("start_cli_task", {"prompt": "edit", **args})

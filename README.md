@@ -102,6 +102,24 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 安装并启用后，首次使用会自动初始化独立 Python 环境并拉起本机守护进程，无需手动配置。直接在 Antigravity 侧边栏打开 **Ajia Harness**，或在对话中让 Agent 派发调研 / 编码 / 审查任务即可。
 
+### 派单前检查
+
+在控制塔展开 **派单前检查**，填写本机仓库的绝对路径，选择执行角色并点击 **检查**。控制塔使用角色默认配置。勾选 **检查登录** 后才会调用相关 CLI 的登录状态命令。检查不会创建任务、创建工作树或运行测试。
+
+对话中，Agent 会先调用 `list_cli_roles`，传入与派单相同的执行选项，省略任务正文。可用以下参数预览一次编码任务。
+
+```json
+{"repo_root": "/path/to/repo", "role": "coder", "check_auth": true}
+```
+
+- `preflight.can_dispatch=false` 时，先按 `issues[].hint` 处理阻塞，例如 CLI 缺失、只读审查角色不可用或仓库尚无提交。
+- `status="waiting"` 表示可以预派，需等待上游完成。
+- 目标仓库有未提交的已跟踪改动时，仍可派单，但 `merge="blocked"`。任务从当前提交开始，合并前需先处理这些改动。
+- `merge="manual"` 表示可以派单，合并需要人工确认。例如，默认策略要求独立验证，仓库未配置验证命令时，可在可信的 `agents.json` 中设置 `review_policy.repo_verify_commands`。
+- `merge="eligible"` 表示具备自动合并的配置条件。实际结果取决于变更内容、审查和验证。检查不探测模型权限、额度或网络连通性。
+
+已启动本地守护进程时，也可在插件目录运行 `python3 ctl.py preflight --repo-root /path/to/repo --role coder`。需要检查登录时加上 `--check-auth`。
+
 ### 预派有依赖的任务
 
 先用 `start_cli_task` 派 A。拿到回执中的 `task_id` 后即可派 B，把这个 ID 放进 B 的 `depends_on`。所有直接依赖完成后，B 的执行者会收到上游摘要，包含交付轮次、最终说明，以及写任务可用的提交号和验证证据。该轮若触发后台审查，审查者会收到相同的摘要。B 的 `acceptance_criteria` 用来列出本单验收项。仅需要执行顺序时，传 `handoff_mode: "none"`。
@@ -110,7 +128,7 @@ agy plugin install https://github.com/TsaiWinky/ajia-harness
 
 ### 要求人工确认后再合并
 
-默认 `coder` 会自动审查并合并低风险改动。如果希望某个任务在合并前**必须由你亲自点头**，派单时传 `auto_review: false`：
+默认 `coder` 会自动审查。低风险改动通过独立验证和策略检查后可自动合并。若希望保留自动审查并由你确认合并，传 `review_policy: {"auto_merge": false}`。若要完全手动审查，可按下例派单。
 
 ```json
 {"role": "coder", "auto_review": false, "repo_root": "/path/to/repo", "prompt": "为空输入补一项测试"}

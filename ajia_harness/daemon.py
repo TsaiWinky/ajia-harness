@@ -36,6 +36,7 @@ from .task_engine import DeliveryConflict, ROLLBACK_VERSION_CONFLICT, StateCommi
 from .diff_parser import parse_unified_diff
 from .paths import BASE_DIR, compute_code_fingerprint, get_data_dir, get_log_dir, get_runtime_dir
 from .platform_support import lock_exclusive, open_without_following
+from .preflight import preview_roles
 from .review_policy import configured_verify_commands, load_trusted_prechecks, precheck_path_matches
 from .ui_payload import (
     PANE_PROTOCOL_VERSION, approval_is_pending, approval_timing, brief_payload, dashboard_payload, parsed_task_diff,
@@ -1161,6 +1162,16 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                 )
                 state.dlog.log("task_started", task_id=rec["task_id"], label=rec["label"])
                 self._send_json(HTTPStatus.CREATED, {"task": rec, "dashboard_url": state.base_url})
+                return
+
+            if path == "/roles/preflight":
+                try:
+                    request = self._read_json()
+                except (ValueError, TypeError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid preflight request"}, no_store=True)
+                    return
+                payload = preview_roles(request, state.engine, state.dispatcher.worktree_root)
+                self._send_json(HTTPStatus.OK, payload, no_store=True)
                 return
 
             if path == "/cli-tasks":
