@@ -553,7 +553,7 @@ class CliTaskDispatcher:
                     merge_info = WorktreeManager.find_merged_commit(
                         repo_root, merge_id=merge_id, orig_target_head=orig_head,
                         base_branch=intent["base_branch"], target_ref=intent.get("target_ref"),
-                        worktree_branch=intent["worktree_branch"],
+                        staged_tree=intent.get("staged_tree"), worktree_branch=intent["worktree_branch"],
                     )
                     try:
                         WorktreeManager.recover_squash_checkout(
@@ -566,7 +566,12 @@ class CliTaskDispatcher:
                             raise
                         _LOG.warning("Could not remove squash message for %s: %s", task_id, exc)
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                return False, f"无法核对 Git 合入记录：{exc}"
+                error = f"无法核对 Git 合入记录：{exc}。已保留工作区，请人工核对。"
+                if task.get("merge_error") != error:
+                    self.engine.record_cli_event(
+                        task_id, "merge_failed", error, {"error": error, "merge_id": merge_id}, role="system",
+                    )
+                return False, error
             if merge_info is None:
                 self.engine.clear_pending_merge(task_id)
                 return None

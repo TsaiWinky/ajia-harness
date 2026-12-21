@@ -284,13 +284,16 @@ class TaskRecord:
                 except ValueError:
                     # Older persisted labels may be invalid. The approval can still supply a valid subject.
                     approval["commit_subject"] = ""
-            if self.approval.status == "pending":
-                for event in reversed(self.events):
-                    if event.timestamp < self.approval.created_at:
-                        break
-                    if event.event_type == "merge_failed":
-                        result["merge_error"] = event.data.get("error") or event.message
-                        break
+        # Automatic merges have no approval object until publication is reconciled.
+        if self.pending_merge or (self.approval and self.approval.status == "pending"):
+            for event in reversed(self.events):
+                if self.approval and event.timestamp < self.approval.created_at:
+                    break
+                if event.event_type == "merge_failed":
+                    if self.pending_merge and event.data.get("merge_id") != self.pending_merge["merge_id"]:
+                        continue
+                    result["merge_error"] = event.data.get("error") or event.message
+                    break
         return result
 
 

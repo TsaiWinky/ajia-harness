@@ -178,6 +178,93 @@ def test_human_merge_reconciles_after_finalization_save_fails(repo, open_ledger,
     assert git(repo, "rev-parse", "HEAD") == head
 
 
+@pytest.mark.parametrize("change", ["amend", "parent", "duplicate", "other-ref", "missing-ref", "side-history"])
+def test_recovery_keeps_ambiguous_publication_pending(repo, open_ledger, monkeypatch, change):
+    merge = start_merge(repo, open_ledger)
+    failures = fail_finalize_save(merge, monkeypatch)
+    assert not approve(merge)[0]
+    published, = failures
+    intent = read_intent(merge)
+    if change == "amend":
+        (repo / "result.txt").write_text("different content\n")
+        git(repo, "commit", "--amend", "--no-edit", "-a")
+    elif change == "parent":
+        # The marker and tree survive, but the squash now has a different parent.
+        parent = git(repo, "commit-tree", f"{merge.head}^{{tree}}", "-p", merge.head, "-m", "Intervening")
+        message = git(repo, "show", "-s", "--format=%B", published)
+        rewritten = git(repo, "commit-tree", intent["staged_tree"], "-p", parent, "-m", message)
+        git(repo, "update-ref", intent["target_ref"], rewritten, published)
+    elif change == "duplicate":
+        # Two distinct commits with the same valid parent, tree and marker.
+        message = git(repo, "show", "-s", "--format=%B", published)
+        sibling = git(repo, "commit-tree", intent["staged_tree"], "-p", merge.head, "-m", message, "-m", "Copy")
+        tip = git(repo, "commit-tree", intent["staged_tree"], "-p", published, "-p", sibling, "-m", "Join")
+        git(repo, "update-ref", intent["target_ref"], tip, published)
+    elif change == "side-history":
+        # The squash is reachable only through the second parent. The target kept its own tree.
+        git(repo, "switch", "-c", "other")
+        git(repo, "branch", "-f", "main", merge.head)
+        git(repo, "switch", "main")
+        git(repo, "merge", "--no-ff", "-s", "ours", "other", "-m", "Keep main")
+        assert git(repo, "show", "HEAD:result.txt") == "before"
+    else:
+        git(repo, "switch", "-c", "other")
+        if change == "other-ref":
+            git(repo, "branch", "-f", "main", merge.head)
+        else:
+            git(repo, "branch", "-d", "main")
+
+    head = git(repo, "rev-parse", "HEAD")
+    engine, dispatcher = open_ledger()
+    notify = Mock()
+    monkeypatch.setattr(dispatcher, "_notify_hook", notify)
+    assert dispatcher.reconcile_pending_merges() == 0
+    ok, error = approve(merge, dispatcher)
+    assert not ok and "人工核对" in error
+    saved = TaskEngine("test", engine.state_file).get_task(merge.tid)
+    assert saved["merge_error"] == error
+    assert saved["status"] == "waiting_for_approval" and saved["pending_merge"] == intent
+    assert saved["approval"]["merge_info"] is None and saved["pending_cleanup"] is None
+    assert [e["event_type"] for e in saved["events"]].count("merge_failed") == 1
+    assert not any(e["payload"]["merged"] for e in json.loads(engine.state_file.read_bytes())["outbox"].values())
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert (merge.worktree / "result.txt").read_text() == "after\n"
+    assert not engine.list_ready_cli_tasks()
+    notify.assert_not_called()
+
+
+def test_exact_trailer_before_staging_is_not_publication_proof(repo, open_ledger, monkeypatch):
+    merge = start_merge(repo, open_ledger)
+    monkeypatch.setattr(WorktreeManager, "merge_task", Mock(side_effect=SimulatedCrash))
+    with pytest.raises(SimulatedCrash):
+        approve(merge)
+    intent = read_intent(merge)
+    assert "staged_tree" not in intent
+    (repo / "result.txt").write_text("after\n")
+    git(repo, "commit", "-a", "-m", SUBJECT, "-m", f"Ajia-Merge-Id: {intent['merge_id']}")
+    assert git(repo, "rev-parse", "HEAD^{tree}") == intent["expected_snapshot"][1]
+    engine, dispatcher = open_ledger()
+    assert dispatcher.reconcile_pending_merges() == 0
+    assert engine.get_task(merge.tid)["pending_merge"] == intent
+    assert merge.worktree.exists() and not engine.list_ready_cli_tasks()
+
+
+def test_recovery_uses_combined_tree_when_target_advanced_before_approval(repo, open_ledger, monkeypatch):
+    merge = start_merge(repo, open_ledger)
+    (repo / "unrelated.txt").write_text("another change\n")
+    git(repo, "add", "unrelated.txt")
+    git(repo, "commit", "-m", "Advance target before approval")
+    merge.head = git(repo, "rev-parse", "HEAD")
+    failures = fail_finalize_save(merge, monkeypatch)
+    assert not approve(merge)[0]
+    published, = failures
+    intent = read_intent(merge)
+    assert intent["staged_tree"] != intent["expected_snapshot"][1]
+    engine, dispatcher = open_ledger()
+    assert dispatcher.reconcile_pending_merges() == 1
+    assert_completed(merge, engine, published, "approval_granted")
+
+
 def test_in_process_approve_reconciles_even_after_approval_expiry(repo, open_ledger, monkeypatch):
     merge = start_merge(repo, open_ledger)
     failures = fail_finalize_save(merge, monkeypatch)
@@ -204,7 +291,8 @@ def test_discard_action_reconciles_landed_merge(repo, open_ledger, monkeypatch, 
     assert_completed(merge, merge.engine, oid, "approval_granted")
 
 
-def test_auto_merge_replays_round_after_finalization_save_fails(repo, open_ledger, monkeypatch):
+@pytest.mark.parametrize("amended", [False, True])
+def test_auto_merge_replays_round_after_finalization_save_fails(repo, open_ledger, monkeypatch, amended):
     merge = start_merge(repo, open_ledger, auto=True)
     failures = fail_finalize_save(merge, monkeypatch)
     verdict = {"verdict": "approve", "risk_level": "low", "tests_passed": True, "summary": "Ready",
@@ -218,10 +306,27 @@ def test_auto_merge_replays_round_after_finalization_save_fails(repo, open_ledge
     assert merge.engine.get_task(merge.tid)["status"] == "running"
     assert_failure_is_blocked(merge)
     engine, dispatcher = open_ledger()
+    notify = Mock()
+    monkeypatch.setattr(dispatcher, "_notify_hook", notify)
+    if amended:
+        (repo / "result.txt").write_text("changed since approval\n")
+        git(repo, "commit", "--amend", "--no-edit", "-a")
+        assert dispatcher.reconcile_pending_merges() == 0
+        pending = engine.get_task(merge.tid)
+        assert pending["status"] == "running" and pending["pending_merge"] == intent
+        assert "人工核对" in pending["merge_error"]
+        assert merge.worktree.exists() and not engine.list_ready_cli_tasks()
+        notify.assert_not_called()
+        # A human restores the original squash on the recorded target, keeping the edit elsewhere.
+        git(repo, "switch", "-c", "amended")
+        git(repo, "branch", "-f", "main", oid)
     assert engine.recover_orphaned_cli_tasks() == []  # Unresolved intents also survive an early orphan sweep.
     assert dispatcher.reconcile_pending_merges() == 1
+    assert dispatcher.reconcile_pending_merges() == 0
+    notify.assert_called_once()
     assert engine.recover_orphaned_cli_tasks() == []
     saved = assert_completed(merge, engine, oid, "ai_auto_approved")
+    assert "merge_error" not in saved
     completed_round, = saved["rounds"]
     details = intent["round_details"]
     assert completed_round["outcome"] == "auto_approved"

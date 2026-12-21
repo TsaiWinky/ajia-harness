@@ -1161,37 +1161,58 @@ class WorktreeManager:
 
     @classmethod
     def find_merged_commit(
-        cls, repo_root: Path, *, merge_id: str, orig_target_head: str, base_branch: str | None = None,
-        target_ref: str | None = None, worktree_branch: str | None = None,
+        cls, repo_root: Path, *, merge_id: str, orig_target_head: str, target_ref: str | None,
+        staged_tree: str | None, base_branch: str | None = None, worktree_branch: str | None = None,
     ) -> dict[str, Any] | None:
-        """Find a published squash on the base branch or the current checkout."""
+        """Return a verified publication, None for no marker, or raise on ambiguous evidence."""
         trailer = cls._merge_trailer(merge_id)
         with cls._repo_lock(repo_root):
             git = cls._git_output
+            if not target_ref or (target_ref == "HEAD" and cls._target_ref(repo_root) != "HEAD"):
+                raise RuntimeError("无法确认原合入目标引用")
             original = git(repo_root, "rev-parse", "--verify", f"{orig_target_head}^{{commit}}").strip()
-            refs = [target_ref or cls._target_ref(repo_root), "HEAD"]
+            # Other refs can reveal a misplaced marker, never prove publication.
+            refs = [target_ref, "HEAD"]
             if base_branch:
                 refs.append(f"refs/heads/{base_branch}")
             scanned = set()
             for ref in dict.fromkeys(refs):
                 tip = cls._git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-                if tip.returncode == 1:
+                if tip.returncode == 1 and ref != target_ref:
                     continue
                 if tip.returncode:
-                    raise RuntimeError(f"Could not resolve {ref}: {tip.stderr.strip()}")
+                    raise RuntimeError(f"无法解析合入引用 {ref}")
                 oid = tip.stdout.strip()
                 if oid in scanned:
                     continue
                 scanned.add(oid)
-                matches = git(repo_root, "log", "--format=%H", "--fixed-strings", f"--grep={trailer}", f"{original}..{oid}")
+                if ref == target_ref and oid != original and cls._git(
+                    repo_root, "merge-base", "--is-ancestor", original, oid,
+                ).returncode:
+                    raise RuntimeError(f"目标引用 {ref} 的历史已改写")
+                history = f"{original}..{oid}"
+                matches = git(repo_root, "rev-list", "--fixed-strings", f"--grep={trailer}", history)
+                published = None
                 for commit in matches.splitlines():
-                    body = git(repo_root, "show", "-s", "--format=%B", commit).partition("\n")[2]
-                    if trailer in body.split("\n"):
-                        return {"merged_branch": worktree_branch or ref.removeprefix("refs/heads/"),
-                                "merge_commit": git(repo_root, "rev-parse", "--short", commit).strip(),
-                                "merge_commit_full": commit}
-            if not scanned:
-                raise RuntimeError("No target ref is available for merge reconciliation")
+                    tree, parents, message = git(repo_root, "show", "-s", "--format=%T%n%P%n%B", commit).split("\n", 2)
+                    if trailer not in message.partition("\n")[2].split("\n"):
+                        continue
+                    if ref != target_ref:
+                        raise RuntimeError(f"带有合入标识的提交 {commit} 不在目标引用 {target_ref} 上")
+                    if published is not None:
+                        raise RuntimeError(f"目标引用 {ref} 上有多个相同合入标识的提交")
+                    if parents != original or tree != staged_tree:
+                        raise RuntimeError(f"提交 {commit} 的父提交或内容树与合入记录不一致")
+                    published = commit
+                if published:
+                    # A later merge may include the squash as a side parent without taking its changes.
+                    if published != oid and published not in git(
+                        repo_root, "rev-list", "--first-parent", history,
+                    ).splitlines():
+                        raise RuntimeError(f"提交 {published} 仅在目标引用 {ref} 的旁支历史中")
+                    return {"merged_branch": worktree_branch or ref.removeprefix("refs/heads/"),
+                            "merge_commit": git(repo_root, "rev-parse", "--short", published).strip(),
+                            "merge_commit_full": published}
             return None
 
     @classmethod
