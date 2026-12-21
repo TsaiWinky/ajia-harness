@@ -453,13 +453,35 @@ def run_host_verifications(
             "results": results}
 
 
+def _precheck_glob(path: PurePosixPath, pattern: str) -> bool:
+    """Match from the worktree root, including on Python 3.11/3.12 without full_match."""
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(path.name, pattern)
+    if pattern.endswith("/"):
+        pattern += "**"
+    if full_match := getattr(path, "full_match", None):
+        return full_match(pattern)
+
+    # Track the path offsets reachable after each pattern component. Only **
+    # crosses separators, and a trailing /** needs a descendant of the prefix.
+    parts = path.parts
+    tokens = PurePosixPath(pattern).parts
+    offsets = {0}
+    for index, token in enumerate(tokens):
+        if token == "**":
+            if index == len(tokens) - 1:
+                return min(offsets) < len(parts)
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {i + 1 for i in offsets if i < len(parts) and fnmatch.fnmatchcase(parts[i], token)}
+            if not offsets:
+                return False
+    return len(parts) in offsets
+
+
 def precheck_path_matches(patterns: list[str], filename: str) -> bool:
     path = PurePosixPath(filename)
-    return not path.is_absolute() and ".." not in path.parts and any(
-        path.full_match(pattern + "**" if pattern.endswith("/") else pattern)
-        if "/" in pattern else fnmatch.fnmatchcase(path.name, pattern)
-        for pattern in patterns
-    )
+    return not path.is_absolute() and ".." not in path.parts and any(_precheck_glob(path, p) for p in patterns)
 
 
 def match_precheck_files(

@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +17,7 @@ from ajia_harness.review_policy import (
     evaluate_review_policy,
     load_trusted_prechecks,
     match_precheck_files,
+    precheck_path_matches,
     run_incremental_prechecks,
 )
 from ajia_harness.task_engine import TaskEngine
@@ -56,6 +57,24 @@ def test_matches_files_relative_to_worktree(tmp_path):
         [rule()], ["deleted.py", "missing.py", "pkg/readme.md"], deleted, tmp_path, on_start=started.append,
     )
     assert result is None and not started
+
+
+@pytest.mark.parametrize("pattern,expected", [
+    ("*.py", {"a.py", "pkg/a.py", "pkg/sub/b.py", "else/pkg/a.py"}),
+    ("pkg/*.py", {"pkg/a.py"}),
+    ("pkg/", {"pkg/a.py", "pkg/sub/b.py", "pkg/.hidden"}),
+    ("pkg/**/[ab].p?", {"pkg/a.py", "pkg/sub/b.py"}),
+    ("**/pkg/**/a.py", {"pkg/a.py", "else/pkg/a.py"}),
+    ("**/*.py", {"a.py", "pkg/a.py", "pkg/sub/b.py", "else/pkg/a.py"}),
+    ("PKG/**", set()),
+])
+def test_precheck_globs_across_python_versions(monkeypatch, pattern, expected):
+    paths = ["a.py", "pkg", "pkg/a.py", "pkg/sub/b.py", "pkg/.hidden", "else/pkg/a.py",
+             "/pkg/a.py", "../pkg/a.py", "pkg/../a.py"]
+    assert {path for path in paths if precheck_path_matches([pattern], path)} == expected
+    # Exercise Python 3.11/3.12 behavior even when running on a newer interpreter.
+    monkeypatch.setattr(PurePosixPath, "full_match", None, raising=False)
+    assert {path for path in paths if precheck_path_matches([pattern], path)} == expected
 
 
 @pytest.mark.parametrize("number,passed", [("NaN", False), ("Infinity", False), ("-Infinity", False), ("1.5", True)])
