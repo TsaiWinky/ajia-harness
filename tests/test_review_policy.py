@@ -1256,7 +1256,7 @@ def test_policy(v, changes, count, decision, reason):
 @pytest.mark.parametrize("path", [
     "ajia_harness/review_policy.py", "ajia_harness/cli_orchestrator.py", "ajia_harness/task_engine.py",
     "ajia_harness/daemon.py", "ajia_harness/server.py", "ajia_harness/worktree_manager.py",
-    "ajia_harness/cli_spec.py", "ajia_harness/handoff.py", "ajia_harness/lifecycle_hooks.py",
+    "ajia_harness/cli_spec.py", "ajia_harness/preflight.py", "ajia_harness/handoff.py", "ajia_harness/lifecycle_hooks.py",
     "ajia_harness/platform_support.py", ".github/workflows/test.yml", "secret.pem", "keys/private.key",
     ".env.local", "app/.env",
 ])

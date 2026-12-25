@@ -24,10 +24,10 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from daemon_helpers import running_daemon
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-VENV_PYTHON = str(BASE_DIR / ".venv" / "bin" / "python") if (BASE_DIR / ".venv" / "bin" / "python").exists() else sys.executable
 SERVER_SCRIPT = str(BASE_DIR / "server.py")
-DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
 from ajia_harness.cli_orchestrator import (  # noqa: E402
@@ -352,51 +352,17 @@ def test_role_resolution_and_mode_b_cli_end_to_end(tmp_path: Path, monkeypatch: 
     assert spec["sandbox"] == "workspace-write"
     assert spec["agent"] == "codex"
 
-    port = 18769
-    url = f"http://127.0.0.1:{port}"
-    state_file = tmp_path / "daemon_state.json"
-    pid_file = tmp_path / "daemon.pid"
-    dlog_dir = tmp_path / "daemon_logs"
     mlog_dir = tmp_path / "mcp_b_logs"
 
     env = dict(os.environ)
     env["CODEX_BIN"] = str(fake_codex)
 
-    proc = subprocess.Popen(
-        [
-            VENV_PYTHON,
-            DAEMON_SCRIPT,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--state-file",
-            str(state_file),
-            "--pid-file",
-            str(pid_file),
-            "--log-dir",
-            str(dlog_dir),
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(30):
-            try:
-                with urllib.request.urlopen(f"{url}/health", timeout=1.0) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.1)
-        else:
-            pytest.fail(f"Daemon did not become healthy at {url} (exit code: {proc.poll()})")
-
+    with running_daemon(tmp_path, env) as url:
         holder: dict[str, str] = {}
 
         async def _mcp_start() -> None:
             params = StdioServerParameters(
-                command=VENV_PYTHON,
+                command=sys.executable,
                 args=[SERVER_SCRIPT, "--mode", "b", "--daemon-url", url, "--log-dir", str(mlog_dir)],
             )
             async with stdio_client(params) as (read, write):
@@ -461,9 +427,6 @@ def test_role_resolution_and_mode_b_cli_end_to_end(tmp_path: Path, monkeypatch: 
 
         assert (repo / "app.txt").read_text(encoding="utf-8") == "base\nfirst-edit\n"
         assert (repo / "created.txt").read_text(encoding="utf-8") == "new-file\n"
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
 
 
 def test_agent_commits_in_worktree_are_captured_and_merged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

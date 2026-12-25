@@ -84,7 +84,7 @@ Ajia Harness is a **lightweight, on-demand governance plugin**, not a heavy stan
 
 ### Install Plugin
 
-#### With the Antigravity desktop app
+#### Option 1: With the Antigravity desktop app
 
 Paste this prompt into a **local conversation** in Antigravity.
 
@@ -94,7 +94,7 @@ Follow the repo instructions to install https://github.com/TsaiWinky/ajia-harnes
 
 On Windows, the desktop app needs Git Bash from Git for Windows and Python 3.11+ on its `PATH`. See the [desktop installation guide](docs/install-antigravity.md).
 
-#### With the Antigravity CLI
+#### Option 2: With the Antigravity CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
@@ -156,6 +156,21 @@ Ajia Harness draws inspiration from and builds upon ideas pioneered by the codin
 
 The Python backend lives in `ajia_harness/` and the MCP App frontend source lives in `mcp_app/src/` (bundled into `web/mcp_app.html`). At the repository root, `server.py` starts the MCP server, `daemon.py` starts the task daemon, and `ctl.py` manages the daemon and its tasks.
 
-- **Tests**: `pytest -v` · `node web/tests/goals_inline.cjs`
-- **Build UI**: `cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
+### Engineering checks
+
+Prepare a development environment at the repository root. Running the plugin does not require frontend build tools.
+
+```bash
+python -m pip install '.[dev]'
+pnpm --dir mcp_app install --frozen-lockfile --ignore-scripts
+python -m pytest -q -rs
+node mcp_app/build.mjs --check
+```
+
+`pytest` checks MCP tools and permissions, roles and review policies, bilingual documentation, versions, Python imports, the frontend bundle and UI behavior. Import failures identify the modules and lines that form a cycle or reverse a layer dependency. Assign new backend modules to a layer in the [dependency map](tests/test_architecture.py).
+
+`node mcp_app/build.mjs --check` rebuilds in memory and compares the HTML byte for byte, leaving the checkout untouched. If the bundle is stale, run `node mcp_app/build.mjs` and commit the updated HTML with the source changes. Run `node web/tests/goals_inline.cjs` for frontend tests alone.
+
+Local `pytest` runs report skipped checks when Node or esbuild is unavailable. [CI](.github/workflows/quality.yml) runs the full suite on Python 3.11 through 3.14 and requires a matching frontend bundle.
+
 - **License**: [MIT](LICENSE) · Third-party notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

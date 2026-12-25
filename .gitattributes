@@ -1,1 +1,5 @@
 *.sh text eol=lf
+# The build embeds CSS and the SVG verbatim in the checked-in bundle.
+web/mcp_app.html text eol=lf
+mcp_app/src/*.css text eol=lf
+assets/logo.svg text eol=lf

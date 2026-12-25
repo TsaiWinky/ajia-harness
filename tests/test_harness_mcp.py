@@ -21,10 +21,10 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from daemon_helpers import running_daemon
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-VENV_PYTHON = str(BASE_DIR / ".venv" / "bin" / "python") if (BASE_DIR / ".venv" / "bin" / "python").exists() else sys.executable
 SERVER_SCRIPT = str(BASE_DIR / "server.py")
-DAEMON_SCRIPT = str(BASE_DIR / "daemon.py")
 
 sys.path.insert(0, str(BASE_DIR))
 from ajia_harness import server  # noqa: E402
@@ -448,7 +448,7 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
 
     async def _run() -> None:
         params = StdioServerParameters(
-            command=VENV_PYTHON,
+            command=sys.executable,
             args=[SERVER_SCRIPT, "--mode", "a", "--log-dir", str(log_dir)],
             env={**os.environ, "CODEX_BIN": str(fake_cli)},
         )
@@ -553,11 +553,6 @@ def test_mode_a_mcp_stdio_end_to_end(tmp_path: Path) -> None:
 
 
 def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: Path) -> None:
-    port = 18766
-    url = f"http://127.0.0.1:{port}"
-    state_file = tmp_path / "daemon_state.json"
-    pid_file = tmp_path / "daemon.pid"
-    dlog_dir = tmp_path / "daemon_logs"
     mlog_dir = tmp_path / "mcp_b_logs"
 
     repo = tmp_path / "repo"
@@ -597,40 +592,12 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
     env = {**os.environ, "CODEX_BIN": str(fake_cli), "CLI_ROLES_FILE": str(BASE_DIR / "agents.json"),
            "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
 
-    proc = subprocess.Popen(
-        [
-            VENV_PYTHON,
-            DAEMON_SCRIPT,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--state-file",
-            str(state_file),
-            "--pid-file",
-            str(pid_file),
-            "--log-dir",
-            str(dlog_dir),
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        # Wait for daemon health
-        for _ in range(30):
-            try:
-                with urllib.request.urlopen(f"{url}/health", timeout=1.0) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.1)
-
+    with running_daemon(tmp_path, env) as url:
         task_id_holder: list[str] = []
 
         async def _session_1() -> None:
             params = StdioServerParameters(
-                command=VENV_PYTHON,
+                command=sys.executable,
                 args=[SERVER_SCRIPT, "--mode", "b", "--daemon-url", url, "--log-dir", str(mlog_dir)],
                 env=env,
             )
@@ -680,7 +647,7 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
         # Reconnect in session 2, inspect waiting task, and trigger rework_cli_task via Mode B MCP
         async def _session_2_check_and_rework() -> None:
             params = StdioServerParameters(
-                command=VENV_PYTHON,
+                command=sys.executable,
                 args=[SERVER_SCRIPT, "--mode", "b", "--daemon-url", url, "--log-dir", str(mlog_dir)],
                 env=env,
             )
@@ -753,17 +720,9 @@ def test_mode_b_daemon_persists_across_mcp_reconnect_and_web_approval(tmp_path: 
             final_t = json.loads(r.read().decode("utf-8"))["task"]
             assert final_t["status"] == "completed"
         assert (repo / "app.txt").read_text(encoding="utf-8") == "v2-reworked\n"
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
 
 
 def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
-    port = 18767
-    url = f"http://127.0.0.1:{port}"
-    state_file = tmp_path / "daemon_state.json"
-    pid_file = tmp_path / "daemon.pid"
-    dlog_dir = tmp_path / "daemon_logs"
     mlog_dir = tmp_path / "mcp_app_logs"
 
     repo = tmp_path / "repo"
@@ -792,37 +751,10 @@ def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
     fake_cli.chmod(0o755)
     env = {**os.environ, "CODEX_BIN": str(fake_cli), "AJIA_HARNESS_APPROVAL_TOKEN": "test-mcp-app-token"}
 
-    proc = subprocess.Popen(
-        [
-            VENV_PYTHON,
-            DAEMON_SCRIPT,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--state-file",
-            str(state_file),
-            "--pid-file",
-            str(pid_file),
-            "--log-dir",
-            str(dlog_dir),
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(30):
-            try:
-                with urllib.request.urlopen(f"{url}/health", timeout=1.0) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.1)
-
+    with running_daemon(tmp_path, env) as url:
         async def _run() -> None:
             params = StdioServerParameters(
-                command=VENV_PYTHON,
+                command=sys.executable,
                 args=[SERVER_SCRIPT, "--mode", "b", "--cli-only", "--daemon-url", url, "--log-dir", str(mlog_dir)],
                 env=env,
             )
@@ -925,6 +857,3 @@ def test_mode_b_mcp_app_tools_and_approval_flow(tmp_path: Path) -> None:
 
         anyio.run(_run)
         assert (repo / "app.txt").read_text(encoding="utf-8") == "v1-mcp-app\n"
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)

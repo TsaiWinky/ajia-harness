@@ -49,7 +49,7 @@
     "require_tests_passed": true,
     "repo_verify_commands": {
       "/path/to/your/repo": [
-        "pytest -q"
+        ["python3", "-m", "pytest", "-q"]
       ]
     },
     "verify_timeout_sec": 120

@@ -223,13 +223,25 @@ def test_worker_waits_for_a_durable_handoff_before_invocation(tmp_path, monkeypa
     dispatcher = CliTaskDispatcher(engine, tmp_path / "trees")
     execute = Mock(return_value="read")
     monkeypatch.setattr(dispatcher, "_execute_cli_subprocess", execute)
+    # Use the actual scheduler so the retiring worker knows which round it owns.
+    # Join each invocation before changing the disk fault or inspecting the round.
+    submitted = []
+    submit = dispatcher._executor.submit
+    monkeypatch.setattr(dispatcher._executor, "submit", lambda *args: submitted.append(submit(*args)))
+
+    def dispatch_once():
+        assert dispatcher.poll_and_dispatch() == 1
+        submitted.pop().result(timeout=5)
+        assert not submitted, "A failed state write must not start a concurrent retry"
+
     try:
         with monkeypatch.context() as failure:
             failure.setattr(engine, "_write_snapshot", Mock(side_effect=OSError("disk full")))
-            dispatcher._run_task(child)
+            dispatch_once()
             execute.assert_not_called()
             assert engine.get_task(child)["status"] == "queued"
-        dispatcher._run_task(child)
+        dispatch_once()
+        execute.assert_called_once()
         bundle = engine.get_task(child)["rounds"][0]["upstream_handoff"]
         assert bundle["sources"][0]["final_message"] == "delivered" and bundle["text"] in execute.call_args.args[1][-1]
     finally:

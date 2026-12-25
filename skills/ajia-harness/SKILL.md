@@ -29,6 +29,8 @@ Use this skill when delegating coding, refactoring, testing, or code-review task
    - For same-turn follow-up or whenever delivery is unavailable, including Mode A and unbound tasks, start with `wait_cli_task(task_id=...)` and omit `timeout_sec` for the 25-second initial window. Handle a reached target status in the same turn. On timeout, continue with `wait_cli_task(task_id=..., after_seq=task.last_event_seq)` using the 150-second default and the latest cursor. Both wait and get are read-only.
    - Start, list, get, wait, rework, resume and role queries return summaries by default. Get and wait include up to four recent non-stream events, a bounded final message and any available review or verification outcome. Stay on the default summary unless `task.final_message` ends with `…` (truncated) or you specifically need raw logs/policy fields — do **not** call `detail="full"` after an untruncated report or on `list_cli_roles`. Use `inspect_cli_task` for a specific diff; each of the seven tools supports `detail="full"` only when genuinely needed.
 
+For an existing task, `list_cli_tasks` finds its ID and `get_cli_task(task_id=...)` returns its current state.
+
 ## Check before dispatch
 
 Before a new `start_cli_task`, call `list_cli_roles(repo_root="/absolute/path", role="coder")` with the actual role and the same planned options, including review settings, contract fields and dependencies. Omit the prompt and hook credentials. A plain role listing does not check the proposed task. Use `check_auth=true` only when the user requests a login check.

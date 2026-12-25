@@ -7,9 +7,10 @@ import { promisify } from "node:util";
 const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
-if (args.length > 1 || (args.length === 1 && args[0] !== "--app")) {
-  throw new Error("Usage: node build.mjs [--app]");
+if (args.length > 1 || (args.length === 1 && !["--app", "--check"].includes(args[0]))) {
+  throw new Error("Usage: node build.mjs [--app | --check]");
 }
+const check = args[0] === "--check";
 const outHtml = resolve(here, "../web/mcp_app.html");
 
 // Linked worktrees can share the primary checkout's build tools.
@@ -36,7 +37,11 @@ const esbuild = await esbuildPath();
 const { stdout: js } = await run(esbuild, [
   "src/main.ts", "--bundle", "--format=iife", "--platform=browser", "--target=es2022",
   "--loader:.svg=dataurl", "--charset=utf8", "--minify",
-], { cwd: here, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
+], { cwd: here, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }).catch(error => {
+  if (error.code !== "ENOENT" || esbuild !== "esbuild") throw error;
+  console.error("Missing esbuild. Run pnpm --dir mcp_app install --frozen-lockfile --ignore-scripts from the repository root.");
+  process.exit(77); // A source checkout without optional build tools. CI requires a successful check.
+});
 const jsBundle = js.replace(/<\/script>/gi, "<\\/script>");
 const css = readFileSync(resolve(here, "src/styles.css"), "utf8");
 const cssText = css.replace(/<\/style>/gi, "<\\/style>");
@@ -61,6 +66,15 @@ const html = `<!doctype html>
 
 const bytes = Buffer.byteLength(html);
 if (bytes >= 10 * 1024 * 1024) throw new Error(`Bundle exceeds 10 MiB MCP App resource limit: ${bytes} bytes`);
-mkdirSync(dirname(outHtml), { recursive: true });
-writeFileSync(outHtml, html, "utf8");
-console.log(`Built ${outHtml} (${(bytes / 1024).toFixed(1)} KiB)`);
+if (check) {
+  if (!existsSync(outHtml) || !readFileSync(outHtml).equals(Buffer.from(html))) {
+    console.error("web/mcp_app.html is missing or out of date. Run node mcp_app/build.mjs and commit the result.");
+    process.exitCode = 1;
+  } else {
+    console.log("web/mcp_app.html matches the current sources.");
+  }
+} else {
+  mkdirSync(dirname(outHtml), { recursive: true });
+  writeFileSync(outHtml, html, "utf8");
+  console.log(`Built ${outHtml} (${(bytes / 1024).toFixed(1)} KiB)`);
+}

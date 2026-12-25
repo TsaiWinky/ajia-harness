@@ -84,7 +84,7 @@ Ajia Harness 是**按需介入的轻量治理插件**，不是要替代你主界
 
 ### 安装插件
 
-#### 只装了 Antigravity 桌面客户端
+#### 方式一：只装了 Antigravity 桌面客户端
 
 在 Antigravity 的**本地会话**里粘贴这句话。
 
@@ -94,7 +94,7 @@ Ajia Harness 是**按需介入的轻量治理插件**，不是要替代你主界
 
 安装步骤和验证方法见[桌面端安装指南](docs/install-antigravity.md)。Windows 用户需让桌面端的 `PATH` 能找到 Git for Windows 自带的 Git Bash 和 Python 3.11+。
 
-#### 已安装 Antigravity CLI
+#### 方式二：已安装 Antigravity CLI
 
 ```bash
 agy plugin install https://github.com/TsaiWinky/ajia-harness
@@ -156,6 +156,21 @@ Ajia Harness 在设计演进中借鉴并落地了以下优秀开源项目的工�
 
 Python 后端代码位于 `ajia_harness/`，MCP App 前端源码位于 `mcp_app/src/`（单文件产物打包至 `web/mcp_app.html`）。根目录的 `server.py`、`daemon.py` 和 `ctl.py` 分别用于启动 MCP 服务、启动后台守护进程与管理任务。
 
-- **测试**：`pytest -v` · `node web/tests/goals_inline.cjs`
-- **构建前端**：`cd mcp_app && pnpm install --ignore-scripts && node build.mjs`
+### 工程检查
+
+在仓库根目录准备开发环境。插件运行时无需安装前端构建工具。
+
+```bash
+python -m pip install '.[dev]'
+pnpm --dir mcp_app install --frozen-lockfile --ignore-scripts
+python -m pytest -q -rs
+node mcp_app/build.mjs --check
+```
+
+`pytest` 会检查 MCP 工具与权限、角色与审查策略、中英文文档、版本号、Python 模块依赖，以及前端产物和交互。依赖检查会列出形成循环或跨层反向导入的文件与行号。新增后端模块需要在[依赖分层表](tests/test_architecture.py)中标明所属层。
+
+`node mcp_app/build.mjs --check` 在内存中重建并逐字节比对 HTML，不会修改工作区。产物过期时运行 `node mcp_app/build.mjs`，把更新后的 HTML 与源码一起提交。可用 `node web/tests/goals_inline.cjs` 单独运行前端回归。
+
+本地缺少 Node 或 esbuild 时，`pytest` 会列出跳过的检查。[持续集成](.github/workflows/quality.yml)在 Python 3.11 至 3.14 上运行完整测试，并强制核对前端产物。
+
 - **开源许可**：[MIT](LICENSE) · 前端打包第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
