@@ -115,7 +115,7 @@ const APPROVAL_STAMP_VERDICTS = new Map([
   ["auto_approved", { zh: ["AUTO PASS", "自动批准"], en: ["AI REVIEW", "AUTO PASS"], tone: "ok" }],
   ["continued", { zh: ["CONTINUED", "已放行"], en: ["RELEASED", "CONTINUED"], tone: "ok" }],
   ["rework", { zh: ["REWORK", "已转返工"], en: ["ROUND", "REWORK"], tone: "warn" }],
-  ["rejected", { zh: ["REJECTED", "已否定"], en: ["DISCARDED", "REJECTED"], tone: "danger" }],
+  ["rejected", { zh: ["REJECTED", "已拒绝"], en: ["DISCARDED", "REJECTED"], tone: "danger" }],
   ["expired", { zh: ["EXPIRED", "已过期"], en: ["TIMEOUT", "EXPIRED"], tone: "muted" }],
 ]);
 

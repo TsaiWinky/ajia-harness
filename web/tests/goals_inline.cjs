@@ -817,10 +817,10 @@ test('Brief renders one circular approval stamp in the header for each resolved 
       { ai_review: { decision: 'auto_approved' }, rounds: [{ round: 1 }] }],
     ['continued', '已放行', 'CONTINUED', 'ok', {}, '2026-11-25 14:02:03'],
     ['rework', '已转返工', 'REWORK', 'warn', {}, '2026-11-25 14:02:03'],
-    ['rejected', '已否定', 'REJECTED', 'danger', {}, '2026-11-25 14:02:03'],
+    ['rejected', '已拒绝', 'REJECTED', 'danger', {}, '2026-11-25 14:02:03'],
     ['expired', '已过期', 'EXPIRED', 'muted', {}, '2026-11-25 14:02:03'],
     ['pending', '已过期', 'EXPIRED', 'muted', {}, '2026-11-25 14:02:03'],
-    ['escalated', '升级人工定夺', 'ESCALATED', 'muted', {}, '', { finished_at: null }],
+    ['escalated', '转人工审批', 'ESCALATED', 'muted', {}, '', { finished_at: null }],
     ['future_verdict', 'future_verdict', 'FUTURE_VER', 'muted', { resolved_at: 1e20 }, ''],
   ];
   const base = { task_id: 'stamp-task', status: 'completed', finished_at: finishedAt };
@@ -933,7 +933,7 @@ test('Brief keeps the live stream above running and queued overviews and moves f
     assert.equal(byClass(app.root, 'approval-stamp').length, status === 'completed' ? 1 : 0);
     if (status === 'completed') {
       assert.ok(panel.firstChild.classList.contains('approval-resolved-strip'));
-      assert.equal(panel.firstChild.textContent, '升级人工原因：需人工核对');
+      assert.equal(panel.firstChild.textContent, '转人工原因：需人工核对');
     } else {
       const [meta] = byClass(app.root, 'brief-meta');
       assert.equal(byClass(meta, 'status-pill')[0].title ?? '', '');
@@ -1027,7 +1027,7 @@ test('Inline Brief shows the decision without PR tabs and expands directly to Di
   assert.ok(head.classList.contains('spotlight-head'));
   assert.equal(byClass(head, 'countdown-pill')[0].textContent, '剩余 01:05');
   assert.ok(decisionActions.classList.contains('decision-actions'));
-  const actions = ['批准并合并', '打回返工', '否定并丢弃'];
+  const actions = ['批准并合并', '打回返工', '拒绝并丢弃'];
   assert.deepEqual(decisionActions.children.map(button => button.textContent.trim()), actions);
   assert.equal(new Set(decisionActions.children.map(button => assertLineIcon(button.firstChild))).size, 3);
   app.button('打回返工').fire('click');
@@ -1108,11 +1108,11 @@ test('Brief checkpoint restore still requires confirmation and marks the restore
   assert.match(byClass(app.root, 'brief-conclusion')[0].textContent, /第二轮结果/);
   app.button('R1').fire('click');
   assert.match(byClass(app.root, 'brief-conclusion')[0].textContent, /第一轮结果/);
-  app.button('恢复 R1 快照直接待批').fire('click');
+  app.button('恢复 R1 快照并待审批').fire('click');
   await app.flush();
   assert.deepEqual(submitted, []);
   assert.deepEqual(app.outgoing, []);
-  app.button('确认恢复 R1 并待批').fire('click');
+  app.button('确认恢复 R1 并待审批').fire('click');
   await app.flush();
   assert.equal(submitted.length, 1);
   const { request_id, ...args } = submitted[0];
@@ -1152,19 +1152,19 @@ test('Brief merge failure can send its evidence straight to rework', async () =>
   await app.flush();
   assert.deepEqual(submitted, [{
     task_id: task.task_id, approval_id: approval.approval_id, decision: 'rework', protocol_version: 2,
-    steer_note: '请修复合入失败的原因。\n合并冲突\nsrc/main.ts',
+    steer_note: '请修复合并失败的原因。\n合并冲突\nsrc/main.ts',
   }]);
   assert.deepEqual(app.messages, []);
 });
 
 test('Brief unifies matching approval cancellations and translates known task errors', async () => {
   const cases = [
-    ['cancelled', 'rejected', 'approval_rejected', '已否定并丢弃该任务工作树变更', true],
+    ['cancelled', 'rejected', 'approval_rejected', '已拒绝审批并丢弃该任务工作树改动', true],
     ['cancelled', 'pending', 'approval_expired', '审批已过期', true],
     ['failed', 'expired', 'approval_expired', '审批已过期', false],
     ['cancelled', null, 'cancelled_by_user', '任务已手动取消', false],
     ['cancelled', 'rejected', 'approval_rejected: backend unavailable', 'approval_rejected: backend unavailable', false],
-    ['cancelled', 'expired', 'approval_rejected', '已否定并丢弃该任务工作树变更', false],
+    ['cancelled', 'expired', 'approval_rejected', '已拒绝审批并丢弃该任务工作树改动', false],
   ];
   const base = { task_id: 'pr-cancelled', kind: 'cli_exec', thread_id: 'existing-session' };
   const recovered = [];
@@ -1185,7 +1185,7 @@ test('Brief unifies matching approval cancellations and translates known task er
     const stamps = byClass(app.root, 'approval-stamp');
     assert.equal(stamps.length, Number(Boolean(approvalStatus)));
     if (approvalStatus) {
-      assert.equal(stamps[0].getAttribute('aria-label'), approvalStatus === 'rejected' ? '审批结论：已否定' : '审批结论：已过期');
+      assert.equal(stamps[0].getAttribute('aria-label'), approvalStatus === 'rejected' ? '审批结论：已拒绝' : '审批结论：已过期');
     }
     const message = unified ? strip : alerts[0];
     assert.ok(message.textContent.includes(expected));
@@ -1197,7 +1197,7 @@ test('Brief unifies matching approval cancellations and translates known task er
     if (unified) {
       assert.doesNotMatch(strip.textContent, /审批结论/);
       assert.equal(byClass(strip, 'status-pill').length, 0);
-      if (approval.escalation_reason) assert.match(strip.textContent, /升级人工原因：需人工核对/);
+      if (approval.escalation_reason) assert.match(strip.textContent, /转人工原因：需人工核对/);
       app.button(approvalStatus === 'rejected' ? '重新执行' : '继续执行').fire('click');
       await app.flush();
     }
@@ -1591,7 +1591,7 @@ test('Brief pipeline uses line icons and dots with labeled steps', async () => {
     ['step-done', checkPath, 'Coder', '已结束', undefined],
     ['step-warn', warnPath, '增量静态预检', '1 通过 · 1 失败', undefined],
     ['step-current', null, '验证', '验证中', 'step'],
-    ['step-idle', null, '人工定夺', '待处理', undefined],
+    ['step-idle', null, '人工审批', '待处理', undefined],
   ]);
   assert.equal(byClass(rail, 'pipeline-status')[2].textContent, '1 通过 ·\u00a01 失败');
   assert.equal(checkRow.open, true);
@@ -1656,7 +1656,7 @@ test('Brief pipeline uses saved stage times and hides times on current and idle 
     '提交预检': timedStep('提交预检', '已通过', times.commit_preflight),
     '验证': { detail: '验证中', title: undefined, current: 'step' },
     Reviewer: { detail: '待审查', title: undefined, current: undefined },
-    '人工定夺': { detail: '待处理', title: undefined, current: undefined },
+    '人工审批': { detail: '待处理', title: undefined, current: undefined },
   });
 
   const round = {
@@ -1672,7 +1672,7 @@ test('Brief pipeline uses saved stage times and hides times on current and idle 
   assert.deepEqual(steps['验证'], timedStep('验证', '已通过', times.verify));
   assert.equal(steps['验证'].time, '16:44');
   assert.deepEqual(steps.Reviewer, timedStep('Reviewer', '建议批准', times.reviewer));
-  assert.deepEqual(steps['人工定夺'], { detail: '待你定夺', title: undefined, current: 'step' });
+  assert.deepEqual(steps['人工审批'], { detail: '待审批', title: undefined, current: 'step' });
 
   const approved = {
     ...waiting, status: 'completed',
@@ -1726,7 +1726,7 @@ test('Brief pipeline shows the decision for the current approval and the histori
   await app.flush();
   assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
   app.button('R2').fire('click');
-  assert.deepEqual(pipelineSteps(app.root)['人工定夺'], timedStep('人工定夺', '曾进入审批', supersededAt));
+  assert.deepEqual(pipelineSteps(app.root)['人工审批'], timedStep('人工审批', '曾进入审批', supersededAt));
   app.button('R1 · 当前').fire('click');
   assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '已批准', approvedAt));
 });
@@ -1764,7 +1764,7 @@ test('Brief pipeline attributes restored-round rework to the approval even when 
   app.button('R2').fire('click');
   const steps = pipelineSteps(app.root);
   assert.equal(steps['返工'], undefined);
-  assert.deepEqual(steps['人工定夺'], timedStep('人工定夺', '曾进入审批', supersededAt));
+  assert.deepEqual(steps['人工审批'], timedStep('人工审批', '曾进入审批', supersededAt));
 
   app.result({ view: 'brief', task: {
     ...task, approval_history: task.approval_history.filter(entry => entry.round === 1),
@@ -1772,7 +1772,7 @@ test('Brief pipeline attributes restored-round rework to the approval even when 
   await app.flush();
   app.button('R2').fire('click');
   assert.equal(pipelineSteps(app.root)['返工'], undefined);
-  assert.equal(pipelineSteps(app.root)['人工定夺'].detail, '曾进入审批');
+  assert.equal(pipelineSteps(app.root)['人工审批'].detail, '曾进入审批');
 });
 
 test('Brief pipeline uses the rework event time for legacy approvals and leaves missing times blank', async () => {
@@ -1799,7 +1799,7 @@ test('Brief pipeline uses the rework event time for legacy approvals and leaves 
   app.result({ view: 'brief', task });
   await app.flush();
   app.button('R1').fire('click');
-  assert.deepEqual(pipelineSteps(app.root)['人工定夺'], { detail: '曾进入审批', title: undefined, current: undefined });
+  assert.deepEqual(pipelineSteps(app.root)['人工审批'], { detail: '曾进入审批', title: undefined, current: undefined });
 
   app.result({ view: 'brief', task: { ...task, rounds: [{ ...first, outcome: 'rework_requested' }] } });
   await app.flush();
@@ -1827,7 +1827,7 @@ test('Brief pipeline dates cancellation after the round entered approval, even a
     app.result({ view: 'brief', task: { ...task, approval: { ...task.approval, is_pending } } });
     await app.flush();
     const steps = pipelineSteps(app.root);
-    assert.equal(steps['人工定夺'], undefined);
+    assert.equal(steps['人工审批'], undefined);
     assert.deepEqual(steps['执行结束'], timedStep('执行结束', '已取消', cancelledAt));
   }
 
@@ -1935,7 +1935,7 @@ test('Brief pipeline keeps the original failure time when a restored approval re
   } });
   await app.flush();
   const steps = pipelineSteps(app.root);
-  assert.equal(steps['人工定夺'], undefined);
+  assert.equal(steps['人工审批'], undefined);
   assert.deepEqual(steps['执行结束'], timedStep('执行结束', '失败', failureAt));
 });
 
@@ -1964,7 +1964,7 @@ test('Brief pipeline links legacy restored rework to the rollback approval inste
   app.button('R2').fire('click');
   const steps = pipelineSteps(app.root);
   assert.equal(steps['返工'], undefined);
-  assert.deepEqual(steps['人工定夺'], { detail: '曾进入审批', title: undefined, current: undefined });
+  assert.deepEqual(steps['人工审批'], { detail: '曾进入审批', title: undefined, current: undefined });
 });
 
 test('Brief pipeline keeps the automatic rework time after its restored approval is superseded', async () => {
@@ -2028,7 +2028,7 @@ test('Brief pipeline preserves legacy rework when history only records a differe
   app.button('R1').fire('click');
   const steps = pipelineSteps(app.root);
   assert.equal(steps['返工'], undefined);
-  assert.deepEqual(steps['人工定夺'], timedStep('人工定夺', '曾进入审批', start + 300));
+  assert.deepEqual(steps['人工审批'], timedStep('人工审批', '曾进入审批', start + 300));
 });
 
 test('Brief pipeline keeps a resolved rollback approval on the round that owned it', async () => {
@@ -2053,14 +2053,14 @@ test('Brief pipeline keeps a resolved rollback approval on the round that owned 
   await app.flush();
 
   const steps = pipelineSteps(app.root);
-  assert.equal(steps['人工定夺'], undefined);
+  assert.equal(steps['人工审批'], undefined);
   assert.deepEqual(steps['完成'], timedStep('完成', '执行结束', completionAt));
   app.button('R1').fire('click');
   assert.deepEqual(pipelineSteps(app.root)['返工'], timedStep('返工', '已转入返工', reworkAt));
 
   app.result({ view: 'brief', task: { ...task, approval_history: undefined } });
   await app.flush();
-  assert.equal(pipelineSteps(app.root)['人工定夺'], undefined);
+  assert.equal(pipelineSteps(app.root)['人工审批'], undefined);
   assert.deepEqual(pipelineSteps(app.root)['完成'], timedStep('完成', '执行结束', completionAt));
 });
 
@@ -2180,12 +2180,12 @@ test('Brief groups all check evidence below the execution conclusion', async () 
   assert.match(preflight.children[1].textContent, /fix: check brief.*commit-msg.*通过.*hook output/);
   assert.match(host.firstChild.textContent, /宿主机验证.*1\/2 未通过.*0\.7s/);
   assert.match(host.children[1].textContent, /\$ node fail\.cjs.*失败.*退出码 1 · 0\.5s.*failed command output/);
-  assert.match(reviewer.firstChild.textContent, /中风险 · 建议升级人工.*4\.2s/);
+  assert.match(reviewer.firstChild.textContent, /中风险 · 建议转人工.*4\.2s/);
   assert.match(reviewer.children[1].textContent, /\$ review-model · effort=high · 120 in · 40 out tokens.*请复核变更.*修复检查失败/);
   const callouts = byClass(app.root, 'escalation-callout');
   assert.equal(callouts.length, 2);
   for (const callout of callouts) {
-    assert.match(callout.textContent, /升级人工原因：.*需要人工判断验证结果/);
+    assert.match(callout.textContent, /转人工原因：.*需要人工判断验证结果/);
   }
 
   const hostAttachments = descendants(host).filter(node => node.tag === 'button');
@@ -2196,7 +2196,7 @@ test('Brief groups all check evidence below the execution conclusion', async () 
   assert.equal(event.propagationStopped, true);
   await app.flush();
   assert.equal(rows()[2].open, false);
-  assert.match(app.root.textContent, /已附带到输入框上下文/);
+  assert.match(app.root.textContent, /已附带到下一条消息/);
   assert.match(app.attachments[0], /failed command output/);
   assert.doesNotMatch(app.attachments[0], /passed command output/);
 
@@ -2460,7 +2460,7 @@ for (const initialTasks of [[], [{ task_id: 'finished-task', status: 'completed'
 
     assert.deepEqual(app.outgoing, ['app_list_tasks', 'app_list_tasks']);
     const approval = byClass(app.root, 'task-card').find(card => card.dataset.taskId === task.task_id);
-    assert.match(approval?.textContent ?? '', /新待审任务.*待定夺/);
+    assert.match(approval?.textContent ?? '', /新待审任务.*待审批/);
     assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
   });
 }
@@ -2509,13 +2509,13 @@ test('Turning dashboard auto-refresh back on refreshes immediately and resumes p
 
   const toolbarLabels = () => byClass(app.root, 'top-bar-right')[0].children.map(button => button.textContent.trim());
   assert.equal(byClass(byClass(app.root, 'top-bar')[0], 'brand-logo').length, 1);
-  assert.deepEqual(toolbarLabels(), ['派单前检查', '清除历史', '实时同步', '', 'EN']);
+  assert.deepEqual(toolbarLabels(), ['派单前检查', '清理历史', '实时同步', '', 'EN']);
   assert.deepEqual([...app.intervals.values()].map(timer => timer.ms), [3000]);
   const sync = () => app.button('实时同步');
   assert.equal(sync().getAttribute('aria-pressed'), 'true');
   assert.equal(sync().title, '自动刷新已开启');
   sync().fire('click');
-  assert.deepEqual(toolbarLabels(), ['派单前检查', '清除历史', '实时同步', '', 'EN']);
+  assert.deepEqual(toolbarLabels(), ['派单前检查', '清理历史', '实时同步', '', 'EN']);
   assert.equal(sync().getAttribute('aria-pressed'), 'false');
   assert.equal(sync().title, '自动刷新已关闭');
   assert.equal(app.intervals.size, 0);
@@ -2552,7 +2552,7 @@ test('Dashboard uses the repository SVG offline and exposes daemon details in th
   assert.equal(refresh.getAttribute('aria-label'), '刷新');
   assert.equal(refresh.textContent, '');
   assert.equal(refresh.children.length, 1);
-  assert.notEqual(assertLineIcon(refresh.firstChild), assertLineIcon(app.button('清除历史').firstChild));
+  assert.notEqual(assertLineIcon(refresh.firstChild), assertLineIcon(app.button('清理历史').firstChild));
   refresh.fire('click');
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_list_tasks']);
@@ -2562,7 +2562,7 @@ test('Dashboard uses the repository SVG offline and exposes daemon details in th
   const [offline] = byClass(app.root, 'daemon-pill');
   assert.equal(offline.textContent, '服务离线');
   assert.ok(offline.classList.contains('is-offline'));
-  assert.equal(app.button('清除历史').disabled, true);
+  assert.equal(app.button('清理历史').disabled, true);
 });
 
 function assertDaemonConflict(root, error) {
@@ -2583,11 +2583,11 @@ test('MCP dashboard routes a daemon conflict and offers restart commands', async
 
   assertDaemonConflict(app.root, error);
   assert.equal(byClass(app.root, 'card-title')[0].textContent, 'Mode B 守护进程版本或目录冲突');
-  assert.match(app.root.textContent, /请停止并重启守护进程，然后点击刷新/);
+  assert.match(app.root.textContent, /请重启守护进程，然后点击刷新/);
   const [pill] = byClass(app.root, 'daemon-pill');
   assert.equal(pill.textContent, '服务冲突');
   assert.ok(pill.classList.contains('is-offline'));
-  assert.equal(app.button('清除历史').disabled, true);
+  assert.equal(app.button('清理历史').disabled, true);
 
   app.result({ view: 'dashboard', daemon_unreachable: true });
   await app.flush();
@@ -2611,7 +2611,7 @@ test('MCP brief preserves a daemon conflict in the fallback for errors without a
   const daemonUrl = 'http://127.0.0.1:18924';
   app.result({ view: 'brief', daemon_unreachable: true, daemon_url: daemonUrl });
   await app.flush();
-  assert.ok(app.root.textContent.includes(`无法连接 Mode B 守护进程（${daemonUrl}）。请确认已启动 daemon。`));
+  assert.ok(app.root.textContent.includes(`无法连接 Mode B 守护进程（${daemonUrl}）。请确认守护进程已启动。`));
   assert.equal(byClass(app.root, 'raw-pre').length, 0);
 });
 
@@ -2671,7 +2671,7 @@ test('Dashboard renders Commit badges and combines all status segments with live
   assert.equal(tab('running').textContent, '进行中2');
   assert.ok(byClass(tab('running'), 'seg-count')[0].classList.contains('tone-info'));
   assert.ok(byClass(tab('waiting_for_approval'), 'seg-count')[0].classList.contains('tone-warn'));
-  assert.equal(input().placeholder, '搜索任务标题、ID 或摘要...');
+  assert.equal(input().placeholder, '搜索任务标题、ID 或摘要…');
   assert.equal(input().getAttribute('aria-label'), '搜索任务标题、ID 或摘要');
 
   function search(query, expected) {
@@ -2750,7 +2750,7 @@ test('Dashboard hides empty secondary filters unless selected and sums the serve
   const app = mcpHarness(bundle, queued);
   const segments = () => byClass(app.root, 'seg-tab');
   const labels = () => segments().map(button => button.textContent);
-  const core = ['全部5', '待定夺0', '进行中5', '已完成0'];
+  const core = ['全部5', '待审批0', '进行中5', '已完成0'];
   const counts = { total: 5, queued: 3, running: 2, waiting_for_approval: 0, completed: 0, failed: 0, cancelled: 0 };
   await app.flush();
   app.result({ view: 'dashboard', tasks: [queued], counts });
@@ -2849,9 +2849,9 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   app.result({ view: 'brief', task });
   await app.flush();
   const [spotlight] = byClass(app.root, 'spotlight');
-  assert.equal(byClass(spotlight, 'card-title')[0].textContent, '待定夺焦点');
+  assert.equal(byClass(spotlight, 'card-title')[0].textContent, '需要审批');
   const [callout] = byClass(spotlight, 'escalation-callout');
-  assert.equal(callout.textContent.trim(), `升级人工原因： ${reason}`);
+  assert.equal(callout.textContent.trim(), `转人工原因： ${reason}`);
   assert.equal(callout.getAttribute('role'), 'alert');
   assert.ok(callout.classList.contains('warn'));
   assertLineIcon(byClass(callout, 'escalation-icon')[0].firstChild);
@@ -2860,8 +2860,8 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   await app.flush();
   const [strip] = byClass(app.root, 'approval-resolved-strip');
   assert.equal(byClass(app.root, 'spotlight').length, 0);
-  assert.equal(byClass(strip, 'approval-evidence')[0].textContent, `升级人工原因：${reason}`);
-  assert.equal(strip.textContent, `升级人工原因：${reason}`);
+  assert.equal(byClass(strip, 'approval-evidence')[0].textContent, `转人工原因：${reason}`);
+  assert.equal(strip.textContent, `转人工原因：${reason}`);
   assert.equal(byClass(app.root, 'approval-stamp').length, 1);
 
   app.result({ view: 'dashboard', tasks: [task, completed] });
@@ -2870,9 +2870,9 @@ test('Approval escalation reason is prominent in Brief and Dashboard and stays i
   const [bar] = byClass(pendingCard, 'task-escalation-reason');
   assert.equal(pendingCard.children[2], bar);
   assert.ok(bar.classList.contains('tone-warn'));
-  assert.equal(bar.textContent.trim(), `升级人工原因： ${reason}`);
+  assert.equal(bar.textContent.trim(), `转人工原因： ${reason}`);
   assertLineIcon(byClass(bar, 'task-escalation-icon')[0].firstChild);
-  assert.equal(bar.title, `升级人工原因：${reason}`);
+  assert.equal(bar.title, `转人工原因：${reason}`);
   assert.equal(byClass(pendingCard, 'task-excerpt')[0].textContent, task.final_message);
   assert.equal(byClass(completedCard, 'task-escalation-reason').length, 0);
   assert.equal(byClass(completedCard, 'task-excerpt')[0].textContent, '策略需人工复核： 请确认变更是否符合发布要求。');
@@ -2902,7 +2902,7 @@ test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard 
     const [callout] = byClass(spotlight, 'escalation-callout');
     assert.ok(callout.classList.contains('is-manual'));
     assert.equal(callout.classList.contains('info'), false);
-    assert.equal(callout.textContent.trim(), `待定夺原因： ${text}`);
+    assert.equal(callout.textContent.trim(), `待审批原因： ${text}`);
     assertLineIcon(byClass(callout, 'escalation-icon')[0].firstChild);
     assert.equal(callout.getAttribute('role'), undefined);
 
@@ -2912,7 +2912,7 @@ test('Brief and Dashboard explain manual approval and avoid duplicate Dashboard 
     const [bar] = byClass(card, 'task-escalation-reason');
     assert.ok(bar.classList.contains('is-manual'));
     assert.equal(bar.classList.contains('tone-info'), false);
-    assert.equal(bar.textContent.trim(), `待定夺原因： ${text}`);
+    assert.equal(bar.textContent.trim(), `待审批原因： ${text}`);
     assertLineIcon(byClass(bar, 'task-escalation-icon')[0].firstChild);
     assert.equal(byClass(card, 'task-excerpt')[0]?.textContent, excerpt);
   }
@@ -2925,8 +2925,8 @@ test('Brief preserves explicit escalation alongside existing gate and merge warn
   await app.flush();
   for (const [fields, warning, reason] of [
     [{ approval: { ...approval, review_bypassed: true, missing_gates: ['host_verification', 'ai_review'] } },
-      'review-gate-warning', '前置策略拦截，尚未经过：宿主机验证、AI Reviewer 审查'],
-    [{ merge_error: '  合并冲突  ' }, 'merge-failure', '合入失败：合并冲突'],
+      'review-gate-warning', '被前置策略拦截，尚未完成：宿主机验证、AI 审查'],
+    [{ merge_error: '  合并冲突  ' }, 'merge-failure', '合并失败：合并冲突'],
   ]) {
     const record = { ...task, ...fields };
     app.result({ view: 'brief', task: record });
@@ -2937,7 +2937,7 @@ test('Brief preserves explicit escalation alongside existing gate and merge warn
 
     app.result({ view: 'dashboard', tasks: [record] });
     await app.flush();
-    assert.equal(byClass(app.root, 'task-escalation-reason')[0].textContent.trim(), `升级人工原因： ${reason}`);
+    assert.equal(byClass(app.root, 'task-escalation-reason')[0].textContent.trim(), `转人工原因： ${reason}`);
 
     app.result({ view: 'brief', task: {
       ...record, approval: { ...record.approval, escalation_reason: '  ' },
@@ -2947,7 +2947,7 @@ test('Brief preserves explicit escalation alongside existing gate and merge warn
     await app.flush();
     const [explicitSpotlight] = byClass(app.root, 'spotlight');
     assert.equal(byClass(explicitSpotlight, warning).length, 1);
-    assert.equal(byClass(explicitSpotlight, 'escalation-callout')[0].textContent.trim(), '升级人工原因： 本轮需人工判断');
+    assert.equal(byClass(explicitSpotlight, 'escalation-callout')[0].textContent.trim(), '转人工原因： 本轮需人工判断');
   }
 });
 
@@ -3003,7 +3003,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
   const findCards = () => byClass(app.root, 'task-card');
   const cards = findCards();
   assert.deepEqual(byClass(app.root, 'section-label').map(label => label.textContent), [
-    '待你定夺 · 1', '进行中 · 2', '历史记录 · 3',
+    '待审批 · 1', '进行中 · 2', '历史记录 · 3',
   ]);
   assert.equal(byClass(app.root, 'count-badge').length, 0);
   assert.equal(cards.length, tasks.length);
@@ -3019,7 +3019,7 @@ test('Standalone dashboard opens briefs from the whole card with mouse or keyboa
     assert.equal(card.title, undefined);
     assert.equal(card.getAttribute('title'), undefined);
     assert.equal(link.getAttribute('aria-label'),
-      (task === waiting ? '进入决策简报：' : '查看任务详情：') + (task.title || task.label));
+      (task === waiting ? '打开任务简报：' : '查看任务详情：') + (task.title || task.label));
     assert.equal(byClass(card, 'task-title-btn').length, 0);
     const history = index >= 3;
     assert.equal(card.classList.contains('is-focus'), !history);
@@ -3323,7 +3323,7 @@ test('Dashboard shows a relative path for the current edit and still finds the f
 
 test('Dashboard translates known history reasons and keeps other error messages', async () => {
   const cases = [
-    ['cancelled', 'approval_rejected', '已拒绝合入'],
+    ['cancelled', 'approval_rejected', '已拒绝合并'],
     ['failed', 'approval_expired', '审批已过期'],
     ['cancelled', 'cancelled_by_user', '已手动取消'],
     ['failed', 'approval_rejected: backend unavailable', 'approval_rejected: backend unavailable'],
@@ -3421,7 +3421,7 @@ test('Dashboard recovery buttons handle clicks and keyboard activation without o
 });
 
 for (const [locale, stop, confirm, warning, stopping, done, cancelled] of [
-  ['zh-CN', '停止并取消', '确认停止', '再次点击「确认停止」将中止当前任务。', '正在停止…', '任务已停止取消。', '已取消'],
+  ['zh-CN', '停止并取消', '确认停止', '再次点击「确认停止」将中止当前任务。', '正在停止…', '任务已停止并取消。', '已取消'],
   ['en-US', 'Stop & Cancel', 'Confirm Stop', 'Click Confirm Stop to stop this task.', 'Stopping…', 'Task stopped and cancelled.', 'Cancelled'],
 ]) {
   for (const view of ['brief', 'dashboard']) {
@@ -4126,7 +4126,7 @@ test('An inline timeout while waiting for completed keeps approval actions visib
 for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outcome] of [
   ['approve', 'completed', 'approved', '正在合并…', /正在批准并合并变更/, /已批准并合并变更/],
   ['rework', 'queued', null, '正在发送返工…', /正在提交返工指引/, /已打回返工/],
-  ['reject', 'cancelled', 'rejected', '正在丢弃…', /正在否定审批/, /已否定并丢弃/],
+  ['reject', 'cancelled', 'rejected', '正在丢弃…', /正在拒绝审批/, /已拒绝审批并丢弃/],
   ['continue_review', 'queued', 'continued', '正在放行…', /正在放行以继续后台验证与审查/, /已放行/],
 ]) {
   test(`Brief renders resolving, settled, and refreshed states once for ${decision}`, async () => {
@@ -4164,7 +4164,7 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
       assert.equal(app.document.getElementById('brief-commit-subject'), null);
       assert.doesNotMatch(app.root.textContent, /Squash 提交主题/);
     };
-    assert.equal(byClass(byClass(app.root, 'spotlight')[0], 'card-title')[0].textContent, '待定夺焦点');
+    assert.equal(byClass(byClass(app.root, 'spotlight')[0], 'card-title')[0].textContent, '需要审批');
     checkNoSubjectField();
 
     let renderCount = 0;
@@ -4197,10 +4197,10 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
       note.fire('input');
       trigger = app.button('发送返工指令');
     } else if (decision === 'reject') {
-      app.button('否定并丢弃').fire('click');
+      app.button('拒绝并丢弃').fire('click');
       await app.flush();
       assert.deepEqual(submitted, []);
-      trigger = app.button('确认否定并丢弃');
+      trigger = app.button('确认拒绝并丢弃');
     } else {
       trigger = app.button('放行并继续验证/审查');
     }
@@ -4244,12 +4244,12 @@ for (const [decision, taskStatus, approvalStatus, loadingLabel, activeText, outc
     if (approvalStatus) {
       const [stamp] = byClass(app.root, 'approval-stamp');
       assert.ok(stamp.classList.contains('is-stamping'));
-      assert.match(stamp.textContent, { approved: /已批准/, rejected: /已否定/, continued: /已放行/ }[approvalStatus]);
+      assert.match(stamp.textContent, { approved: /已批准/, rejected: /已拒绝/, continued: /已放行/ }[approvalStatus]);
       const [strip] = byClass(app.root, 'approval-resolved-strip');
       assert.equal(Boolean(strip), decision === 'reject');
       if (strip) {
         assert.ok(strip.classList.contains('is-entering'));
-        assert.match(strip.textContent, /已否定并丢弃/);
+        assert.match(strip.textContent, /已拒绝审批并丢弃/);
       }
       checkNoSubjectField();
       byClass(app.root, 'refresh-action')[0].fire('click');
@@ -4285,12 +4285,12 @@ test('Brief disables competing approval actions and guards against repeat submis
   draft.fire('input');
   const approve = app.button('批准并合并');
   const rework = app.button('发送返工指令');
-  const reject = app.button('否定并丢弃');
+  const reject = app.button('拒绝并丢弃');
   approve.fire('click');
 
   const active = app.button('正在合并…');
   assert.ok(active.firstChild.classList.contains('is-spinning'));
-  for (const button of [active, app.button('收起返工指引'), app.button('发送返工指令'), app.button('否定并丢弃')]) {
+  for (const button of [active, app.button('收起返工指引'), app.button('发送返工指令'), app.button('拒绝并丢弃')]) {
     assert.equal(button.disabled, true);
   }
   assert.equal(app.document.getElementById('brief-steer-draft').disabled, true);
@@ -4329,7 +4329,7 @@ for (const mode of ['continue_review', 'skip_review', 'regular']) {
     if (bypass) {
       assert.equal(warnings.length, 1);
       assert.equal(warnings[0].getAttribute('role'), 'alert');
-      assert.match(warnings[0].textContent, /尚未经过：增量静态预检、宿主机验证、AI Reviewer 审查/);
+      assert.match(warnings[0].textContent, /尚未完成：增量静态预检、宿主机验证、AI 审查/);
       assert.ok(app.button('放行并继续验证/审查').classList.contains('btn-success'));
       assert.ok(app.button('跳过审查直接合并').classList.contains('btn-warn'));
       assert.equal(app.button('批准并合并'), undefined);
@@ -4347,7 +4347,7 @@ for (const mode of ['continue_review', 'skip_review', 'regular']) {
       app.button('跳过审查直接合并').fire('click', { detail: 1 });
       await app.flush();
       assert.deepEqual(submitted, []);
-      assert.match(app.root.textContent, /警告：.*再次点击确认/);
+      assert.match(app.root.textContent, /将跳过剩余验证与审查并直接合并，再次点击确认/);
       const confirm = app.button('确认跳过审查直接合并');
       assert.equal(confirm.fire('keydown', { key: 'Enter', repeat: true }).defaultPrevented, true);
       confirm.fire('click', { detail: 2 });
@@ -4480,7 +4480,7 @@ test('Standalone Web UI stops a running task through the encoded daemon route', 
     { url: '/api/tasks', method: 'GET', body: null },
   ]);
   assert.equal(byClass(web.root, 'history-status')[0].getAttribute('aria-label'), '已取消');
-  assert.equal(byClass(web.root, 'toast-message')[0].textContent.trim(), '任务已停止取消。');
+  assert.equal(byClass(web.root, 'toast-message')[0].textContent.trim(), '任务已停止并取消。');
 });
 
 for (const [view, search, route, offlineMessage] of [
@@ -4553,24 +4553,24 @@ test('Standalone web dashboard boots from bootstrap, navigates via history, and 
   await web.flush();
   assert.equal(byClass(web.root, 'dashboard-header').length, 1);
   assert.match(web.root.textContent, /统一前端入口/);
-  assert.equal(web.document.title, '(1 待定夺) Ajia Harness 控制塔');
+  assert.equal(web.document.title, '(1 待审批) Ajia Harness 控制塔');
   assert.deepEqual(web.requests, []);
 
   // Prune works via POST /tasks/prune and refreshes /api/tasks.
-  web.button('清除历史').fire('click');
+  web.button('清理历史').fire('click');
   await web.flush();
   assert.equal(web.requests.length, 0);
   assert.match(web.root.textContent, /包括当前筛选之外的任务/);
   web.button('保留历史').fire('click');
   assert.equal(web.requests.length, 0);
-  web.button('清除历史').fire('click');
-  web.button('确认清除').fire('click');
+  web.button('清理历史').fire('click');
+  web.button('确认清理').fire('click');
   await web.flush();
   await web.flush();
   assert.equal(web.requests[0].url, '/tasks/prune');
   assert.equal(web.requests[0].method, 'POST');
   assert.equal(web.requests[1].url, '/api/tasks');
-  assert.match(web.root.textContent, /已清理 1 个终态任务与工作树/);
+  assert.match(web.root.textContent, /已清理 1 个历史任务及工作树/);
   assert.equal(byClass(byClass(web.root, 'toast-banner')[0], 'toast-message')[0].getAttribute('role'), 'status');
 
   // Clicking the task card opens Brief, pushes URL, and loads /api/brief.
@@ -4630,10 +4630,10 @@ test('Standalone web approval gate uses localhost_web_ui source and requires sep
     },
   });
   await web.flush();
-  assert.match(byClass(web.root, 'review-gate-warning')[0].textContent, /尚未经过：宿主机验证、AI Reviewer 审查/);
+  assert.match(byClass(web.root, 'review-gate-warning')[0].textContent, /尚未完成：宿主机验证、AI 审查/);
   assert.ok(web.button('放行并继续验证/审查'));
   web.button('跳过审查直接合并').fire('click', { detail: 1 });
-  assert.match(web.root.textContent, /警告：.*再次点击确认/);
+  assert.match(web.root.textContent, /将跳过剩余验证与审查并直接合并，再次点击确认/);
   web.button('确认跳过审查直接合并').fire('click', { detail: 2 });
   assert.deepEqual(web.requests, []);
   web.button('确认跳过审查直接合并').fire('click', { detail: 1 });
@@ -5514,14 +5514,14 @@ test('Only the current round can be approved and an armed discard cannot cross a
   app.button('R1').fire('click');
   assert.equal(byClass(app.root, 'decision-actions').length, 0);
   app.button('返回 R2 审批').fire('click');
-  app.button('否定并丢弃').fire('click', { detail: 1 });
-  const confirm = app.button('确认否定并丢弃');
+  app.button('拒绝并丢弃').fire('click', { detail: 1 });
+  const confirm = app.button('确认拒绝并丢弃');
   confirm.fire('click', { detail: 2 });
   assert.deepEqual(app.outgoing, []);
   [...app.intervals.values()].find(timer => timer.ms === 12000).fn();
   await app.flush();
-  assert.ok(app.button('否定并丢弃'));
-  assert.equal(app.button('确认否定并丢弃'), undefined);
+  assert.ok(app.button('拒绝并丢弃'));
+  assert.equal(app.button('确认拒绝并丢弃'), undefined);
   confirm.fire('click', { detail: 1 });
   await app.flush();
   assert.deepEqual(app.outgoing, ['app_get_task_brief']);
@@ -5705,8 +5705,8 @@ test('An incomplete prune keeps the task visible and does not offer resume for t
   });
   await web.flush();
   assert.ok(web.button('继续执行'));
-  web.button('清除历史').fire('click');
-  web.button('确认清除').fire('click');
+  web.button('清理历史').fire('click');
+  web.button('确认清理').fire('click');
   await web.flush();
   assert.match(byClass(web.root, 'toast-message')[0].textContent, /记录已保留/);
   assert.match(byClass(web.root, 'history-row')[0].textContent, /清理待重试/);
@@ -5767,7 +5767,7 @@ test('Preflight defaults to all roles, checks only on request, preserves input o
   field('submit').fire('click');
   await app.flush();
   assert.deepEqual(calls[4], { role: 'coder', repo_root: '/my project', check_auth: false });
-  assert.match(field('report').textContent, /可以派单，需人工审批.*未查登录.*repo_verify_commands/);
+  assert.match(field('report').textContent, /可派单，需人工确认合并.*未查登录.*repo_verify_commands/);
   assert.equal(app.outgoing.length, 5);
   assert.deepEqual(app.messages, []);
 });
@@ -5847,7 +5847,7 @@ test('Preflight trigger lives in the header toolbar, prefills recent repo, toggl
   chips[1].fire('click');
   assert.equal(byClass(app.root, 'preflight-repo')[0].value, '/work/other-repo');
 
-  app.button('清除历史').fire('click');
+  app.button('清理历史').fire('click');
   assert.equal(byClass(app.root, 'preflight-card').length, 0);
   assert.equal(byClass(app.root, 'prune-prompt').length, 1);
 
@@ -5858,4 +5858,55 @@ test('Preflight trigger lives in the header toolbar, prefills recent repo, toggl
 
   byClass(app.root, 'preflight-close')[0].fire('click');
   assert.equal(byClass(app.root, 'preflight-card').length, 0);
+});
+
+test('Task error translation formats cli_timeout_after_<N>s in Chinese and English', async () => {
+  const task = { task_id: 'timeout-after', status: 'failed', error: 'cli_timeout_after_5s' };
+  const app = mcpHarness(bundle, task);
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [task] });
+  await app.flush();
+  assert.equal(byClass(app.root, 'task-excerpt')[0].textContent, '执行超时（5 秒）');
+
+  app.button('EN').fire('click');
+  await app.flush();
+  assert.equal(byClass(app.root, 'task-excerpt')[0].textContent, 'Execution timed out (5s)');
+});
+
+test('Multi-role preflight distinguishes partial check failures from blocked roles', async () => {
+  const ready = {
+    status: 'ready', can_dispatch: true, merge: 'not_applicable', sandbox: 'read-only',
+    worker: { agent: 'codex', available: true, auth: 'not_checked' }, issues: [],
+  };
+  const blocked = {
+    status: 'blocked', can_dispatch: false, merge: 'blocked', sandbox: 'workspace-write',
+    worker: { agent: 'claude', available: true, auth: 'signed_out' },
+    issues: [{ code: 'signed_out', level: 'block', agent: 'claude' }],
+  };
+  let mode = 'partial-fail';
+  const app = mcpHarness(bundle, {}, {
+    getRoles(args) {
+      if (!args.repo_root) return { roles: { reviewer: {}, coder: {}, claude_coder: {} } };
+      if (args.role === 'reviewer') return { preflight: ready };
+      if (args.role === 'coder') return { error: 'daemon timeout' };
+      return { preflight: mode === 'partial-fail' ? ready : blocked };
+    },
+  });
+  await app.flush();
+  app.result({ view: 'dashboard', tasks: [] });
+  await app.flush();
+  const field = name => byClass(app.root, 'preflight-' + name)[0];
+  field('toggle').fire('click');
+  await app.flush();
+  field('repo').value = '/repo';
+  field('repo').fire('input');
+  field('submit').fire('click');
+  await app.flush();
+  assert.equal(byClass(field('report'), 'preflight-headline')[0].textContent.trim(), '部分角色检查失败');
+  assert.doesNotMatch(field('report').textContent, /部分角色无法派单/);
+
+  mode = 'mixed';
+  field('submit').fire('click');
+  await app.flush();
+  assert.equal(byClass(field('report'), 'preflight-headline')[0].textContent.trim(), '部分角色无法派单，另有检查失败');
 });

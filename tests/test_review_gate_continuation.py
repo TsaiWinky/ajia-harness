@@ -424,13 +424,36 @@ def test_skip_requires_confirmation_for_quick_api_and_native_form(gates, monkeyp
     args = dict(task_id=tid, approval_id=aid, decision="approve")
     monkeypatch.setattr(daemon, "WEB_DIR", g.repo / "no-template")
     code, _, page = request("GET", f"/approve?{urlencode(dict(task_id=tid, approval_id=aid))}")
-    assert code == 200 and "放行并继续验证/审查" in page.decode()
+    body = page.decode()
+    assert code == 200 and "放行并继续验证/审查" in body
+    assert "Rework Steering Note (required for Rework):" in body
     assert request("POST", "/api/approve", json.dumps(args).encode())[0] == 400
     code, _, page = request("POST", "/approve-form", urlencode(args).encode())
-    assert code == 200 and "确认跳过审查直接合并" in page.decode()
+    assert code == 200 and "警告：将跳过剩余验证与审查并直接合并" in page.decode() and "确认跳过审查直接合并" in page.decode()
     assert not (g.repo / PROTECTED_DAEMON_PATH).exists()
     assert request("POST", "/approve-form", urlencode(args | {"confirm_skip_review": aid}).encode())[0] == 200
     assert (g.repo / PROTECTED_DAEMON_PATH).exists()
+
+
+def test_fallback_approval_distinguishes_zero_diff_completion(gates, monkeypatch):
+    g = gates
+    tid, wt = g.start(PROTECTED_DAEMON_PATH)
+    g.gate(tid, wt)
+    aid = g.wait(tid)["approval"]["approval_id"]
+    with g.engine._lock:
+        task = g.engine._tasks[tid]
+        assert task.approval is not None
+        task.approval.changed_files = []
+        task.approval.diff_stat = ""
+        task.rounds[-1]["completion_evidence"] = {"zero_diff": True}
+    request = in_memory_requests(daemon.DaemonState(g.engine, g.dispatcher, Mock(), "127.0.0.1", 0))
+    args = dict(task_id=tid, approval_id=aid, decision="approve")
+    monkeypatch.setattr(daemon, "WEB_DIR", g.repo / "no-template")
+    code, _, page = request("GET", f"/approve?{urlencode(dict(task_id=tid, approval_id=aid))}")
+    assert code == 200 and "跳过审查并批准完成" in page.decode()
+    code, _, page = request("POST", "/approve-form", urlencode(args).encode())
+    confirm = page.decode()
+    assert code == 200 and "警告：将跳过剩余验证与审查并批准完成" in confirm and "确认跳过审查并批准完成" in confirm
 
 
 def test_continuation_handover_waits_for_previous_worker_to_retire(gates, monkeypatch):

@@ -113,17 +113,17 @@ _HINTS = {
     "not_git_worktree": "写入任务需要 Git 工作区，请检查仓库路径与 Git 信任设置。",
     "no_commit": "无法解析 HEAD，请确认仓库已有提交。",
     "worktree_not_writable": "请检查目标目录、Git 元数据和插件工作树目录的写入权限。",
-    "target_dirty": "目标仓有未提交的已跟踪改动。任务从 HEAD 开始，合并前请先提交或暂存到 stash。",
-    "target_unknown": "未能确认目标仓是否干净，合并前请检查 git status。",
-    "reviewer_unavailable": "只读审查角色不可用，请检查 reviewer_role 和 Codex，或明确选择人工审批。",
+    "target_dirty": "目标仓库有未提交的已跟踪改动。任务从 HEAD 开始，合并前请先提交或用 git stash 暂存。",
+    "target_unknown": "未能确认目标仓库是否干净，合并前请检查 git status。",
+    "reviewer_unavailable": "只读审查角色不可用，请检查 reviewer_role 和 Codex 配置，或关闭自动审查改用人工审批。",
     "manual_review": "本次未启用自动审查，写入结果需人工审批。",
-    "manual_merge": "策略要求人工合并，即使自动审查通过也需确认。",
+    "manual_merge": "策略要求人工确认合并，即使自动审查通过也需确认。",
     "verification_missing": "缺少独立验证命令，需人工审批。可在 agents.json 的 repo_verify_commands 中配置此仓库。",
     "verify_unauthorized": "验证命令未获授权，请对照可信 agents.json 中的命令白名单。",
     "invalid_policy": "无法加载验证或增量预检配置，请检查 agents.json。",
     "dependency_missing": "找不到上游任务，请核对 depends_on。",
     "dependency_failed": "上游任务已失败或取消，请改用可交付的上游任务。",
-    "dependency_waiting": "可以预派，所有上游任务完成后才会开始执行。",
+    "dependency_waiting": "所有上游任务成功完成后，下游任务才会开始执行。",
 }
 
 

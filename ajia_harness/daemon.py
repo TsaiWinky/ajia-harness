@@ -57,8 +57,24 @@ OUTBOX_PREFIX = "/internal/outbox/"
 _REVIEW_GATE_LABELS = {
     "prechecks": "增量静态预检",
     "host_verification": "宿主机验证",
-    "ai_review": "AI Reviewer 审查",
+    "ai_review": "AI 审查",
 }
+
+
+def _is_zero_diff_approval(rec: dict[str, Any], apr: dict[str, Any]) -> bool:
+    for source in (rec.get("completion_evidence"), rec.get("active_round_completion_evidence")):
+        if isinstance(source, dict) and isinstance(source.get("zero_diff"), bool):
+            return source["zero_diff"]
+    rounds = rec.get("rounds")
+    if isinstance(rounds, list) and rounds:
+        target_round = apr.get("checkpoint_round")
+        matched = next((r for r in rounds if isinstance(r, dict) and r.get("round") == target_round), None)
+        if matched is None and isinstance(rounds[-1], dict):
+            matched = rounds[-1]
+        evidence = matched.get("completion_evidence") if isinstance(matched, dict) else None
+        if isinstance(evidence, dict) and isinstance(evidence.get("zero_diff"), bool):
+            return evidence["zero_diff"]
+    return bool(apr.get("snapshot") and not (apr.get("changed_files") or []) and not apr.get("diff_stat"))
 
 
 _SENSITIVE_QS_RE = re.compile(
@@ -324,7 +340,7 @@ def make_handler(state: DaemonState) -> type[BaseHTTPRequestHandler]:
             title = "Local approval sign-in" if english else "登录本机审批"
             label = "Approval token" if english else "审批令牌"
             submit = "Sign in" if english else "登录"
-            back = "Back to dashboard" if english else "返回控制塔"
+            back = "Back to Control Tower" if english else "返回控制塔"
             hint = (
                 "Paste the token from <code>runtime/approval.token</code> or open a signed link from"
                 if english else "粘贴 <code>runtime/approval.token</code> 中的令牌，或运行以下命令获取登录链接。"
@@ -505,7 +521,7 @@ button{{background:#4456d6;color:white;cursor:pointer;border:0;font-weight:600}}
             )
 
         def _merge_rework_form(self, task_id: str, approval_id: str, error: str) -> str:
-            feedback = html.escape("请修复合入失败的原因。\n" + error)
+            feedback = html.escape("请修复合并失败的原因。\n" + error)
             return (
                 '<form method="POST" action="/approve-form">'
                 + self._approval_form_fields(task_id, approval_id)
@@ -880,8 +896,8 @@ th,td{{border:1px solid #ccc;padding:8px;text-align:left;}}
                 approve_label = "Approve (Trusted Local User)"
                 if apr.get("review_bypassed"):
                     missing = "、".join(_REVIEW_GATE_LABELS.get(gate, gate) for gate in apr["missing_gates"])
-                    review_warning = f'<p class="review-warning" role="alert">当前改动因前置策略拦截，尚未经过：{html.escape(missing)}。</p>'
-                    approve_label = "跳过审查直接合并"
+                    review_warning = f'<p class="review-warning" role="alert">当前改动被前置策略拦截，尚未完成：{html.escape(missing)}。</p>'
+                    approve_label = "跳过审查并批准完成" if _is_zero_diff_approval(rec, apr) else "跳过审查直接合并"
                     if apr.get("can_continue_review"):
                         continue_button = '<button class="continue-review" type="submit" name="decision" value="continue_review">放行并继续验证/审查</button>'
                 diff_section = ""
@@ -908,7 +924,7 @@ th,td{{border:1px solid #ccc;padding:8px;text-align:left;}}
                 if rec.get("kind") == "cli_exec":
                     rework_controls = """
   <div style="margin-top:12px;">
-    <label for="steer_note"><b>Rework Steering Note (optional, for Rework):</b></label><br/>
+    <label for="steer_note"><b>Rework Steering Note (required for Rework):</b></label><br/>
     <textarea id="steer_note" name="steer_note" rows="3" style="width:100%;margin:6px 0;"
       placeholder="Describe adjustments; worker will continue in the same worktree"></textarea>
     <button type="submit" name="decision" value="rework">Request Rework (Keep Worktree)</button>
@@ -1222,13 +1238,19 @@ button{{padding:8px 16px;margin-right:8px;cursor:pointer;}}</style></head>
                             if "commit_subject" in form:
                                 fields += f'<input type="hidden" name="commit_subject" value="{html.escape(form["commit_subject"])}">'
                             back = html.escape(self._approval_url(task_id, approval_id))
+                            zero_diff = _is_zero_diff_approval(current, approval)
+                            confirm_heading = (
+                                '<h3>警告：将跳过剩余验证与审查并批准完成</h3>'
+                                if zero_diff else '<h3>警告：将跳过剩余验证与审查并直接合并</h3>'
+                            )
+                            confirm_label = "确认跳过审查并批准完成" if zero_diff else "确认跳过审查直接合并"
                             self._send_html(
                                 HTTPStatus.OK,
-                                '<h3>警告：将跳过剩余验证与审查直接合入</h3>'
-                                '<form method="POST" action="/approve-form">' + fields
+                                confirm_heading
+                                + '<form method="POST" action="/approve-form">' + fields
                                 + f'<input type="hidden" name="confirm_skip_review" value="{html.escape(approval_id)}">'
-                                '<button type="submit" name="decision" value="approve">确认跳过审查直接合并</button>'
-                                f'</form><p><a href="{back}">返回审批</a></p>',
+                                + f'<button type="submit" name="decision" value="approve">{confirm_label}</button>'
+                                + f'</form><p><a href="{back}">返回审批</a></p>',
                             )
                             return
                 subject_args = (

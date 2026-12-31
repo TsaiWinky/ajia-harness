@@ -55,7 +55,10 @@ function issueHint(issue: JsonObject) {
     verify_unauthorized: "Check the list of trusted verification commands in agents.json.",
     invalid_policy: "Check verification and precheck settings in agents.json.",
     manual_review: "Automatic review is off. Changes need human approval.",
-    manual_merge: "Policy requires human approval even after a successful review.",
+    manual_merge: "Policy requires manual merge approval even after a successful review.",
+    dependency_missing: "Upstream task was not found. Check depends_on.",
+    dependency_failed: "An upstream task failed or was cancelled. Use a completed upstream task instead.",
+    dependency_waiting: "Runs after all upstream tasks complete successfully.",
   };
   const fallback = String(issue.hint || issue.code);
   return label(fallback, hints[String(issue.code)] || fallback);
@@ -66,7 +69,7 @@ function mergeBadgeInfo(merge: unknown): { tone: string; text: string } | null {
     case "eligible":
       return { tone: "ok", text: label("可自动合并", "Auto-merge eligible") };
     case "manual":
-      return { tone: "warn", text: label("需人工合并", "Manual merge") };
+      return { tone: "warn", text: label("需人工确认合并", "Manual merge approval") };
     case "blocked":
       return { tone: "danger", text: label("暂不可合并", "Merge blocked") };
     case "unknown":
@@ -103,19 +106,19 @@ function roleOutcome(item: RolePreflightResult): { tone: string; text: string } 
   }
   const report = item.report;
   if (report.can_dispatch === false) {
-    return { tone: "danger", text: label("暂缓派单", "Blocked") };
+    return { tone: "danger", text: label("无法派单", "Blocked") };
   }
   if (report.merge === "blocked") {
     return { tone: "danger", text: label("暂不可合并", "Merge blocked") };
   }
   if (report.merge === "manual") {
-    return { tone: "warn", text: label("需人工合并", "Manual merge") };
+    return { tone: "warn", text: label("需人工确认合并", "Manual merge approval") };
   }
   if (report.merge === "eligible") {
     return { tone: "ok", text: label("可自动合并", "Auto-merge") };
   }
   if (report.status === "ready") {
-    return { tone: "ok", text: label("可以派单", "Ready") };
+    return { tone: "ok", text: label("可派单", "Ready") };
   }
   return { tone: "warn", text: label("可派单 · 有提示", "With warnings") };
 }
@@ -204,11 +207,11 @@ function renderSingleReport(root: HTMLElement, report: JsonObject) {
   const area = root.appendChild(el("div", `preflight-report tone-${tone}`));
   area.setAttribute("role", "status");
 
-  const headline = blocked ? label("暂缓派单", "Resolve blockers first")
-    : report.merge === "blocked" ? label("可以派单，当前无法合并", "Can dispatch · Merge blocked")
-    : report.merge === "manual" ? label("可以派单，需人工审批", "Ready to dispatch · Manual approval")
-    : report.status === "ready" ? label("可以派单", "Ready to dispatch")
-    : label("可以派单，请留意提示", "Can dispatch with warnings");
+  const headline = blocked ? label("无法派单", "Resolve blockers first")
+    : report.merge === "blocked" ? label("可派单，但当前无法合并", "Can dispatch · Merge blocked")
+    : report.merge === "manual" ? label("可派单，需人工确认合并", "Ready to dispatch · Manual merge approval")
+    : report.status === "ready" ? label("可派单", "Ready to dispatch")
+    : label("可派单（有提示）", "Can dispatch with warnings");
 
   const verdict = area.appendChild(el("div", "preflight-verdict"));
   const title = verdict.appendChild(el("strong", "preflight-headline"));
@@ -257,7 +260,7 @@ function renderSingleReport(root: HTMLElement, report: JsonObject) {
 
   if (report.merge === "eligible") {
     area.appendChild(el("p", "preflight-eligible-note", label(
-      "具备自动合并条件，仍需通过实际审查和策略检查。",
+      "已满足自动合并的前置条件，实际合并前仍需通过审查和策略检查。",
       "Eligible for auto-merge pending actual review and policy checks."
     )));
   }
@@ -265,7 +268,9 @@ function renderSingleReport(root: HTMLElement, report: JsonObject) {
 
 function renderMultiReport(root: HTMLElement, results: RolePreflightResult[]) {
   const total = results.length;
-  const readyCount = results.filter((item) => !item.failed && item.report?.can_dispatch !== false).length;
+  const failedCount = results.filter((item) => item.failed || !item.report).length;
+  const blockedCount = results.filter((item) => !item.failed && item.report?.can_dispatch === false).length;
+  const readyCount = total - failedCount - blockedCount;
   const anyBlocked = readyCount < total;
   const anyWarning = results.some((item) =>
     item.report && (item.report.status !== "ready" || item.report.merge === "blocked" || item.report.merge === "manual")
@@ -274,13 +279,17 @@ function renderMultiReport(root: HTMLElement, results: RolePreflightResult[]) {
   const area = root.appendChild(el("div", `preflight-report is-multi tone-${tone}`));
   area.setAttribute("role", "status");
 
-  const headline = readyCount === 0
-    ? label("全部角色暂缓派单", "All roles blocked")
-    : anyBlocked
-      ? label("部分角色暂缓派单", "Some roles blocked")
-      : anyWarning
-        ? label("全部角色可派单，请留意提示", "All roles can dispatch with notes")
-        : label("全部角色可以派单", "All roles ready to dispatch");
+  const headline = blockedCount > 0 && failedCount > 0
+    ? label("部分角色无法派单，另有检查失败", "Some roles blocked, some checks failed")
+    : blockedCount === total
+      ? label("全部角色无法派单", "All roles blocked")
+      : blockedCount > 0
+        ? label("部分角色无法派单", "Some roles blocked")
+        : failedCount > 0
+          ? label("部分角色检查失败", "Some role checks failed")
+          : anyWarning
+            ? label("全部角色可派单（有提示）", "All roles can dispatch with warnings")
+            : label("全部角色可派单", "All roles ready to dispatch");
 
   const verdict = area.appendChild(el("div", "preflight-verdict"));
   const title = verdict.appendChild(el("strong", "preflight-headline"));
@@ -386,7 +395,7 @@ function renderMultiReport(root: HTMLElement, results: RolePreflightResult[]) {
 
   if (results.some((item) => item.report?.merge === "eligible")) {
     area.appendChild(el("p", "preflight-eligible-note", label(
-      "具备自动合并条件的角色，仍需通过实际审查和策略检查。",
+      "满足自动合并前置条件的角色，实际合并前仍需通过审查和策略检查。",
       "Roles eligible for auto-merge still require passing actual review and policy checks."
     )));
   }
@@ -540,8 +549,8 @@ export function renderPreflightPanel(
   if (state.failed) {
     const alert = section.appendChild(el("div", "alert danger preflight-alert"));
     alert.append(icons.alertTriangle(), el("span", "", label(
-      "检查失败，请确认服务版本并重新展开。",
-      "Check failed. Verify the service version and reopen this panel."
+      "检查失败，请确认服务正常运行且版本匹配，然后重新打开此面板。",
+      "Check failed. Verify that the service is running and its version is compatible, then reopen this panel."
     )));
   } else if (state.pending !== "roles" && !state.roles.length) {
     const alert = section.appendChild(el("div", "alert warn preflight-alert"));

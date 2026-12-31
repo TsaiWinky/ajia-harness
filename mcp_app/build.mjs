@@ -57,7 +57,7 @@ const html = `<!doctype html>
 </head>
 <body>
   <main id="app-root" class="app-root">
-    <div class="loading-shell">正在连接 Ajia Harness...</div>
+    <div class="loading-shell">正在连接 Ajia Harness…</div>
   </main>
   <script>${jsBundle}</script>
 </body>
